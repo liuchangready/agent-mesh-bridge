@@ -960,36 +960,31 @@ describe('Unified Execution Integration Tests', () => {
     const lockA = new MeshFileLock(lockPath);
     const lockB = new MeshFileLock(lockPath);
 
-    let childProc: any;
+    let childProc: ReturnType<typeof spawn> | undefined;
+    let childClosed: Promise<void> | undefined;
     try {
       const releaseA = await lockA.acquire();
       assert.ok(releaseA, 'lockA should acquire');
 
-      // Spawn a child process that sleeps
-      childProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: 'ignore' });
-      await lockA.attachChildPid(childProc.pid);
+      const child = childProc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+      childClosed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+      const birthId = await lockA.attachChildPid(child.pid);
+      if (process.platform === 'win32') assert.ok(birthId, 'the helper acknowledges the protected child');
 
-      // Release A: helper should NOT release OS mutex yet because childProc is still alive!
       releaseA();
+      const releaseB = await lockB.acquire(undefined, undefined, 10_000, true);
+      assert.equal(child.exitCode, null, 'the protected child is still alive during the contention check');
+      assert.equal(child.signalCode, null);
+      assert.equal(releaseB, undefined, 'lockB must not acquire while the child is still alive');
 
-      // lockB tries to acquire with 600ms timeout -> must time out!
-      const releaseB = await lockB.acquire(undefined, undefined, 600);
-      assert.strictEqual(releaseB, undefined, 'lockB must not acquire while childProc is still alive');
-
-      // Now kill the child process
-      try { process.kill(childProc.pid, 'SIGKILL'); } catch {}
-
-      // Wait a moment for helper to observe child exit
-      await new Promise((r) => setTimeout(r, 400));
-
-      // Now lockB should be able to acquire!
+      child.kill();
+      await childClosed;
       const releaseBAfter = await lockB.acquire(undefined, undefined, 12_000);
-      assert.ok(releaseBAfter, 'lockB should acquire after childProc terminates');
-      releaseBAfter();
+      assert.ok(releaseBAfter, 'lockB should acquire after the child terminates');
+      assert.equal(await lockB.releaseAndConfirm(releaseBAfter), true);
     } finally {
-      if (childProc?.pid) {
-        try { process.kill(childProc.pid, 'SIGKILL'); } catch {}
-      }
+      if (childProc?.exitCode === null && childProc.signalCode === null) childProc.kill();
+      await childClosed;
       lockA.dispose();
       lockB.dispose();
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
