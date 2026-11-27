@@ -76,6 +76,27 @@ describe('ConfigSyncService - single MCP registration per agent', () => {
     assert.ok(!tomlAgain.includes('cross-agent-bridge'));
   });
 
+  test('adds reviewer session forwarding to an existing Codex registration', async () => {
+    const configPath = path.join(home, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, [
+      '[mcp_servers.agent-mesh-bridge]',
+      'command = "node"',
+      'args = ["agent-bridge-mcp.cjs", "--caller", "codex"]',
+      'env = { MESH_CALLER_AGENT = "codex" }',
+      '',
+    ].join('\n'), 'utf8');
+
+    const sync = new ConfigSyncService(undefined, null, home);
+    assert.strictEqual((await sync.syncAll()).success, true);
+    const toml = fs.readFileSync(configPath, 'utf8');
+    assert.match(toml, /^env_vars = \["MESH_REVIEW_SESSION_ID"\]$/m);
+    assert.match(toml, /^env = \{ MESH_CALLER_AGENT = "codex" \}$/m);
+
+    assert.strictEqual((await sync.syncAll()).success, true);
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), toml);
+  });
+
   test('registers one server for Claude Code and Antigravity too', async () => {
     const cliConfig = path.join(home, '.gemini', 'config', 'mcp_config.json');
     fs.mkdirSync(path.dirname(cliConfig), { recursive: true });
