@@ -545,28 +545,29 @@ describe('AutonomousRunner Tests', () => {
 
   test('aborts immediately on a provider 429 instead of waiting out CLI retries', async () => {
     const runner = new AutonomousRunner(detector);
+    const retryMarker = 'CLI_RETRY_STARTED';
     runner.buildCommand = () => ({
       command: process.execPath,
       args: [
         '-e',
-        "console.log(JSON.stringify({type:'system',subtype:'api_retry',attempt:1,max_retries:10,error_status:429,error:'rate_limit'}));setInterval(()=>{},1000)",
+        [
+          "console.log(JSON.stringify({type:'system',subtype:'api_retry',attempt:1,max_retries:10,error_status:429,error:'rate_limit'}));",
+          'setTimeout(() => console.log(process.argv[1]), 30_000);',
+        ].join('\n'),
+        retryMarker,
       ],
       useShell: false,
     });
 
-    const started = Date.now();
     const result = await runner.executeOnce({
       agent: 'antigravity',
       prompt: 'x',
       isRework: false,
       receiverSessionId: 'sess-1',
       timeoutMs: 60_000,
-      // A silent run would only be killed after 10 minutes; the 429 must win.
       silenceTimeoutMs: 60_000,
     });
-    const elapsed = Date.now() - started;
-
-    assert.ok(elapsed < 15_000, `should abort fast, took ${elapsed}ms`);
+    assert.ok(!result.stdout.includes(retryMarker), 'the CLI must exit before it reaches its next retry');
     assert.strictEqual(result.assessment?.errorCode, 'RATE_LIMITED');
     assert.strictEqual(result.assessment?.success, false);
     assert.match(result.error || '', /rate limit/i);

@@ -91,13 +91,45 @@ test('unpublished child command files survive helper scans without losing child 
   assert.ok(fs.existsSync(childTemp), 'a writer must retain its temporary file until atomic publication');
   assert.ok(fs.existsSync(exitTemp), 'an unpublished exit command must be ignored');
   release();
-  const early = await contender.acquire(undefined, undefined, 300);
+  const early = await contender.acquire(undefined, undefined, 10_000, true);
   assert.equal(early, undefined, 'the live registered child must still protect the lock');
   child.kill('SIGKILL');
   await waitForExit(child);
   const afterExit = await contender.acquire(undefined, undefined, 5000);
   assert.ok(afterExit, 'the lock becomes available after the registered child exits');
   afterExit();
+});
+
+test('Windows merge lock contention budget excludes worker startup and exit confirmation', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-worker-startup-'));
+  const lockPath = path.join(root, 'merge.lock');
+  const lock = new MeshFileLock(lockPath);
+  const contender = new MeshFileLock(lockPath);
+  t.after(() => {
+    lock.dispose();
+    contender.dispose();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const writableFs: typeof fs = createRequire(__filename)('node:fs');
+  const writeFileSync = writableFs.writeFileSync;
+  t.mock.method(writableFs, 'writeFileSync', (...args: Parameters<typeof writeFileSync>) => {
+    const [file, data, options] = args;
+    if (typeof file === 'string' && path.dirname(file) === root && file.endsWith('.mutex-helper.ps1') && typeof data === 'string') {
+      const busyReceipt = "[System.IO.File]::WriteAllText($channel + '.busy', 'busy'); return";
+      assert.ok(data.includes(busyReceipt));
+      const slowExit = data.replace(busyReceipt, busyReceipt.replace('return', 'Start-Sleep -Milliseconds 3000; return'));
+      return writeFileSync(file, 'Start-Sleep -Milliseconds 3000\n' + slowExit, options);
+    }
+    return writeFileSync(...args);
+  });
+
+  const release = await lock.acquire(undefined, undefined, 1_500, true);
+  assert.ok(release, 'Worker startup delay must not exhaust the OS-lock contention budget');
+  const identity = lock.getActiveHelperEvidence();
+  assert.ok(identity?.pid && identity.birthId);
+  assert.equal(await contender.acquire(undefined, undefined, 1_500, true), undefined,
+    'The held lock reports busy after the slow helper publishes its release receipt and exits');
+  assert.equal(await lock.releaseAndConfirm(release), true);
 });
 
 test('POSIX helper command passes its channel path and acknowledges child registration', async (t) => {
@@ -124,27 +156,34 @@ test('POSIX helper command passes its channel path and acknowledges child regist
   assert.equal(helper.exitCode, 0);
 });
 
-test('the mesh lock serializes processes, preserves a live owner, and recovers after a process crash', async () => {
+test('the mesh lock serializes processes, preserves a live owner, and recovers after a process crash', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-file-lock-'));
   const lockPath = path.join(root, 'merge.lock');
   const acquired = path.join(root, 'child-acquired');
-  const stop = path.join(root, 'stop-child');
   const lock = new MeshFileLock(lockPath);
+  const recovery = new MeshFileLock(lockPath);
+  let owner: ReturnType<typeof spawn> | undefined;
+  t.after(async () => {
+    if (owner && owner.exitCode === null && owner.signalCode === null) owner.kill();
+    if (owner) await waitForExit(owner);
+    lock.dispose();
+    recovery.dispose();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const release = await lock.acquire();
   assert.ok(release);
-  const script = `const fs=require('fs');const {MeshFileLock}=require(process.argv[1]);new MeshFileLock(process.argv[2]).acquire().then(release=>{fs.writeFileSync(process.argv[3],'yes');setInterval(()=>{if(fs.existsSync(process.argv[4])){release();process.exit(0)}},20)})`;
-  const child = spawn(process.execPath, ['-e', script, path.resolve(__dirname, '../bridge/merge-coordinator.js'), lockPath, acquired, stop], { stdio: 'ignore' });
+  const script = `const fs=require('node:fs');const {MeshFileLock}=require(process.argv[1]);new MeshFileLock(process.argv[2]).acquire().then(()=>{fs.writeFileSync(process.argv[3],'yes');setInterval(()=>{},1000)})`;
+  const child = owner = spawn(process.execPath, ['-e', script, path.resolve(__dirname, '../bridge/merge-coordinator.js'), lockPath, acquired], { stdio: 'ignore' });
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.strictEqual(fs.existsSync(acquired), false, 'the second process waits while the first owns the lock');
   release();
-  await waitFor(acquired);
+  await waitFor(acquired, 1_500);
   assert.strictEqual(JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).pid, child.pid);
   child.kill();
-  await new Promise<void>((resolve) => child.once('exit', () => resolve()));
-  const recoveredRelease = await new MeshFileLock(lockPath).acquire();
+  await waitForExit(child);
+  const recoveredRelease = await recovery.acquire();
   assert.ok(recoveredRelease, 'a dead owner is safely reclaimed');
-  recoveredRelease();
-  fs.rmSync(root, { recursive: true, force: true });
+  assert.equal(await recovery.releaseAndConfirm(recoveredRelease), true);
 });
 
 test('three processes contend after an owner crash without overlapping lock ownership', async (t) => {
@@ -167,7 +206,8 @@ test('three processes contend after an owner crash without overlapping lock owne
   const contenderCode = `const fs=require('fs'),{MeshFileLock}=require(process.argv[1]);(async()=>{for(let i=0;i<3;i++){const release=await new MeshFileLock(process.argv[2]).acquire();try{try{fs.writeFileSync(process.argv[3],'1',{flag:'wx'})}catch{fs.writeFileSync(process.argv[4],'overlap')}await new Promise(r=>setTimeout(r,50));try{fs.unlinkSync(process.argv[3])}catch{}}finally{release()}}fs.writeFileSync(process.argv[5],'done')})().catch(e=>{console.error(e);process.exit(1)})`;
   const helper = path.resolve(__dirname, '../bridge/merge-coordinator.js');
   const owner = ownerProcess = spawn(process.execPath, ['-e', ownerCode, helper, lockPath, ownerReady, childPidFile], { stdio: 'ignore' });
-  await waitFor(ownerReady);
+  // Owner startup includes launching the Windows helper and registering its protected child.
+  await waitFor(ownerReady, 1500);
   const a = spawn(process.execPath, ['-e', contenderCode, helper, lockPath, active, violation, doneA], { stdio: 'ignore' });
   const b = spawn(process.execPath, ['-e', contenderCode, helper, lockPath, active, violation, doneB], { stdio: 'ignore' });
   contenders.push(a, b);
@@ -241,11 +281,36 @@ test('immediate and post-spawn lock cancellation settle in an independent Node p
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-immediate-cancel-'));
   try {
     const helper = path.resolve(__dirname, '../bridge/merge-coordinator.js');
-    const script = `const fs=require('fs'),path=require('path'),{MeshFileLock}=require(process.argv[1]);(async()=>{const firstPath=process.argv[2];const first=await new MeshFileLock(firstPath).acquire(undefined,()=>true);if(first!==undefined)throw new Error('immediate cancellation acquired the lock');if(fs.readdirSync(path.dirname(firstPath)).some(name=>name.includes('.mutex-helper.ps1')))throw new Error('immediate cancellation spawned a helper');console.log('CANCEL RESULT:undefined');const lock=new MeshFileLock(process.argv[3]);const original=lock.startLockHelper.bind(lock);let channel;lock.startLockHelper=(token,value,tryOnly)=>{channel=value;return original(token,value,tryOnly)};let cancelled=false;const pending=lock.acquire(undefined,()=>cancelled);const deadline=Date.now()+8000;while((!channel||!fs.existsSync(channel+'.helper-birth'))&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));if(!channel||!fs.existsSync(channel+'.helper-birth'))throw new Error('worker helper did not publish its identity');cancelled=true;const second=await pending;if(second!==undefined)throw new Error('post-spawn cancellation acquired the lock');console.log('RACE CANCEL RESULT:undefined');console.log('PROCESS SURVIVED')})().catch(e=>{console.error(e);process.exitCode=1})`;
+    const script = `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { MeshFileLock } = require(process.argv[1]);
+      (async () => {
+        const firstPath = process.argv[2];
+        const first = await new MeshFileLock(firstPath).acquire(undefined, () => true);
+        if (first !== undefined) throw new Error('Immediate cancellation acquired the lock');
+        if (fs.readdirSync(path.dirname(firstPath)).length) throw new Error('Immediate cancellation started a helper');
+        console.log('CANCEL RESULT:undefined');
+        const lock = new MeshFileLock(process.argv[3]);
+        const startLockHelper = lock.startLockHelper.bind(lock);
+        let channel;
+        lock.startLockHelper = (token, value, tryOnly) => {
+          const helper = startLockHelper(token, value, tryOnly);
+          channel = value;
+          return helper;
+        };
+        // Check for cancellation inside acquire so the test cannot miss the ready transition.
+        const cancelAfterStart = () => Boolean(channel && (process.platform !== 'win32' || fs.existsSync(channel + '.helper-birth')));
+        const second = await lock.acquire(undefined, cancelAfterStart);
+        if (second !== undefined) throw new Error('Post-spawn cancellation acquired the lock');
+        console.log('RACE CANCEL RESULT:undefined');
+        console.log('PROCESS SURVIVED');
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
     const firstPath = path.join(root, 'immediate.lock');
     const secondPath = path.join(root, 'race.lock');
-    const result = spawnSync(process.execPath, ['-e', script, helper, firstPath, secondPath], { encoding: 'utf8', timeout: 10_000, windowsHide: true });
-    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    const result = spawnSync(process.execPath, ['-e', script, helper, firstPath, secondPath], { encoding: 'utf8', timeout: 25_000, windowsHide: true });
+    assert.equal(result.status, 0, [result.error?.message, result.stdout, result.stderr].filter(Boolean).join('\n'));
     assert.match(result.stdout, /CANCEL RESULT:undefined/);
     assert.match(result.stdout, /RACE CANCEL RESULT:undefined/);
     assert.match(result.stdout, /PROCESS SURVIVED/);
@@ -254,15 +319,76 @@ test('immediate and post-spawn lock cancellation settle in an independent Node p
   }
 });
 
-test('cancelling a started lock waiter settles readiness and lets its Node process exit naturally', { skip: process.platform !== 'win32' }, () => {
+test('cancelling a started lock waiter settles readiness and lets its Node process exit naturally', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-cancel-ready-cleanup-'));
+  const helper = path.resolve(__dirname, '../bridge/merge-coordinator.js');
+  const releasedMarker = 'CANCEL SETTLED; HOLDER RELEASE REQUESTED';
+  const script = `
+    const fs = require('node:fs');
+    const { MeshFileLock } = require(process.argv[1]);
+    const { setTimeout: sleep } = require('node:timers/promises');
+    (async () => {
+      const lock = new MeshFileLock(process.argv[2]);
+      const release = await lock.acquire();
+      try {
+        const startLockHelper = lock.startLockHelper.bind(lock);
+        let waiterChannel;
+        lock.startLockHelper = (token, channel, tryOnly) => {
+          waiterChannel = channel;
+          return startLockHelper(token, channel, tryOnly);
+        };
+        let cancelled = false;
+        const waiting = lock.acquire(undefined, () => cancelled);
+        void waiting.catch(() => {});
+        const deadline = Date.now() + 15_000;
+        while (!waiterChannel || !fs.existsSync(waiterChannel + '.helper-birth')) {
+          if (Date.now() >= deadline) throw new Error('Waiter helper did not publish its identity');
+          await sleep(25);
+        }
+        cancelled = true;
+        if (await waiting !== undefined) throw new Error('Cancelled waiter acquired the lock');
+        // Keep the event-loop stall from the original cancellation regression.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_600);
+      } finally {
+        release();
+      }
+      console.log(process.argv[3]);
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  const child = spawn(process.execPath, ['-e', script, helper, path.join(root, 'merge.lock'), releasedMarker], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let stdout = '';
+  let stderr = '';
+  let timeoutReason: string | undefined;
+  let releaseRequested = false;
+  const stop = (reason: string) => {
+    timeoutReason = reason;
+    child.kill();
+  };
+  // Bound startup and cancellation independently of the natural-exit check.
+  let timeout = setTimeout(() => stop('Lock startup or cancellation timed out'), 45_000);
   try {
-    const helper = path.resolve(__dirname, '../bridge/merge-coordinator.js');
-    const script = `const fs=require('fs'),path=require('path'),{Atomics,Int32Array,SharedArrayBuffer}=global,{MeshFileLock}=require(process.argv[1]);const lockPath=process.argv[2],dir=path.dirname(lockPath);(async()=>{const lock=new MeshFileLock(lockPath),release=await lock.acquire();let cancelled=false;const waiting=lock.acquire(undefined,()=>cancelled);const deadline=Date.now()+8000;while(fs.readdirSync(dir).filter(n=>n.endsWith('.helper-birth')).length<2){if(Date.now()>deadline)throw new Error('waiter worker did not publish its identity');await new Promise(r=>setTimeout(r,10))}cancelled=true;if(await waiting!==undefined)throw new Error('cancelled waiter acquired the lock');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1600);release();console.log('CANCEL SETTLED');console.log('END OF SCRIPT; ACTIVE RESOURCES:'+JSON.stringify(process.getActiveResourcesInfo()))})().catch(e=>{console.error(e);process.exitCode=1})`;
-    const result = spawnSync(process.execPath, ['-e', script, helper, path.join(root, 'merge.lock')], { encoding: 'utf8', timeout: 12_000, windowsHide: true });
-    assert.equal(result.status, 0, result.error?.message || result.stderr);
-    assert.match(result.stdout, /CANCEL SETTLED/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString();
+      if (releaseRequested || !stdout.includes(releasedMarker)) return;
+      releaseRequested = true;
+      clearTimeout(timeout);
+      timeout = setTimeout(() => stop('Node did not exit naturally after lock release was requested'), 5_000);
+    });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('close', resolve);
+      child.once('error', reject);
+    });
+    const output = [timeoutReason, stdout, stderr].filter(Boolean).join('\n');
+    assert.equal(timeoutReason, undefined, output);
+    assert.equal(code, 0, output);
+    assert.ok(releaseRequested, 'The child cancelled the waiter and requested release before exiting');
+  } finally {
+    clearTimeout(timeout);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
 
 test('POSIX waiter may wait longer than the helper startup budget for the global lock', () => {

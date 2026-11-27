@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawn } from 'child_process';
 import { windowsMeshMutexName } from './windows-process-helper';
-import { getProcessBirthId, probeProcessIdentity } from './platform';
+import { getProcessBirthId, probeProcessIdentity, probeProcessIdentityAsync } from './platform';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const CHILD_ACK_TIMEOUT_MS = 10_000;
@@ -173,13 +173,12 @@ export class MeshFileLock {
   async acquire(onWait?: () => void, cancelled?: () => boolean, timeoutMs?: number, tryOnly = false): Promise<(() => void) | undefined> {
     if (cancelled?.()) return undefined;
     // On Windows, launching the hidden helper is a separate (and sometimes
-    // slow) CIM/PowerShell handshake. The caller's contention timeout starts
-    // once that helper PID is published; otherwise a free lock can be reported
-    // busy before the OS helper had a chance to attempt acquisition.
+    // slow) CIM/PowerShell handshake. The worker's atomic startup record
+    // starts the contention budget once its PID and birthId are both known.
     let deadline = process.platform === 'win32' || timeoutMs === undefined
       ? undefined
       : Date.now() + timeoutMs;
-    let helperStartupObserved = process.platform !== 'win32';
+    let windowsHelperIdentity: MeshLockHelperEvidence | undefined;
     fs.mkdirSync(path.dirname(this.lockPath), { recursive: true });
     const token = crypto.randomUUID();
     const channelPath = `${this.lockPath}.${token}`;
@@ -223,22 +222,20 @@ export class MeshFileLock {
             settleReady(new Error(`Mesh lock helper exited before acquiring the OS lock: ${output}`));
             return;
           }
-          const helperPidPath = `${channelPath}.helper-pid`;
-          const helperPid = Number(readOptionalText(helperPidPath) || 0);
-          if (helperPid) {
-            clearTimeout(readyTimeout);
-            if (!helperStartupObserved) {
-              helperStartupObserved = true;
+          if (!windowsHelperIdentity) {
+            windowsHelperIdentity = this.readPublishedHelperIdentity(channelPath, 'started');
+            if (windowsHelperIdentity) {
+              clearTimeout(readyTimeout);
               if (timeoutMs !== undefined) deadline = Date.now() + timeoutMs;
             }
           }
-          if (helperPid && !this.isPidAlive(helperPid)) {
-            settleReady(new Error(`Mesh lock helper process ${helperPid} exited before acquiring the OS lock.`));
+          if (windowsHelperIdentity && !this.isPidAlive(windowsHelperIdentity.pid)) {
+            settleReady(new Error(`Mesh lock helper process ${windowsHelperIdentity.pid} exited before acquiring the OS lock.`));
             return;
           }
         }
         const helperReady = fs.existsSync(`${channelPath}.ready`) || stdoutUtf8.includes('LOCKED') || stdoutUtf16.includes('LOCKED');
-        if (acquired || !helperReady || (process.platform === 'win32' && !fs.existsSync(`${channelPath}.helper-pid`))) return;
+        if (acquired || !helperReady || (process.platform === 'win32' && !windowsHelperIdentity)) return;
         acquired = true;
         try { fs.unlinkSync(`${channelPath}.ready`); } catch {}
         settleReady();
@@ -253,7 +250,8 @@ export class MeshFileLock {
       child.once('error', (error) => settleReady(error));
       child.once('close', (code) => {
         if (process.platform === 'win32') {
-          if (acquired) return;
+          checkReady();
+          if (acquired || helperBusy || windowsHelperIdentity) return;
           if (fs.existsSync(`${channelPath}.helper-pid`)) return;
           try {
             const errorPath = `${channelPath}.launch-error`;
@@ -279,7 +277,8 @@ export class MeshFileLock {
       readyPoll = setInterval(checkReady, 25);
       if (process.platform === 'win32') {
         readyTimeout = setTimeout(() => {
-          if (!fs.existsSync(`${channelPath}.helper-pid`)) settleReady(new Error('Timed out starting the mesh lock helper.'));
+          checkReady();
+          if (!windowsHelperIdentity && !helperBusy) settleReady(new Error('Timed out waiting for the mesh lock helper identity.'));
         }, 15_000);
       }
     });
@@ -287,7 +286,7 @@ export class MeshFileLock {
     while (!acquired) {
       if (cancelled?.()) {
         settleReady(new Error('Mesh lock acquisition cancelled.'));
-        const stopped = await this.stopUnleasedHelper(child, channelPath);
+        const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
         if (!this.stopWasConfirmed(stopped)) throw new MeshLockAcquisitionError(
           `Cancelled merge helper exit is unconfirmed (releasedAck=${Boolean(readOptionalText(`${channelPath}.released`))}, process=${stopped.evidence.pid && stopped.evidence.birthId ? probeProcessIdentity(stopped.evidence.pid, stopped.evidence.birthId) : 'unknown'}).`,
           'unconfirmed', stopped.evidence,
@@ -296,7 +295,7 @@ export class MeshFileLock {
       }
       if (deadline !== undefined && Date.now() >= deadline) {
         settleReady(new Error('Mesh lock acquisition timed out.'));
-        const stopped = await this.stopUnleasedHelper(child, channelPath);
+        const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
         if (!this.stopWasConfirmed(stopped)) throw new MeshLockAcquisitionError('Timed out merge helper exit is unconfirmed.', 'unconfirmed', stopped.evidence);
         if (tryOnly) throw new MeshLockAcquisitionError('Mesh lock helper did not complete its bounded acquisition handshake.', 'not_acquired', stopped.evidence);
         return undefined;
@@ -304,7 +303,7 @@ export class MeshFileLock {
       let got: boolean;
       try { got = await Promise.race([ready.then(() => true), sleep(100).then(() => false)]); }
       catch (error) {
-        const stopped = await this.stopUnleasedHelper(child, channelPath);
+        const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
         throw new MeshLockAcquisitionError(String((error as Error)?.message || error), this.stopWasConfirmed(stopped) ? 'not_acquired' : 'unconfirmed', stopped.evidence, { cause: error });
       }
       if (got) break;
@@ -312,7 +311,7 @@ export class MeshFileLock {
     }
     if (cancelled?.()) {
       settleReady(new Error('Mesh lock acquisition cancelled.'));
-      const stopped = await this.stopUnleasedHelper(child, channelPath);
+      const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
       if (!this.stopWasConfirmed(stopped)) throw new MeshLockAcquisitionError('Cancelled merge helper exit is unconfirmed.', 'unconfirmed', stopped.evidence);
       return undefined;
     }
@@ -326,17 +325,17 @@ export class MeshFileLock {
     }
     const ownerFile = `${this.lockPath}.owner.json`;
     const temp = `${ownerFile}.${process.pid}.${token}.tmp`;
-    const helperPid = process.platform === 'win32' ? Number(readOptionalText(`${channelPath}.helper-pid`) || 0) : child.pid;
+    const helperPid = process.platform === 'win32' ? windowsHelperIdentity?.pid : child.pid;
     let helperBirthId: string | undefined;
     try {
       helperBirthId = process.platform === 'win32'
-        ? (readOptionalText(`${channelPath}.helper-birth`)?.trim())
+        ? windowsHelperIdentity?.birthId
         : (helperPid ? getProcessBirthId(helperPid) : undefined);
       fs.writeFileSync(temp, JSON.stringify({ token, pid: process.pid, birthId: getProcessBirthId(process.pid), helperPid, helperBirthId, acquiredAt: Date.now() }));
       fs.renameSync(temp, ownerFile);
     } catch (error) {
       try { fs.unlinkSync(temp); } catch {}
-      const stopped = await this.stopUnleasedHelper(child, channelPath);
+      const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
       throw new MeshLockAcquisitionError(String((error as Error)?.message || error), stopped.confirmed ? 'not_acquired' : 'unconfirmed', stopped.evidence, { cause: error });
     }
     const lease: MeshLockLease = { token, helper: child, helperPid, helperBirthId, channelPath, childAcks, childBirthIds, detachedChildren };
@@ -524,6 +523,9 @@ function Test-OwnerAlive {
   try { $owner = Get-Process -Id $ownerPid -ErrorAction Stop; return $owner.StartTime.ToUniversalTime().Ticks -eq $ownerStart } catch { return $false }
 }
 try {
+  $started = $channel + '.started'
+  [System.IO.File]::WriteAllText($started + '.tmp', ([string]$PID + ':' + [string]$workerStart))
+  [System.IO.File]::Move($started + '.tmp', $started)
   if ($tryOnly) {
     try { $held = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
     if (-not $held) { [System.IO.File]::WriteAllText($channel + '.busy', 'busy'); return }
@@ -611,8 +613,8 @@ try {
 
   /** A busy marker is only an acquisition result; wait for the helper's exit ACK too. */
   private async confirmBusyHelperExit(launcher: import('child_process').ChildProcess, channelPath: string, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + Math.max(timeoutMs, 1_000);
     if (process.platform !== 'win32') {
+      const deadline = Date.now() + Math.max(timeoutMs, 1_000);
       if (launcher.exitCode !== null || launcher.signalCode !== null) return;
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Busy merge lock helper did not exit within its bounded handshake.')), Math.max(1, deadline - Date.now()));
@@ -621,26 +623,29 @@ try {
       });
       return;
     }
+    // The contention budget ends at the busy result. Helper cleanup and
+    // exact process exit still need their own bounded acknowledgement.
+    const deadline = Date.now() + Math.max(timeoutMs, CHILD_ACK_TIMEOUT_MS);
     while (Date.now() < deadline) {
-      const releasedText = readOptionalText(`${channelPath}.released`);
-      if (releasedText) {
-        const [pidText, expectedBirth] = releasedText.trim().split(':');
-        const pid = Number(pidText);
-        if (!pid || !/^\d+$/.test(expectedBirth)) break;
-        // The durable released marker is written only after mutex disposition
-        // and helper cleanup. Confirm the recorded process is gone too; if a
-        // PID was reused, staying blocked is the conservative outcome.
-        if (probeProcessIdentity(pid, expectedBirth) === 'exited') return;
-      }
+      const receipt = this.readPublishedHelperIdentity(channelPath, 'released');
+      if (receipt?.pid && receipt.birthId && await probeProcessIdentityAsync(receipt.pid, receipt.birthId) === 'exited') return;
       await sleep(25);
     }
     throw new Error('Busy merge lock helper exit/release acknowledgement is unverified.');
   }
 
+  private readPublishedHelperIdentity(channelPath: string, marker: 'started' | 'released'): MeshLockHelperEvidence | undefined {
+    const text = readOptionalText(`${channelPath}.${marker}`);
+    const match = /^(\d+):(\d+)$/.exec(text?.trim() || '');
+    if (!match || Number(match[1]) <= 0) return undefined;
+    return { pid: Number(match[1]), birthId: match[2], channelPath };
+  }
+
   private readHelperEvidence(channelPath: string): MeshLockHelperEvidence {
-    const released = readOptionalText(`${channelPath}.released`)?.trim().split(':');
-    const pidText = released?.[0] || readOptionalText(`${channelPath}.helper-pid`)?.trim();
-    const birthId = released?.[1] || readOptionalText(`${channelPath}.helper-birth`)?.trim();
+    const published = this.readPublishedHelperIdentity(channelPath, 'released') ?? this.readPublishedHelperIdentity(channelPath, 'started');
+    if (published) return published;
+    const pidText = readOptionalText(`${channelPath}.helper-pid`)?.trim();
+    const birthId = readOptionalText(`${channelPath}.helper-birth`)?.trim();
     return { pid: pidText && /^\d+$/.test(pidText) ? Number(pidText) : undefined, birthId: birthId && /^\d+$/.test(birthId) ? birthId : undefined, channelPath };
   }
 
@@ -648,7 +653,11 @@ try {
     return result.confirmed || this.confirmHelperExit(result.evidence);
   }
 
-  private async stopUnleasedHelper(launcher: import('child_process').ChildProcess, channelPath: string): Promise<{ confirmed: boolean; evidence: MeshLockHelperEvidence }> {
+  private async stopUnleasedHelper(
+    launcher: import('child_process').ChildProcess,
+    channelPath: string,
+    knownIdentity?: MeshLockHelperEvidence,
+  ): Promise<{ confirmed: boolean; evidence: MeshLockHelperEvidence }> {
     if (process.platform !== 'win32') {
       if (launcher.exitCode === null && launcher.signalCode === null) launcher.kill();
       if (launcher.exitCode !== null || launcher.signalCode !== null) return { confirmed: true, evidence: { pid: launcher.pid, birthId: launcher.pid ? getProcessBirthId(launcher.pid) : undefined, channelPath } };
@@ -659,11 +668,12 @@ try {
       return { confirmed: closed, evidence: { pid: launcher.pid, birthId: launcher.pid ? getProcessBirthId(launcher.pid) : undefined, channelPath } };
     }
     try { fs.writeFileSync(`${channelPath}.cancel`, 'cancel'); } catch {}
-    let evidence = this.readHelperEvidence(channelPath);
+    const readEvidence = () => knownIdentity ?? this.readHelperEvidence(channelPath);
+    let evidence = readEvidence();
     const waitUntil = async (until: number): Promise<boolean> => {
       while (Date.now() < until) {
-        evidence = this.readHelperEvidence(channelPath);
-        if (evidence.pid && evidence.birthId && probeProcessIdentity(evidence.pid, evidence.birthId) === 'exited') return true;
+        evidence = readEvidence();
+        if (this.confirmHelperExit(evidence)) return true;
         const launchError = readOptionalText(`${channelPath}.launch-error`);
         if (!evidence.pid && launchError && (launcher.exitCode !== null || launcher.signalCode !== null)) return true;
         await sleep(25);
@@ -676,7 +686,7 @@ try {
       }
       return { confirmed: true, evidence };
     }
-    evidence = this.readHelperEvidence(channelPath);
+    evidence = readEvidence();
     if (evidence.pid && evidence.birthId && probeProcessIdentity(evidence.pid, evidence.birthId) === 'alive') {
       try { process.kill(evidence.pid, 'SIGKILL'); } catch {}
       if (await waitUntil(Date.now() + 1_000)) {
@@ -690,6 +700,6 @@ try {
       try { launcher.kill(); } catch {}
       await new Promise<void>((resolve) => { launcher.once('close', () => resolve()); setTimeout(resolve, 500).unref?.(); });
     }
-    return { confirmed: false, evidence: this.readHelperEvidence(channelPath) };
+    return { confirmed: false, evidence: readEvidence() };
   }
 }
