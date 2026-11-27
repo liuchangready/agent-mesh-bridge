@@ -36,6 +36,7 @@ async function waitForTask(
   threadId: string,
   predicate: (task: ReturnType<typeof fixture.store.reloadTask> & {}) => boolean,
   timeoutMs = 60_000,
+  diagnostics?: () => object,
 ) {
   const deadline = Date.now() + timeoutMs;
   let task = fixture.store.reloadTask(threadId);
@@ -43,7 +44,11 @@ async function waitForTask(
     await new Promise((resolve) => setTimeout(resolve, 25));
     task = fixture.store.reloadTask(threadId);
   }
-  assert.ok(task && predicate(task), `timed out waiting for task state: ${threadId}; latest=${JSON.stringify(task)}`);
+  if (!task || !predicate(task)) {
+    const snapshot = `latest=${JSON.stringify(task)}`;
+    const progress = diagnostics ? `; progress=${JSON.stringify(diagnostics())}` : '';
+    assert.fail(`Task ${threadId} did not reach the expected state; ${snapshot}${progress}`);
+  }
   return task;
 }
 
@@ -74,7 +79,8 @@ describe('Unified Execution Integration Tests', () => {
       fs.writeFileSync(path.join(repository, 'mine.txt'), 'caller edit preserved across stash recovery\n');
       fixture.store.upsertTask(thread);
 
-      const coordinator = new MergeCoordinator(fixture.store, fixture.dir, fixture.mergeLock);
+      // Instrument the coordinator that shares the controller's active merge lock.
+      const coordinator: MergeCoordinator = (fixture.controller as any).mergeCoordinator;
       let failedPendingEvidenceCas = 0;
       const transitionExecution = fixture.store.transitionExecution.bind(fixture.store);
       (fixture.store as any).transitionExecution = (id: string, ...args: any[]) => {
@@ -85,19 +91,11 @@ describe('Unified Execution Integration Tests', () => {
         }
         return (transitionExecution as any)(id, ...args);
       };
-      // Keep the real Windows mutex and child identity capture, but avoid the
-      // helper's transient PID lookup race for short-lived Git commands: by the
-      // time PowerShell acknowledges CHILD, the Git process may be exiting while
-      // Node still holds its pipes open. This test covers V2/CAS and real Git;
-      // helper lifetime behavior has dedicated MeshFileLock coverage.
-      const attachChildPid = fixture.mergeLock.attachChildPid.bind(fixture.mergeLock);
-      fixture.mergeLock.attachChildPid = async (pid, cancelled, expectedBirthId) => {
-        const identity = await attachChildPid(pid, cancelled, expectedBirthId);
-        return identity || (pid ? getProcessBirthId(pid) : undefined);
-      };
       let targetRefUpdates = 0;
+      let lastGitArgs: string[] | undefined;
       const loggedGit = (coordinator as any).loggedGit.bind(coordinator);
       (coordinator as any).loggedGit = async (id: string, cwd: string, args: string[]) => {
+        lastGitArgs = args;
         if (args[0] === 'update-ref' && args[1] === target.targetRef) targetRefUpdates++;
         return loggedGit(id, cwd, args);
       };
@@ -114,15 +112,18 @@ describe('Unified Execution Integration Tests', () => {
         }
         return publish(file, data);
       };
-      (fixture.controller as any).mergeCoordinator = coordinator;
       rework = new ReworkController(fixture.store, fixture.callbackManager);
 
       const first = await rework.mergeApproved(threadId);
       assert.equal(first.status, 'blocked', 'the initial UI action starts the real V2 merge run');
       const firstRunId = fixture.store.reloadTask(threadId)?.execution?.run?.id;
       assert.ok(firstRunId, 'the first Git landing is owned by a durable V2 run');
+      // Real Git children on Windows need time for Job and lock registration before the injected failure.
+      const stashRecoveryTimeoutMs = 150_000;
+      const diagnostics = () => ({ lastGitArgs, targetRefUpdates, failedPendingEvidenceCas, stashMetadataFailureInjected });
       const pending = await waitForTask(fixture, threadId, task =>
-        task.status === 'reviewing' && task.worktree?.integration?.stashRecoveryPending === true && !task.execution?.run);
+        task.status === 'reviewing' && task.worktree?.integration?.stashRecoveryPending === true && !task.execution?.run,
+        stashRecoveryTimeoutMs, diagnostics);
       await fixture.controller.waitForActiveExecutions(60_000);
       assert.equal(failedPendingEvidenceCas, 6, 'three evidence CAS attempts fail in the initial pass and three in coordinator recovery');
       assert.equal(stashMetadataFailureInjected, true, `stash metadata failure hook was not reached; locked files=${lockedGitFiles.join('|')}`);
@@ -152,7 +153,8 @@ describe('Unified Execution Integration Tests', () => {
       const retry = await rework.mergeApproved(threadId);
       assert.equal(retry.status, 'blocked', 'the visible retry starts the protected V2 recovery path');
       const settledRecovery = await waitForTask(fixture, threadId, task =>
-        task.status === 'completed' && task.worktree?.integration?.stashRecoveryPending === false && !task.execution?.run);
+        task.status === 'completed' && task.worktree?.integration?.stashRecoveryPending === false && !task.execution?.run,
+        stashRecoveryTimeoutMs, diagnostics);
       assert.equal(settledRecovery.status, 'completed', 'the task completes after recovery is confirmed');
       assert.equal(settledRecovery.worktree?.integration?.stashRecoveryPending, false);
       assert.equal(settledRecovery.worktree?.deliveryTarget?.ref, targetRef);
@@ -691,7 +693,7 @@ describe('Unified Execution Integration Tests', () => {
       const result = await fixture.controller.startExecution(thread.threadId, 'merge');
       mergeLock.startLockHelper = originalStartLockHelper;
       assert.equal(result.started, false);
-      assert.equal(result.reason, 'merge_lock_busy');
+      assert.equal(result.reason, 'merge_lock_busy', fixture.store.reloadTask(thread.threadId)?.execution?.lastOutcome?.reason);
       assert.equal(waiterChannels.length, 1, 'one real bounded try-lock helper performs the contention handshake');
       const released = fs.readFileSync(`${waiterChannels[0]}.released`, 'utf8').trim().split(':');
       assert.ok(Number(released[0]) > 0 && released[1], 'busy helper persists its exact OS-release acknowledgement');

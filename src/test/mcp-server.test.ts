@@ -189,6 +189,8 @@ describe('MCPServer Protocol Tests', () => {
     assert.equal(fixtureBaselineCommit.status, 0, fixtureBaselineCommit.stderr);
     const previousReviewSession = process.env.MESH_REVIEW_SESSION_ID;
     let bootstrapStage = 'not_started';
+    let residentScan: NodeJS.Timeout | undefined;
+    let residentScanError: unknown;
     const processEvents: Array<{ at: number; event: string; pid?: number; detail?: string }> = [];
     const recordProcessEvent = (event: string, pid?: number, detail?: string) => processEvents.push({ at: Date.now(), event, pid, detail });
     const originalTransitionExecution = taskStore.transitionExecution.bind(taskStore);
@@ -211,14 +213,15 @@ describe('MCPServer Protocol Tests', () => {
       if (response?.result?.isError) throw new Error(response.result.content?.[0]?.text || `${name} failed`);
       return JSON.parse(response.result.content[0].text);
     };
-    const waitFor = async (predicate: () => boolean, label: string) => {
-      const deadline = Date.now() + 30_000;
+    const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 30_000) => {
+      const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        if (residentScanError) throw residentScanError;
         taskStore.loadFromDisk();
         if (predicate()) return;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      throw new Error(`Timed out waiting for ${label}; state=${JSON.stringify({ calls: { bootstrapSeen, bootstrapStage, developerCalls, reviewCalls }, processEvents, tasks: taskStore.getAllTasks().map((task) => ({ id: task.threadId, status: task.status, phase: task.execution?.phase, run: task.execution?.run, next: task.execution?.next, failure: task.failure, bootstrap: task.reviewBootstrap })) })}`);
+      throw new Error(`Timed out waiting for ${label}; state=${JSON.stringify({ calls: { bootstrapSeen, bootstrapStage, developerCalls, reviewCalls }, processEvents, tasks: taskStore.getAllTasks().map((task) => ({ id: task.threadId, status: task.status, phase: task.execution?.phase, run: task.execution?.run, next: task.execution?.next, queue: task.execution?.queue, lastOutcome: task.execution?.lastOutcome, failure: task.failure, bootstrap: task.reviewBootstrap })) })}`);
     };
     const controlledChild = async (onChildPid?: (pid: number | undefined, child?: any, birthId?: string) => void, duringAlive?: (pid: number) => Promise<void>) => {
       const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
@@ -337,6 +340,11 @@ describe('MCPServer Protocol Tests', () => {
       const targetAdvance = spawnSync(gitExe, ['commit', '--allow-empty', '-m', 'advance delivery target for merge fixture'], { cwd: process.cwd(), encoding: 'utf8', windowsHide: true });
       assert.equal(targetAdvance.status, 0, targetAdvance.stderr || 'could not advance temporary delivery target');
       await controller.scanAndDrain();
+      // The resident host keeps scanning when a bounded merge lock attempt leaves work queued.
+      residentScan = setInterval(() => {
+        void controller.scanAndDrain().catch(error => { residentScanError ??= error; });
+      }, 5_000);
+      residentScan.unref();
       await waitFor(() => developerCalls >= 1, 'first developer launch after bootstrap exit ACK');
       await waitFor(() => reviewCalls >= 1, 'reviewer launch after first developer exit ACK');
       await waitFor(() => processEvents.some((event) => event.event === 'rework_decision_persisted'), 'durable rework decision');
@@ -345,18 +353,18 @@ describe('MCPServer Protocol Tests', () => {
       await waitFor(() => processEvents.some((event) => event.event === 'child_exit_callback_ack' && event.pid === firstReworkPid), 'reviewer child close and run exit ACK');
       await waitFor(() => developerCalls >= 2, 'next consumption after reviewer exit ACK');
       await waitFor(() => reviewCalls >= 2, 'second review');
-      await waitFor(() => fs.existsSync(mergeActiveMarker), 'merge helper child to hold the global merge lock');
+      await waitFor(() => fs.existsSync(mergeActiveMarker), 'merge helper child to hold the global merge lock', 90_000);
       const mergeRun = taskStore.reloadTask(threadId)?.execution?.run;
       assert.ok(mergeRun?.child?.birthId && mergeRun.mergeLockHelper?.birthId,
         'the validation command starts only after both v2 run binding and merge lock helper acknowledgement');
       recordProcessEvent('merge_helper_active');
       const competingMergeLock = new MeshFileLock(meshMergeLockPath(tempDir));
-      const stolenMergeLock = await competingMergeLock.acquire(undefined, undefined, 250);
+      const stolenMergeLock = await competingMergeLock.acquire(undefined, undefined, 10_000, true);
       assert.equal(stolenMergeLock, undefined, 'the global merge lock remains unavailable while the real Git hook child is alive');
       competingMergeLock.dispose();
       fs.writeFileSync(mergeReleaseMarker, 'release', 'utf8');
       recordProcessEvent('merge_helper_release_requested');
-      await waitFor(() => taskStore.getTask(threadId)?.status === 'completed', 'merge completion');
+      await waitFor(() => taskStore.getTask(threadId)?.status === 'completed', 'merge completion', 90_000);
       assert.equal(fs.existsSync(mergeActiveMarker), false, 'the merge hook child exited before lock release was acknowledged');
       const completed = taskStore.getTask(threadId)!;
       assert.equal(completed.reviewerSessionId, 'reviewer-session-fixed');
@@ -376,6 +384,7 @@ describe('MCPServer Protocol Tests', () => {
       release();
       mergeLock.dispose();
     } finally {
+      clearInterval(residentScan);
       try { fs.writeFileSync(mergeReleaseMarker, 'failure cleanup release', 'utf8'); } catch {}
       const mergeExitDeadline = Date.now() + 5000;
       while (fs.existsSync(mergeActiveMarker) && Date.now() < mergeExitDeadline) {
