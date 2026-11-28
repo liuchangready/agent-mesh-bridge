@@ -695,6 +695,74 @@ describe('Unified Execution Policy Tests', () => {
     }
   });
 
+  test('v2 decision resumes the same reviewer after its source run has exited', async () => {
+    const fixture = await setupFixture({ useFastLock: true });
+    try {
+      const thread = createThread('thread_review_decision_after_exit', 'review');
+      const control = thread.execution!;
+      const decision = {
+        id: 'review-decision', sourceRunId: 'exited-review-run', operationId: control.operationId,
+        generation: control.generation, phase: control.phase, round: control.round,
+        question: 'Approve local integration?', resumePoint: 'continue_review' as const, createdAt: thread.createdAt,
+      };
+      thread.status = 'wait_decision';
+      thread.rounds[0].status = 'completed';
+      thread.decision = decision;
+      thread.decisions = [decision];
+      fixture.addRunnableThread(thread);
+
+      const startExecution = fixture.controller.startExecution.bind(fixture.controller);
+      fixture.controller.startExecution = (...args) => {
+        const queued = fixture.store.reloadTask(thread.threadId);
+        assert.equal(queued?.status, 'queued');
+        assert.equal(queued?.execution?.run, undefined);
+        assert.equal(queued?.execution?.next?.sourceRunId, decision.sourceRunId);
+        return startExecution(...args);
+      };
+      const resumedSessions: Array<string | undefined> = [];
+      fixture.callbackManager.launchReviewer = async (task, round) => {
+        assert.match(round.prompt, /\[User Decision Answer\]:\nAuthorize local integration/);
+        resumedSessions.push(task.reviewerSessionId);
+        return { success: true, exitCode: 0 };
+      };
+
+      const updated = await fixture.controller.submitTaskDecision(thread.threadId, decision.id, 'Authorize local integration');
+      assert.equal(updated.decision?.answer, 'Authorize local integration');
+      assert.equal(updated.decisions?.[0].sourceRunId, decision.sourceRunId);
+      assert.equal(updated.execution?.generation, control.generation);
+      await fixture.controller.waitForActiveExecutions(3000);
+      assert.deepEqual(resumedSessions, [thread.reviewerSessionId]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test('v2 decision rejects a pending answer from a stale generation', async () => {
+    const fixture = await setupFixture({ useFastLock: true });
+    try {
+      const task = createThread('thread_stale_review_decision', 'review');
+      fixture.addRunnableThread(task);
+      const decision = await fixture.controller.requestTaskDecision(task.threadId, {
+        question: 'Proceed with this generation?', resumePoint: 'continue_review',
+      });
+      const pending = fixture.store.reloadTask(task.threadId)!;
+      await fixture.store.transitionExecution(task.threadId, pending.execution!.revision, (current) => {
+        current.execution!.generation++;
+      });
+
+      await assert.rejects(
+        fixture.controller.submitTaskDecision(task.threadId, decision.id, 'Proceed'),
+        /changed execution identity/,
+      );
+      const unchanged = fixture.store.reloadTask(task.threadId)!;
+      assert.equal(unchanged.status, 'wait_decision');
+      assert.equal(unchanged.decision?.answer, undefined);
+      assert.equal(unchanged.execution?.next, undefined);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   // Scenario 18: Anti-stale outcome ignores outdated runId / generation without corrupting task state
   test('Scenario 18: Anti-stale protection prevents older run callbacks from overwriting new run state', async () => {
     const fixture = await setupFixture({ useFastLock: true });

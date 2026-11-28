@@ -2698,7 +2698,7 @@ export class ExecutionController {
       throw new Error(`Decision ${decisionId} for task ${threadId} was already answered`);
     }
 
-    const resumePoint = thread.decision.resumePoint;
+    const { resumePoint, sourceRunId, round: decisionRound } = thread.decision;
     const targetPhase: ExecutionPhase =
       resumePoint === 'retry_merge' || resumePoint === 'continue_merge_resolution'
         ? 'merge'
@@ -2710,21 +2710,28 @@ export class ExecutionController {
       operationId: thread.execution.operationId,
       generation: thread.execution.generation,
       phase: thread.execution.phase,
+      round: thread.execution.round,
       runId: thread.execution.run?.id,
     };
     const updated = await this.transitionTask(threadId, (task) => {
       const control = task.execution;
-      if (task.cleanup || task.status !== 'wait_decision' || !task.decision || task.decision.id !== decisionId || task.decision.answer ||
+      const pending = task.decision;
+      // The source run may settle before or during this write. The decision
+      // retains its identity, and any run still present must be that source.
+      if (task.cleanup || task.status !== 'wait_decision' || pending?.id !== decisionId || pending.answer ||
           control?.version !== 2 || control.operationId !== captured.operationId || control.generation !== captured.generation ||
-          control.phase !== captured.phase || (control.run?.id && control.run.id !== captured.runId) ||
-          task.decision.sourceRunId !== captured.runId) {
+          control.phase !== captured.phase || control.round !== captured.round ||
+          pending.operationId !== control.operationId || pending.generation !== control.generation || pending.phase !== control.phase ||
+          pending.round !== decisionRound || pending.resumePoint !== resumePoint || pending.sourceRunId !== sourceRunId ||
+          (captured.runId !== undefined && captured.runId !== sourceRunId) ||
+          (control.run && control.run.id !== captured.runId)) {
         throw new Error(`Decision ${decisionId} changed execution identity before its answer could be committed.`);
       }
       if (control.next) {
         throw new Error(`Decision ${decisionId} cannot replace an existing durable handoff from run ${control.next.sourceRunId || 'unknown'}.`);
       }
       const answeredRecord: TaskDecisionRecord = {
-        ...task.decision, answer, answeredAt: new Date().toISOString(), answeredBy: by,
+        ...pending, answer, answeredAt: new Date().toISOString(), answeredBy: by,
       };
       if (task.decisions) {
         const index = task.decisions.findIndex((entry) => entry.id === decisionId);
@@ -2745,7 +2752,7 @@ export class ExecutionController {
         phase: targetPhase,
         round: control.round,
         purpose: control.purpose,
-        sourceRunId: control.run?.id,
+        sourceRunId: answeredRecord.sourceRunId,
       };
       if (control.run) {
         control.run.state = 'stopping';
