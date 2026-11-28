@@ -54,6 +54,7 @@ import {
   RunIdentity,
 } from './process-binding';
 import { requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
+import { writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { CancellationRegistry } from './cancellation-registry';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
 import { roundExecutionLogPath } from './round-log';
@@ -2806,6 +2807,29 @@ export class ExecutionController {
         round.status = 'running';
         round.error = undefined;
       }
+      const bootstrap = t.reviewBootstrap;
+      const retryBootstrap = e.phase === 'review' && e.purpose === 'bootstrap' && bootstrap?.phase === 'failed';
+      if (retryBootstrap) {
+        if (t.workspace?.dispatchAccepted === false || !t.artifactDir) {
+          throw new Error(`Cannot retry reviewer bootstrap for ${threadId}: accepted dispatch and task artifact directory are required.`);
+        }
+        const round = t.rounds.find(entry => entry.round === e.round && entry.type === 'initial');
+        if (!round) throw new Error('Cannot retry reviewer bootstrap: initial work round is missing.');
+
+        // Rotate the credential before publishing pending under the task lock.
+        // If the ledger write fails, the failed bootstrap still cannot confirm it.
+        if (!writeReviewerBootstrapToken({
+          threadId,
+          token: crypto.randomUUID(),
+          agent: t.initiatorAgent,
+          createdAt: new Date(this.wallClockNow()).toISOString(),
+        }, this.storageDir, t.artifactDir)) {
+          throw new Error(`Cannot retry reviewer bootstrap for ${threadId}: could not write a new credential.`);
+        }
+        t.reviewBootstrap = { phase: 'pending', attempts: bootstrap.attempts };
+        round.status = 'running';
+        round.error = undefined;
+      }
       clearTaskFailure(t);
       e.generation += 1;
       e.attempt = 0;
@@ -2813,7 +2837,7 @@ export class ExecutionController {
       e.budget.spentActiveMs = 0;
       e.run = undefined;
       e.queue = undefined;
-      if (!this.ownsRuns) t.status = 'queued';
+      if (retryBootstrap || !this.ownsRuns) t.status = 'queued';
     });
     const nextGen = updated.execution?.generation ?? captured.generation + 1;
     await this.startExecution(threadId, captured.phase, { allowStates: ['failed', 'queued'], generation: nextGen });

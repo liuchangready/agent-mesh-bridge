@@ -1,6 +1,8 @@
 import { test, describe } from 'node:test';
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
 import * as os from 'node:os';
+import * as path from 'node:path';
 
 import {
   DEFAULT_EXECUTION_BUDGET_MS,
@@ -12,6 +14,12 @@ import { getProcessBirthId } from '../bridge/platform';
 import { saveBridgePolicy } from '../bridge/bridge-policy';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { ReworkController } from '../bridge/rework-controller';
+import {
+  confirmReviewerBootstrapTask,
+  readReviewerBootstrapToken,
+  reviewerBootstrapTokenPath,
+  writeReviewerBootstrapToken,
+} from '../bridge/reviewer-bootstrap';
 import { testWorkspace } from './workspace-fixture';
 import {
   FastInMemoryLock,
@@ -21,6 +29,78 @@ import {
 } from './unified-execution-fixture';
 
 describe('Unified Execution Policy Tests', () => {
+  function failedBootstrap(threadId: string, artifactDir: string): DelegationThread {
+    const task = createThread(threadId, 'review');
+    task.artifactDir = artifactDir;
+    task.workspace.dispatchAccepted = true;
+    task.status = 'failed';
+    task.execution!.purpose = 'bootstrap';
+    task.reviewBootstrap = { phase: 'failed', attempts: 1, lastError: 'Reviewer could not connect' };
+    task.failure = { stage: 'bootstrap', reason: task.reviewBootstrap.lastError!, at: task.createdAt, round: 1 };
+    task.rounds[0].status = 'failed';
+    task.rounds[0].error = task.failure.reason;
+    return task;
+  }
+
+  test('retry of a failed bootstrap confirms a fresh credential and starts the original developer round', async () => {
+    const fixture = await setupFixture({ useFastLock: true });
+    try {
+      const task = failedBootstrap('thread_bootstrap_retry', path.join(fixture.dir, 'task-artifacts'));
+      fixture.addRunnableThread(task);
+      const oldToken = 'expired-bootstrap-credential';
+      assert.ok(writeReviewerBootstrapToken({
+        threadId: task.threadId,
+        token: oldToken,
+        agent: task.initiatorAgent,
+        createdAt: task.createdAt,
+        hostPid: 1234,
+      }, fixture.dir, task.artifactDir));
+
+      fixture.runner.setOnExecute(async (options) => {
+        if (options.role !== 'bootstrap') return;
+        const current = fixture.store.reloadTask(task.threadId)!;
+        assert.equal(current.reviewBootstrap?.phase, 'pending');
+        assert.equal(current.rounds[0].status, 'running');
+        assert.equal(current.rounds[0].error, undefined);
+        assert.equal(options.receiverSessionId, task.reviewerSessionId);
+        const credential = readReviewerBootstrapToken(task.threadId, fixture.dir, task.artifactDir)!;
+        assert.equal(credential.hostPid, undefined);
+        await assert.rejects(confirmReviewerBootstrapTask(fixture.store, task.threadId, { token: oldToken }, fixture.dir), /token mismatch/);
+        await confirmReviewerBootstrapTask(fixture.store, task.threadId, { token: credential.token }, fixture.dir);
+        return { actualSessionId: task.reviewerSessionId };
+      });
+
+      await fixture.controller.retryOperation(task.threadId);
+      await fixture.controller.waitForActiveExecutions(5000);
+      const current = fixture.store.reloadTask(task.threadId)!;
+      assert.equal(current.reviewBootstrap?.phase, 'confirmed');
+      assert.equal(current.execution?.generation, 2);
+      assert.equal(current.reviewerSessionId, task.reviewerSessionId);
+      assert.equal(current.receiverSessionId, task.receiverSessionId);
+      assert.equal(current.rounds[0].error, undefined);
+      assert.ok(fixture.runner.executions.some(call => call.taskThreadId === task.threadId && call.taskRound === 1));
+      assert.equal(readReviewerBootstrapToken(task.threadId, fixture.dir, task.artifactDir), undefined);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test('failed bootstrap remains failed when its replacement credential cannot be written', async () => {
+    const fixture = await setupFixture({ useFastLock: true });
+    try {
+      const task = failedBootstrap('thread_bootstrap_retry_no_token', path.join(fixture.dir, 'task-artifacts'));
+      fixture.addRunnableThread(task);
+      fs.mkdirSync(reviewerBootstrapTokenPath(task.threadId, fixture.dir, task.artifactDir), { recursive: true });
+      const before = fixture.store.reloadTask(task.threadId);
+
+      await assert.rejects(fixture.controller.retryOperation(task.threadId), /could not write a new credential/);
+      assert.deepEqual(fixture.store.reloadTask(task.threadId), before);
+      assert.equal(fixture.runner.executions.length, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test('v2 scan makes one merge lock attempt in durable waiting order', async (t) => {
     let now = Date.now();
     const fixture = await setupFixture({ useFastLock: true, wallClockNow: () => now });
