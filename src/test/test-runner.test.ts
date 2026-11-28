@@ -39,3 +39,34 @@ test('test runner prioritizes long files, discovers nested tests and propagates 
   assert.equal(missing.status, 1, missing.stderr || missing.stdout);
   assert.ok(missing.stderr.includes('No compiled tests found'));
 });
+
+test('test runner ignores the retired compactor artifact but rejects other unmapped tests', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-test-runner-retired-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const tests = path.join(root, 'out', 'test');
+  fs.mkdirSync(tests, { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'agent-mesh-bridge' }));
+  fs.writeFileSync(path.join(tests, 'test-runner.test.js'), "require('node:test').test('mapped test runs', () => {});");
+  fs.writeFileSync(
+    path.join(tests, 'context-compactor.test.js'),
+    "throw new Error('retired incremental-build artifact must be ignored');",
+  );
+
+  const runner = path.resolve(__dirname, '../../scripts/test.cjs');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const execute = () => spawnSync(process.execPath, [runner], {
+    cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+  });
+
+  const staleArtifactOnly = execute();
+  assert.equal(staleArtifactOnly.status, 0, staleArtifactOnly.stderr || staleArtifactOnly.stdout);
+  assert.ok(staleArtifactOnly.stdout.includes('mapped test runs'));
+
+  fs.writeFileSync(path.join(tests, 'unmapped.test.js'), "require('node:test').test('unknown test', () => {});");
+  const unknownArtifact = execute();
+  assert.equal(unknownArtifact.status, 1);
+  assert.ok(unknownArtifact.stderr.includes('Unmapped test file(s) found'));
+  assert.ok(unknownArtifact.stderr.includes('unmapped.test.js'));
+  assert.ok(!unknownArtifact.stderr.includes('context-compactor.test.js'));
+});

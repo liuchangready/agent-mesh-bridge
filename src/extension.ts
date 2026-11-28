@@ -285,7 +285,6 @@ export function activate(context: vscode.ExtensionContext) {
     const bridgeCfg = vscode.workspace.getConfiguration('agentMeshBridge');
     saveBridgePolicy({
       gitPath: vscode.workspace.getConfiguration('git').get<string | string[] | null>('path') ?? [],
-      contextCompaction: bridgeCfg.get<boolean>('contextCompaction', true),
       nativeSessionCompaction: {
         mode: bridgeCfg.get<'off' | 'auto'>('nativeSessionCompaction.mode', 'off'),
       },
@@ -1662,7 +1661,6 @@ export function activate(context: vscode.ExtensionContext) {
         !e.affectsConfiguration('agentMeshBridge.defaultAgent') &&
         !e.affectsConfiguration('agentMeshBridge.taskDataRoot') &&
         !e.affectsConfiguration('agentMeshBridge.requireModelApproval') &&
-        !e.affectsConfiguration('agentMeshBridge.contextCompaction') &&
         !e.affectsConfiguration('agentMeshBridge.nativeSessionCompaction') &&
         !e.affectsConfiguration('agentMeshBridge.concurrency') &&
         !e.affectsConfiguration('agentMeshBridge.reviewStallTimeoutMinutes')

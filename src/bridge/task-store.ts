@@ -1807,6 +1807,17 @@ export class TaskStore extends EventEmitter {
     identity?: any,
   ): any {
     if (this.isTaskTombstoned(threadId)) return undefined;
+    // Keep these fields readable and merge-protected for old ledger records,
+    // but never let round updates create new v1 compaction records.
+    if (
+      roundUpdate.isCompacted !== undefined ||
+      roundUpdate.compactSummary !== undefined ||
+      roundUpdate.rawOutputFilePath !== undefined ||
+      roundUpdate.outputBytes !== undefined
+    ) {
+      console.warn(`[TaskStore] Refusing retired ledger compaction write for ${threadId} round ${roundNumber}`);
+      return undefined;
+    }
     this.ensureUpToDate();
     let thread = this.tasks.get(threadId);
     const file = this.threadFilePath(threadId);
@@ -1863,86 +1874,10 @@ export class TaskStore extends EventEmitter {
 
       // V2 ROUND NUMBER BINDING: credentials must match current execution round
       if (roundNumber !== thread.execution.round) {
-        if (roundNumber >= thread.execution.round) {
-          console.warn(`[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: latest round cannot be compacted`);
-          return undefined;
-        }
-        const isCompaction = roundUpdate.isCompacted === true || roundUpdate.compactSummary !== undefined;
-        if (!isCompaction) {
-          console.warn(
-            `[TaskStore] Refusing round update for ${threadId}: credentials for round ${thread.execution.round} cannot modify historical round ${roundNumber}`,
-          );
-          return undefined;
-        }
-
-        // Compaction validation (Rule 20 / Issue 3):
-        const targetRound = thread.rounds.find((r) => r.round === roundNumber);
-        if (!targetRound) return undefined;
-
-        if (targetRound.status !== 'completed' && targetRound.status !== 'failed') {
-          console.warn(`[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: round is not terminal (${targetRound.status})`);
-          return undefined;
-        }
-
-        const triggeringRound = thread.rounds.find((r) => r.round === thread.execution!.round);
-        const latestAssessedRound = [...thread.rounds]
-          .reverse()
-          .find((r) => r.round >= roundNumber && r.assessment?.success !== undefined);
-        const triggerSuccessful =
-          triggeringRound?.assessment?.success === true ||
-          latestAssessedRound?.assessment?.success === true;
-        if (!triggerSuccessful) {
-          console.warn(
-            `[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: no successful trigger round assessment found`,
-          );
-          return undefined;
-        }
-
-        if (
-          roundUpdate.status !== undefined ||
-          roundUpdate.error !== undefined ||
-          roundUpdate.interruption !== undefined ||
-          roundUpdate.prompt !== undefined ||
-          roundUpdate.type !== undefined ||
-          roundUpdate.round !== undefined ||
-          roundUpdate.timestamp !== undefined
-        ) {
-          console.warn(
-            `[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: compaction update contains forbidden control/evidence fields`,
-          );
-          return undefined;
-        }
-
-        if (!roundUpdate.rawOutputFilePath || typeof roundUpdate.rawOutputFilePath !== 'string') {
-          console.warn(
-            `[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: rawOutputFilePath must be provided`,
-          );
-          return undefined;
-        }
-        if (!fs.existsSync(roundUpdate.rawOutputFilePath)) {
-          console.warn(
-            `[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: rawOutputFilePath does not exist on disk`,
-          );
-          return undefined;
-        }
-        try {
-          const stat = fs.statSync(roundUpdate.rawOutputFilePath);
-          if (!stat.isFile() || stat.size === 0) {
-            console.warn(
-              `[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: rawOutputFilePath is not a non-empty regular file`,
-            );
-            return undefined;
-          }
-          const rawContent = fs.readFileSync(roundUpdate.rawOutputFilePath, 'utf8');
-          if (targetRound.output && rawContent !== targetRound.output && !rawContent.includes(targetRound.output)) {
-            console.warn(
-              `[TaskStore] Refusing compaction for ${threadId} round ${roundNumber}: rawOutputFilePath does not match original target round output`,
-            );
-            return undefined;
-          }
-        } catch {
-          return undefined;
-        }
+        console.warn(
+          `[TaskStore] Refusing round update for ${threadId}: credentials for round ${thread.execution.round} cannot modify historical round ${roundNumber}`,
+        );
+        return undefined;
       }
 
       // Check if there are any allowed updates to apply
@@ -1957,10 +1892,6 @@ export class TaskStore extends EventEmitter {
         roundUpdate.executorAgent !== undefined ||
         roundUpdate.executorModel !== undefined ||
         roundUpdate.nativeSessionCompactions !== undefined ||
-        roundUpdate.rawOutputFilePath !== undefined ||
-        roundUpdate.compactSummary !== undefined ||
-        roundUpdate.isCompacted !== undefined ||
-        roundUpdate.outputBytes !== undefined ||
         interruption !== undefined ||
         Boolean(receiverSessionId && receiverSessionId !== thread.receiverSessionId) ||
         Boolean(callerSessionId && callerSessionId !== thread.callerSessionId) ||
@@ -1991,42 +1922,7 @@ export class TaskStore extends EventEmitter {
         }
 
         if (roundNumber !== current.execution.round) {
-          if (roundNumber >= current.execution.round) return undefined;
-          const isCompaction = roundUpdate.isCompacted === true || roundUpdate.compactSummary !== undefined;
-          if (!isCompaction) return undefined;
-          const target = current.rounds.find((r) => r.round === roundNumber);
-          if (!target) return undefined;
-          if (target.status !== 'completed' && target.status !== 'failed') return undefined;
-          const triggeringRound = current.rounds.find((r) => r.round === current.execution!.round);
-          const latestAssessedRound = [...current.rounds]
-            .reverse()
-            .find((r) => r.round >= roundNumber && r.assessment?.success !== undefined);
-          const triggerSuccessful =
-            triggeringRound?.assessment?.success === true ||
-            latestAssessedRound?.assessment?.success === true;
-          if (!triggerSuccessful) return undefined;
-          if (!roundUpdate.rawOutputFilePath || !fs.existsSync(roundUpdate.rawOutputFilePath)) return undefined;
-          try {
-            const stat = fs.statSync(roundUpdate.rawOutputFilePath);
-            if (!stat.isFile() || stat.size === 0) return undefined;
-            const rawContent = fs.readFileSync(roundUpdate.rawOutputFilePath, 'utf8');
-            if (target.output && rawContent !== target.output && !rawContent.includes(target.output)) return undefined;
-          } catch {
-            return undefined;
-          }
-
-          if (roundUpdate.output !== undefined) target.output = roundUpdate.output;
-          target.isCompacted = true;
-          if (roundUpdate.compactSummary) target.compactSummary = roundUpdate.compactSummary;
-          if (roundUpdate.rawOutputFilePath) target.rawOutputFilePath = roundUpdate.rawOutputFilePath;
-          if (roundUpdate.outputBytes) target.outputBytes = roundUpdate.outputBytes;
-          current.updatedAt = new Date().toISOString();
-          ensureFinalSummary(current);
-          this.persistThread(current);
-          this.tasks.set(threadId, current);
-          this.writeAggregate();
-          this.emit('changed', Array.from(this.tasks.values()), [threadId]);
-          return current;
+          return undefined;
         }
 
         const targetRound = current.rounds.find((r) => r.round === roundNumber);
@@ -2048,10 +1944,6 @@ export class TaskStore extends EventEmitter {
         if (roundUpdate.executorAgent !== undefined) targetRound.executorAgent = roundUpdate.executorAgent;
         if (roundUpdate.executorModel !== undefined) targetRound.executorModel = roundUpdate.executorModel;
         if (roundUpdate.nativeSessionCompactions !== undefined) targetRound.nativeSessionCompactions = roundUpdate.nativeSessionCompactions;
-        if (roundUpdate.rawOutputFilePath !== undefined) targetRound.rawOutputFilePath = roundUpdate.rawOutputFilePath;
-        if (roundUpdate.compactSummary !== undefined) targetRound.compactSummary = roundUpdate.compactSummary;
-        if (roundUpdate.isCompacted !== undefined) targetRound.isCompacted = roundUpdate.isCompacted;
-        if (roundUpdate.outputBytes !== undefined) targetRound.outputBytes = roundUpdate.outputBytes;
         if (interruption) {
           targetRound.interruption = interruption;
           appendInterruption(current, interruption);
