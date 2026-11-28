@@ -42,7 +42,6 @@ import {
   probeProcessIdentityAsync,
 } from './platform';
 import { ConcurrencyPolicy, concurrencyPolicy } from './bridge-policy';
-import { appendCompactionProtocol } from './context-compactor';
 import {
   assessRunLaunchEvidence,
   sampleChildDescendants,
@@ -1753,10 +1752,7 @@ export class ExecutionController {
     if (!round) return { ok: false, code: 'NO_ROUND', reason: 'No round to execute' };
 
     const isRework = shouldResumeNativeSession(thread, round);
-    let promptText = round.prompt;
-    if (isRework) {
-      promptText = appendCompactionProtocol(promptText, round.round);
-    }
+    const promptText = round.prompt;
 
     const limitMs = thread.execution?.budget?.limitMs ?? this.defaultBudgetLimitMs;
     const spentActiveMs = thread.execution?.budget?.spentActiveMs ?? 0;

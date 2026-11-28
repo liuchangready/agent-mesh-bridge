@@ -16,7 +16,6 @@ import {
 } from '../bridge/token-usage-collector';
 import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { TaskStore } from '../bridge/task-store';
-import { ContextCompactor } from '../bridge/context-compactor';
 import { taskArtifactBase, taskWorkerLogDir } from '../bridge/round-log';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
 import { NativeSessionLock } from '../bridge/native-session-lock';
@@ -429,45 +428,6 @@ describe('token usage - durability', () => {
     available: true,
     attempts: 1,
     collectedAt: new Date().toISOString(),
-  });
-
-  test('lagged context compaction keeps the token metadata', () => {
-    const { store } = makeStore();
-    const thread = makeThread([
-      {
-        round: 1,
-        type: 'initial',
-        prompt: 'p1',
-        output: 'x'.repeat(4_000),
-        durationMs: 1,
-        status: 'completed',
-        timestamp: new Date().toISOString(),
-        executorAgent: 'codex',
-        executorModel: 'gpt-6-sol',
-        tokenUsage: usage(1_234),
-      },
-      {
-        round: 2,
-        type: 'rework',
-        prompt: 'p2',
-        output: 'current',
-        durationMs: 1,
-        status: 'completed',
-        timestamp: new Date().toISOString(),
-      },
-    ]);
-    store.upsertTask(thread);
-
-    new ContextCompactor(store, { enabled: true, minCompactionChars: 100 }).compactPrecedingRound({
-      threadId: thread.threadId,
-      currentRoundNumber: 2,
-    });
-
-    const first = store.getTask(thread.threadId)!.rounds.find((r) => r.round === 1)!;
-    assert.strictEqual(first.isCompacted, true);
-    assert.strictEqual(first.tokenUsage?.totalTokens, 1_234);
-    assert.strictEqual(first.executorAgent, 'codex');
-    assert.strictEqual(first.executorModel, 'gpt-6-sol');
   });
 
   test('a stale writer cannot erase the token metadata', () => {

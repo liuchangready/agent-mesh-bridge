@@ -353,17 +353,10 @@ export type RoundType = 'initial' | 'rework' | 'approval';
 
 export type RoundStatus = 'running' | 'paused' | 'completed' | 'failed';
 
-/**
- * How an archived round's hot-storage summary was produced.
- *
- * `agent_protocol_envelope`: the receiver itself emitted a `<context_compaction>`
- * block while finishing a later round (semantic, preferred).
- * `deterministic_truncation`: the agent did not comply, so the bridge kept a
- * bounded head/tail excerpt plus a pointer to the full archive (always works).
- */
+/** Historical source marker retained for reading previously compacted rounds. */
 export type CompactionSource = 'agent_protocol_envelope' | 'deterministic_truncation';
 
-/** Bounded summary that replaces a bulky historical round in the hot ledger. */
+/** Historical bounded summary retained for previously compacted rounds. */
 export interface CompactedContextSummary {
   /** 1-2 sentences describing what that round decided. */
   headline: string;
@@ -609,8 +602,8 @@ export interface DelegationRound {
    * Token accounting for this round.
    *
    * Structured execution metadata: like `assessment` and `touchedFiles` it must
-   * survive the lagged context compaction (the compactor may only rewrite
-   * `output`).
+   * survive updates to legacy compacted rounds; only their output payload may
+   * be represented by a historical summary.
    */
   tokenUsage?: TokenUsageMetrics;
   nativeSessionCompactions?: NativeSessionCompactionOperation[];

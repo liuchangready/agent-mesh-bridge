@@ -15,9 +15,6 @@ import { AgentId } from './types';
 
 export const BRIDGE_POLICY_FILENAME = 'bridge-policy.json';
 
-/** Rounds shorter than this are already cheap to keep verbatim. */
-export const DEFAULT_COMPACTION_MIN_CHARS = 1500;
-
 /**
  * Bounded-concurrency switches.
  *
@@ -42,13 +39,6 @@ export interface BridgePolicy {
   gitPath?: string | string[];
   /** Bridge-controlled native session maintenance; shipped disabled until certification. */
   nativeSessionCompaction?: { mode?: 'off' | 'auto' };
-  /**
-   * Condense the previous round's output once a later round has completed.
-   * Defaults to true; only an explicit `false` disables it.
-   */
-  contextCompaction?: boolean;
-  /** Outputs at or below this many characters stay verbatim. */
-  contextCompactionMinChars?: number;
   /** Optional best-effort slot limits (disabled means unlimited). */
   concurrency?: {
     enabled?: boolean;
@@ -93,8 +83,8 @@ export function readBridgePolicy(root?: string): BridgePolicy {
 /**
  * Merge a policy patch into the mirrored snapshot.
  *
- * Non-finite / negative thresholds are ignored so a bad value cannot turn every
- * round into a compaction candidate.
+ * Values that are no longer part of the policy are dropped when the snapshot
+ * is next written.
  */
 export function saveBridgePolicy(patch: BridgePolicy, root?: string): BridgePolicy {
   const current = readBridgePolicy(root);
@@ -106,16 +96,8 @@ export function saveBridgePolicy(patch: BridgePolicy, root?: string): BridgePoli
     if (paths.length > 0) next.gitPath = paths;
     else delete next.gitPath;
   }
-  if (patch.contextCompaction !== undefined) {
-    next.contextCompaction = patch.contextCompaction !== false;
-  }
-  if (
-    patch.contextCompactionMinChars !== undefined &&
-    Number.isFinite(patch.contextCompactionMinChars) &&
-    patch.contextCompactionMinChars >= 0
-  ) {
-    next.contextCompactionMinChars = Math.floor(patch.contextCompactionMinChars);
-  }
+  delete (next as any).contextCompaction;
+  delete (next as any).contextCompactionMinChars;
   if (patch.nativeSessionCompaction?.mode === 'off' || patch.nativeSessionCompaction?.mode === 'auto') {
     next.nativeSessionCompaction = { mode: patch.nativeSessionCompaction.mode };
   }
@@ -158,20 +140,8 @@ export function saveBridgePolicy(patch: BridgePolicy, root?: string): BridgePoli
   return next;
 }
 
-/** Compaction is on unless the user explicitly turned it off. */
-export function isContextCompactionEnabled(root?: string): boolean {
-  return readBridgePolicy(root).contextCompaction !== false;
-}
-
 export function nativeSessionCompactionMode(root?: string): 'off' | 'auto' {
   return readBridgePolicy(root).nativeSessionCompaction?.mode === 'auto' ? 'auto' : 'off';
-}
-
-export function contextCompactionMinChars(root?: string): number {
-  const value = readBridgePolicy(root).contextCompactionMinChars;
-  return Number.isFinite(value) && (value as number) >= 0
-    ? Math.floor(value as number)
-    : DEFAULT_COMPACTION_MIN_CHARS;
 }
 
 /**

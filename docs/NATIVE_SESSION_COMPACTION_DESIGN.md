@@ -2,14 +2,14 @@
 
 > 版本：0.2 · 状态：已实现并通过专用 reviewer 验收；自动维护默认关闭，未经本机路径/版本/provider 认证的适配保持 `needs_validation`。
 > 设计基线：2026-11-06 用户批准的 0.1 快照。该快照是本任务输入；原始 `D:\agent_bridge\docs\NATIVE_SESSION_COMPACTION_DESIGN.md` 未从集成 ref 带入，本次不读取或覆盖用户 checkout。
-> 前置设计：[账本上下文滞后压缩 v1](CONTEXT_COMPACTION_DESIGN.md)。本设计只增加原生会话层，不改变 v1 的账本规则。
+> 前置设计：[账本上下文滞后压缩 v1](CONTEXT_COMPACTION_DESIGN.md)。本设计只覆盖原生会话层；账本压缩 v1 写入路径已下线，旧记录读取规则见对应说明。
 > 2026-11-20 后续生命周期设计：[锁与队列精简](LOCK_AND_QUEUE_SIMPLIFICATION_DESIGN.md)以固定会话归属、覆盖真实退出的唯一 v2 run 及 cleanup 替代 Bridge 角色/会话运行租约。本文第 4 节租约顺序仍为当前生产实现；下一版自动维护沿用业务 run，paused 显式维护占用同角色 maintenance run，不再独立取 session 锁。原生控制面、最小权限、同 turn 完成与持久恢复证据及自动维护默认关闭的约束不变；未完成全部接线、验收与停机预检前不得删除生产保护。
 
 ## 1. 不变量
 
 - 业务 thread、原生 session ID、任务 worktree、分支、审批 SHA 和本次合法模型路由保持不变。原生压缩只能通过接收 Agent 支持的控制面完成，禁止直接写 rollout、JSONL、SQLite、protobuf 或 zstd 文件，禁止把 `/compact` 当作后台 API，也不以模型摘要、截断返回值或新会话冒充压缩。
 - 只维护 Bridge 能证明由当前任务角色独占的 developer 或 dedicated reviewer 会话。legacy `callerSessionId` 永不自动维护。首轮 session 尚未捕获、bootstrap pending、活跃 turn、暂停未恢复、失败通知、终态、已归档或已删除任务不自动维护。
-- `contextCompaction` 胶囊仍只用于账本展示。恢复资料由可信账本、Git 元数据和本轮证据确定性生成，二者互不替代，也不改变审批结论。
+- 历史账本中的 `contextCompaction` 胶囊只作为旧轮摘要展示；新执行不再请求或生成该胶囊。恢复资料由可信账本、Git 元数据和本轮证据确定性生成，二者互不替代，也不改变审批结论。
 - 维护和业务轮使用不同结果判据。业务仍要求零退出码及有效最终文本；维护不要求 assistant 文本，但必须具备本次 thread 的压缩 item 完成、对应 completed turn、关闭后同 ID 恢复且压缩 item 在持久历史可见的证据。RPC ACK、metadata、旧 turn 或不相关 thread 事件均不算成功。
 
 ## 2. 能力状态
@@ -76,9 +76,9 @@ Codex RPC 的空对象响应只是受理。当前 Codex 0.164.0-alpha.11.1 实�
 
 ## 10. 账本 v1 的版本边界
 
-`CONTEXT_COMPACTION_DESIGN.md` v1 的“账本卫生、不碰原生会话”只描述 v1 的 `round.output` 归档与卡片压缩，不是对新增原生维护的禁令。v1 全部保证继续有效：最新业务轮与审阅证据原样保留；胶囊不驱动控制流或回填 prompt；最佳努力归档；不得改写原生会话来实现 v1。原生压缩是独立、显式版本化的 v2 行为，只走已认证原生控制面并保持 ID。
+`CONTEXT_COMPACTION_DESIGN.md` 记录账本压缩 v1 的历史设计；其账本写入器和 prompt 协议已下线。当前保留旧轮 `isCompacted` / 摘要的兼容读取、任务目录 `.output.md` 原文分页读取、有界历史视图与防止陈旧写入覆盖旧压缩轮的保护，不再创建或改写新的账本压缩记录。原生压缩是独立、显式版本化的 v2 行为，只走已认证原生控制面并保持 ID。
 
-相关铁律精确调整：第 7/10 条的无人值守全权限参数仍仅用于业务开发；维护为拒绝交互、最小权限及有界 stdio RPC 例外。第 11/12/17/22 条补充同 thread、session、worktree 与角色；进程退出前持有 session 写租约。第 15 条只对业务保持最终文本双条件，维护按结构化原生证据判定。第 18 条模型路由不变。第 20 条 v1 的账本约束保留，新增独立原生层。第 21 条轮级组件归一计量。第 23 条维护资料随任务归档/删除，legacy 会话不清理。
+相关铁律精确调整：第 7/10 条的无人值守全权限参数仍仅用于业务开发；维护为拒绝交互、最小权限及有界 stdio RPC 例外。第 11/12/17/22 条补充同 thread、session、worktree 与角色；进程退出前持有 session 写租约。第 15 条只对业务保持最终文本双条件，维护按结构化原生证据判定。第 18 条模型路由不变。第 20 条规定旧账本压缩记录的兼容读取，不再启用 v1 写入。第 21 条轮级组件归一计量。第 23 条维护资料随任务归档/删除，legacy 会话不清理。
 
 ## 11. 验收记录
 
