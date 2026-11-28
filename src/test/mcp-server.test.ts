@@ -259,6 +259,7 @@ describe('MCPServer Protocol Tests', () => {
     };
     let bootstrapSeen = false;
     let developerCalls = 0;
+    let reworkPrompt = '';
     let reviewCalls = 0;
     let requesterSessionUsed = false;
     try {
@@ -275,6 +276,7 @@ describe('MCPServer Protocol Tests', () => {
         }
         bootstrapStage = 'business_runner';
         developerCalls++;
+        if (developerCalls === 2) reworkPrompt = options.prompt;
         recordProcessEvent('developer_runner_start', undefined, `round=${developerCalls}`);
         fs.writeFileSync(path.join(options.cwd, `round-${developerCalls}.txt`), `work ${developerCalls}\n`);
         await controlledChild(options.onChildPid);
@@ -344,6 +346,7 @@ describe('MCPServer Protocol Tests', () => {
       assert.ok(firstReworkPid, 'the rework decision must be tied to its real reviewer child');
       await waitFor(() => processEvents.some((event) => event.event === 'child_exit_callback_ack' && event.pid === firstReworkPid), 'reviewer child close and run exit ACK');
       await waitFor(() => developerCalls >= 2, 'next consumption after reviewer exit ACK');
+      assert.doesNotMatch(reworkPrompt, /context_compaction|胶囊/);
       await waitFor(() => reviewCalls >= 2, 'second review');
       await waitFor(() => fs.existsSync(mergeActiveMarker), 'merge helper child to hold the global merge lock');
       const mergeRun = taskStore.reloadTask(threadId)?.execution?.run;
@@ -850,7 +853,7 @@ describe('MCPServer Protocol Tests', () => {
     }
   });
 
-  test('get_thread_details condenses older rounds and get_round_raw_log pages the archive', async () => {
+  test('get_thread_details preserves legacy compacted rounds and bounds ordinary history', async () => {
     const call = async (name: string, args: any) =>
       mcpServer.handleRpcMessage({
         jsonrpc: '2.0',
@@ -862,6 +865,7 @@ describe('MCPServer Protocol Tests', () => {
 
     const threadId = 'thread_capsule_projection';
     const longOutput = 'A'.repeat(9_000);
+    const legacyOriginal = 'legacy original output '.repeat(400);
     const now = new Date().toISOString();
     const round = (
       roundNumber: number,
@@ -888,50 +892,68 @@ describe('MCPServer Protocol Tests', () => {
       initiatorAgent: 'codex',
       targetAgent: 'claude_code',
       status: 'reviewing',
-      currentRound: 3,
+      currentRound: 4,
       createdAt: now,
       updatedAt: now,
       receiverSessionId: 'session-abcdef12',
       workspace: testWorkspace(tempDir),
       summary: { lastPromptSnippet: '', lastOutputSnippet: '', totalDurationMs: 3 },
       rounds: [
-        round(1, 'initial', longOutput),
+        {
+          ...round(1, 'initial', 'legacy compact summary card'),
+          isCompacted: true,
+          compactSummary: { headline: 'legacy compact summary', touchedFiles: [], resolvedIssues: [], longTermConstraints: [], metrics: { originalChars: legacyOriginal.length, compactedChars: 27, compressionRatio: 0.01, compactedAt: now, source: 'deterministic_truncation' } },
+          rawOutputFilePath: roundOutputArchivePath(threadId, 1, tempDir),
+        },
         round(2, 'rework', longOutput),
-        round(3, 'rework', 'latest output'),
+        round(3, 'rework', longOutput),
+        round(4, 'rework', 'latest output'),
       ],
     });
 
+    const legacyArchive = roundOutputArchivePath(threadId, 1, tempDir);
+    fs.mkdirSync(path.dirname(legacyArchive), { recursive: true });
+    fs.writeFileSync(legacyArchive, legacyOriginal, 'utf8');
+
     // Default view: latest verbatim, older oversized rounds excerpted, no logs.
     const details = payload(await call('get_thread_details', { threadId }));
-    assert.strictEqual(details.rounds[2].output, 'latest output');
-    assert.strictEqual(details.rounds[0].outputTruncated, true);
-    assert.ok(details.rounds[0].output.length < longOutput.length);
-    assert.match(details.rounds[0].recallHint, /get_round_raw_log/);
+    assert.strictEqual(details.rounds[3].output, 'latest output');
+    assert.equal(details.rounds[0].isCompacted, true);
+    assert.equal(details.rounds[0].compactSummary.headline, 'legacy compact summary');
+    assert.equal(details.rounds[0].output, 'legacy compact summary card');
+    assert.strictEqual(details.rounds[1].outputTruncated, true);
+    assert.ok(details.rounds[1].output.length < longOutput.length);
+    assert.match(details.rounds[1].recallHint, /get_round_raw_log/);
     assert.strictEqual(details.recentLogs, undefined, 'log dump is opt-in');
     assert.ok(details.fullHistoryHint);
 
     // Opting in still returns the unbounded history.
     const full = payload(await call('get_thread_details', { threadId, includeRawLogs: true }));
-    assert.strictEqual(full.rounds[0].output.length, longOutput.length);
+    assert.strictEqual(full.rounds[1].output.length, longOutput.length);
     assert.ok(typeof full.recentLogs === 'string');
 
     // Paged raw log: the archive is served in bounded windows.
-    const archive = roundOutputArchivePath(threadId, 1, tempDir);
+    const archive = roundOutputArchivePath(threadId, 2, tempDir);
     fs.mkdirSync(path.dirname(archive), { recursive: true });
     fs.writeFileSync(archive, longOutput, 'utf8');
 
     const first = payload(
-      await call('get_round_raw_log', { threadId, round: 1, maxBytes: 100 }),
+      await call('get_round_raw_log', { threadId, round: 2, maxBytes: 100 }),
     );
     assert.strictEqual(first.available, true);
     assert.strictEqual(first.content.length, 100);
     assert.strictEqual(first.truncated, true);
     assert.strictEqual(first.totalBytes, 9_000);
 
+    const legacyPage = payload(await call('get_round_raw_log', { threadId, round: 1, maxBytes: 80 }));
+    assert.equal(legacyPage.available, true);
+    assert.equal(legacyPage.content, legacyOriginal.slice(0, 80));
+    assert.equal(legacyPage.isCompacted, true);
+
     const second = payload(
       await call('get_round_raw_log', {
         threadId,
-        round: 1,
+        round: 2,
         offsetBytes: first.nextOffset,
         maxBytes: 100,
       }),
@@ -941,7 +963,7 @@ describe('MCPServer Protocol Tests', () => {
 
     // `maxBytes` is clamped, never trusted as-is.
     const clamped = payload(
-      await call('get_round_raw_log', { threadId, round: 1, maxBytes: 10_000_000 }),
+      await call('get_round_raw_log', { threadId, round: 2, maxBytes: 10_000_000 }),
     );
     assert.ok(clamped.content.length <= 200_000);
   });

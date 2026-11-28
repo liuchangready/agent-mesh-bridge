@@ -69,18 +69,7 @@
       - 任何真实进度变化必须重置守卫，保证回调后或复检时能拿到完整数据；`approve_task` / `delete_task` 必须 `forget` 该线程。
       - 只守卫本进程派发的任务；检视方读取他人任务、`list_recent_tasks` 概览不受影响。
 
-  20. **上下文滞后压缩（账本卫生，不碰原生会话）（硬不变量）**：多轮返修的账本体积与 reviewer 读取量必须受控，但**不得**靠改写 Agent 原生会话实现。
-      - 只压缩**严格早于当前轮**且已进入终态（`completed`/`failed`）的轮次；最新轮永远保留 100% 原始输出。`failed` 轮只压 `output`，`error`/`status`/`interruption` 保持原样；合成 `approval` 轮不参与。
-      - 只有 `assessment.success === true` 才允许触发；`NONZERO_EXIT` / `EMPTY_OUTPUT` / `STREAM_STALLED` / 暂停 / 超时 / 中断一律不压。
-      - 顺序不可颠倒：先写全文归档 `logs/<threadId>_round_N.output.md`，再改账本；归档失败即放弃压缩（宁可不压，不可丢数据）。卡片若不小于原文（小轮次 + 头部开销）则保留原样并返回 `no_size_benefit`，既不增大账本也不留下无用归档。
-      - 压缩必须 **best-effort**：`compactPrecedingRound()` 内部吞掉所有异常并返回 `CompactionOutcome`，调用点统一 `compactRoundBestEffort()`；绝不允许压缩失败阻断 reviewer 唤醒、角色交接或队列推进。
-      - Agent 协约（`<context_compaction>`）只在**执行期**追加到 `runner.execute` 的 prompt（且仅 `isRework && round >= 2`），**不得**写回 `round.prompt`；胶囊必须从 `extractAnswerOnly()` 的最终文本解析，不能对 JSONL 原始流正则。无胶囊时用确定性头尾摘录兜底。
-      - 胶囊是模型产出，只作展示/归档，**不得**驱动控制流或再次拼进 prompt；`touchedFiles` 只复用 git probe 的 `round.touchedFiles`。
-      - v1 **禁止**调用 `/compact` 或拉起任何额外压缩进程（可能改工作区，且 headless 支持未证实）。如需启用，必须能力探测失败即跳过、只读权限、硬超时、默认关闭。
-      - 读取层必须收敛：`get_thread_details` 默认返回有界视图（最新轮全量、已压缩轮给卡片、其他超长历史轮截断并附 `recallHint`），不默认下发千行日志；`includeRawLogs: true` 才给全量。`get_round_raw_log` 必须分页（默认 20KB，上限 200KB），`source` 区分 `output` 归档与 `execution` stdio 日志。
-      - `TaskStore.upsertTask()` 合并时必须保护已压缩轮，旧的未压缩副本不得“复活”原文。
-      - 开关 `agentMeshBridge.contextCompaction` 经 `bridge-policy.json` 镜像给 MCP 进程；只有显式 false 才关闭。
-
+  20. **历史账本压缩兼容与读取边界**：账本上下文压缩 v1 的写入功能已下线。不得向执行 prompt 注入 `<context_compaction>` 协议，不得新增 v1 自动压缩写入器或相关设置/策略镜像。历史 `isCompacted` / `compactSummary` 仅用于读取展示；任务目录内既有 `.output.md` 原文必须继续由 `get_round_raw_log` 分页读取，陈旧写入不得覆盖已有压缩轮次。`get_thread_details` 继续返回有界历史视图（最新轮全量、历史普通轮超长时截断并附 `recallHint`，已压缩历史轮保留摘要视图），`includeRawLogs: true` 才返回完整账本历史。`get_round_raw_log` 默认 20KB、上限 200KB，`source` 区分输出归档与 execution stdio 日志。原生会话压缩 v2 的手动和自动流程不受影响。
   21. **Token 计量必须归一化、只落轮级、不得造假（硬不变量）**：四端 CLI 的 `input` 语义不同，直接相加会得到错一个数量级的数字。
       - **归一化口径唯一**：`promptTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens`，`totalTokens = promptTokens + outputTokens`；`reasoningTokens` 是 `outputTokens` 的**子集**，只展示、绝不重复计入。CLI 自报的 total 只能放进 `nativeTotalTokens` 做交叉校验，**不得**参与聚合。
       - **各端只认一个来源**：Codex 读 `turn.completed.usage`（`cached_input_tokens`/`cache_write_input_tokens` 是 `input_tokens` 子集）；Claude 读结果包 `usage` + `total_cost_usd`（cache 另计）；Antigravity 只读 `step_update.usage`（snake_case，`cache_read_tokens` 是 `input_tokens` 子集），**必须丢弃** `result` 的会话累计值；DSH 只读 `{"type":"status","phase":"step_end"}` 的 camelCase usage（`inputTokens` 不含 cache，`final` 不带 usage）。多源相加一律禁止。
@@ -109,7 +98,7 @@
   23. **终态摘要、归档与删除（硬不变量）**：任务的对话内容必须有明确的保留边界。
       - `completed` / `failed` 时由 `buildFinalSummary()` 生成**确定性只读摘要** `thread.finalSummary`（verdict、摘要正文、改动文件、错误、轮数、MR、token 汇总），在 `TaskStore.upsertTask()` 统一落账；不得调用模型生成摘要。`failed` (failure.stage=review) 的 `verdict`/`error` 取 `thread.reviewFailure.reason`。`get_task_summary(threadId)` 是读取摘要的专用工具；运行中返回 `finalSummary: null`。
       - **日志三目录分层与归档**：新任务统一使用 `agentMeshBridge.taskDataRoot/<threadId>/` 下的 `worker_log/`、`reviewer_log/` 与 `Archive/`；旧任务继续使用账本记录的路径，既有 `bridge-policy.json` 中的旧日志目录仅用于读取兼容。每个任务日志目录维护以下结构：
-        1. `worker_log/`：存储执行者工作日志，包括原始 stdio 日志（`<threadId>_round_<n>.log`）与压缩前的输出归档（`<threadId>_round_<n>.output.md`）。
+        1. `worker_log/`：存储执行者工作日志，包括原始 stdio 日志（`<threadId>_round_<n>.log`）与历史输出归档（`<threadId>_round_<n>.output.md`）。
         2. `reviewer_log/`：存储检视者 review 日志，包括轮次审阅日志（`<threadId>_round_<n>.reviewer.log`）与独立 Reviewer Bootstrap 日志（`<threadId>_bootstrap.log`）。
         3. `Archive/`：任务完成或归档时将其日志压缩归档的目录，包含 `<threadId>_archive.tar.gz`（标准 POSIX ustar 压缩包，内含 worker_log、reviewer_log 完整日志文件及 summary.json）和 `<threadId>_archive.json`。
       - **归档**：默认保留最新 20 个任务（设置 `agentMeshBridge.archive.keepRecentTasks`），超出且已终态的任务由 `TaskArchiveService` 自动归档。归档在生成 `<threadId>_archive.tar.gz` 存入 `Archive/` 归档后，清空 `rounds`、会话 id，并清理 `worker_log` 与 `reviewer_log` 中的活动散落日志，同时保留终态摘要与 `Archive/` 中的压缩包，并尽力清理 native 会话。
@@ -126,10 +115,9 @@
 
 详细架构设计见 [DESIGN.md](DESIGN.md)。
 
-### 版本边界：账本压缩 v1 与原生会话压缩 v2
+### 版本边界：历史账本压缩与原生会话压缩 v2
 
-第 20 条“账本卫生、不碰原生会话”限定为 [账本上下文滞后压缩 v1](docs/CONTEXT_COMPACTION_DESIGN.md)：它只约束 `round.output` 归档、卡片、胶囊与读取边界。新增原生层见 [原生会话压缩设计](docs/NATIVE_SESSION_COMPACTION_DESIGN.md)，只允许调用已认证的原生控制面、保持原 session ID；严禁改写原生文件。v1 的最新轮保真、胶囊不回填 prompt、best-effort 归档等约束继续有效。
-
+第 20 条定义历史账本压缩 v1 的兼容读取边界；其写入路径已下线。新增原生层见 [原生会话压缩设计](docs/NATIVE_SESSION_COMPACTION_DESIGN.md)，只允许调用已认证的原生控制面、保持原 session ID；严禁改写原生文件。历史压缩轮次的摘要、原文归档和陈旧写入保护继续有效。
 原生维护属于现有 developer/reviewer 角色，沿用 thread、worktree、分支、SHA 与合法模型路由，并增加覆盖到真实子进程退出的 `agent + normalized session ID` 写租约。维护须最小权限、拒绝交互；有界私有 stdio RPC 是业务 `stdin` 关闭及权限旁路规则的例外，不使用 `danger-full-access`。业务响应的退出码与实际最终文本双条件不变；维护用同 thread、本次原生 turn 的结构化完成与持久恢复证据，不能用 ACK 或空输出放宽业务规则。
 
 `round.tokenUsage` 可含按 operation/attempt ID 去重的 business/native-compaction 组件；根级兼容数字与组件一致，线程及 Agent/模型汇总从组件派生，不能再计入原生累计 usage。维护日志、恢复资料与可选导出随任务归档/删除；不得触碰 legacy caller/requester 会话。未认证适配保持 `needs_validation`，自动维护默认关闭。详见 v2 设计及验收边界。
@@ -148,7 +136,7 @@
   - DeepSeek Harness: `<安装根>/resources/runtime/cli/bin/dsh[.cmd]`（Windows 扫描盘符；POSIX 探测 `/opt`、`/usr/lib` 与 `PATH`）、`DSH_CLI_PATH` / `DSH_LAUNCHER_PATH` 环境变量，或 `agentMeshBridge.deepseekHarnessPath` 配置
   - **可执行性与 shell 包装**：POSIX 只有带可执行位（`X_OK`）的文件才算已安装；只有 Windows 批处理 shim（`.cmd` / `.bat`）才经 `cmd.exe` 启动，其余一律直接 spawn
 - **本地存储路径**：`~/.agent-mesh-bridge/delegation_threads.json`（上限 1,000 条）
-- **运行时协调文件**：`~/.agent-mesh-bridge/supervisor.json`（常驻 supervisor 心跳）、`~/.agent-mesh-bridge/executions/`（`TaskExecutionRegistry` 的非互斥线程/轮次/PID 登记；不构成全局锁或 workspace 锁）、`~/.agent-mesh-bridge/roles/<threadId>.json`（单任务 reviewer/developer 角色锁）、`~/.agent-mesh-bridge/cancellations/<threadId>.json`（跨进程暂停/删除信号）、`~/.agent-mesh-bridge/model-approvals/<id>.request.json|.decision.json`（非默认模型切换的跨进程确认握手）与 `~/.agent-mesh-bridge/model-approvals.log`（裁决审计）、`~/.agent-mesh-bridge/bridge-policy.json`（跨进程策略镜像，如 `contextCompaction`）、`~/.agent-mesh-bridge/deleted_tasks.log`（删除墓碑与原因）、`~/.agent-mesh-bridge/logs/`（每轮原始 stdio `<threadId>_round_<n>.log` 与压缩前输出归档 `<threadId>_round_<n>.output.md`）。旧 `execution.lock` / `leases/` 文件仅为历史残留，不参与启动判定。
+- **运行时协调文件**：`~/.agent-mesh-bridge/supervisor.json`（常驻 supervisor 心跳）、`~/.agent-mesh-bridge/executions/`（`TaskExecutionRegistry` 的非互斥线程/轮次/PID 登记；不构成全局锁或 workspace 锁）、`~/.agent-mesh-bridge/roles/<threadId>.json`（单任务 reviewer/developer 角色锁）、`~/.agent-mesh-bridge/cancellations/<threadId>.json`（跨进程暂停/删除信号）、`~/.agent-mesh-bridge/model-approvals/<id>.request.json|.decision.json`（非默认模型切换的跨进程确认握手）与 `~/.agent-mesh-bridge/model-approvals.log`（裁决审计）、`~/.agent-mesh-bridge/bridge-policy.json`（跨进程策略镜像）、`~/.agent-mesh-bridge/deleted_tasks.log`（删除墓碑与原因）、`~/.agent-mesh-bridge/logs/`（每轮原始 stdio `<threadId>_round_<n>.log` 与历史输出归档 `<threadId>_round_<n>.output.md`）。旧 `execution.lock` / `leases/` 文件仅为历史残留，不参与启动判定。
 
 ### DeepSeek Harness (`dsh`) 接入要点
 
@@ -198,8 +186,7 @@ src/
 │   ├── reviewer-log.ts        # 检视方（caller）侧日志：逐轮落盘、字节上限、尾部读取
 │   ├── build-staleness.ts     # 宿主构建落后自检：磁盘 vs 内存代码、新版本目录探测（装完未重载）
 │   ├── codex-session.ts       # Codex 会话 id 归一化 + resume 能力探测（thread UUID vs rollout 名、--no-daemon）
-│   ├── bridge-policy.ts       # 跨进程策略镜像 (bridge-policy.json: contextCompaction)
-│   ├── context-compactor.ts   # 上下文滞后压缩：协议注入、胶囊解析、归档、幂等与失败隔离
+│   ├── bridge-policy.ts       # 跨进程策略镜像
 │   ├── token-usage-collector.ts# Token 计量：四端解析归一化、估算、跨 attempt 累加、读时派生汇总
 │   ├── deepseek-harness.ts    # DeepSeek Harness 专属接入面 (安装探测/headless 契约/原生会话/MCP patch)
 │   └── mcp-server.ts          # MCP JSON-RPC 协议解析与工具处理

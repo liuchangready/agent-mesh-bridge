@@ -89,7 +89,7 @@ async function fixture(t: TestContext, scenario: MockScenario, delayResident = f
     models: { codex: 'mock-worker' }, initiatorModels: { codex: 'mock-reviewer' }, requireModelApproval: true,
   }));
   fs.writeFileSync(path.join(storage, 'bridge-policy.json'), JSON.stringify({
-    reviewFlow: 'dedicated', taskDataRoot: path.join(root, 'tasks'), contextCompaction: false,
+    reviewFlow: 'dedicated', taskDataRoot: path.join(root, 'tasks'),
     nativeSessionCompaction: { mode: 'off' }, concurrency: { enabled: false },
   }));
   fs.writeFileSync(path.join(repo, 'result.txt'), 'base\n');

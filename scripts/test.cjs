@@ -23,7 +23,6 @@ const LAYER_MAPPING = {
     'caller-session-safety.test.js',
     'legacy-removal.test.js',
     'config-sync.test.js',
-    'context-compactor.test.js',
     'dispatcher-rework.test.js',
     'execution-gate.test.js',
     'failed-state-unification.test.js',
@@ -35,6 +34,7 @@ const LAYER_MAPPING = {
     'reviewer-bootstrap-credentials.test.js',
     'session-ownership.test.js',
     'reviewer-log.test.js',
+    'round-log.test.js',
     'shutdown-preflight.test.js',
     'rework-loop-guard.test.js',
     'round-invariant.test.js',
@@ -114,8 +114,12 @@ const priority = new Map([
   ['mcp-server.test.js', 6],
 ]);
 
+// Incremental TypeScript builds do not delete emitted files whose source was
+// retired. Ignore this one known v1 test artifact while still failing closed
+// for every other unmapped test.
+const RETIRED_TEST_ARTIFACTS = new Set(['context-compactor.test.js']);
 const discoveredFiles = readdirSync('out/test', { recursive: true })
-  .filter((file) => file.endsWith('.test.js'));
+  .filter((file) => file.endsWith('.test.js') && !RETIRED_TEST_ARTIFACTS.has(basename(file)));
 
 if (!discoveredFiles.length) {
   throw new Error('No compiled tests found; run npm run compile first.');
