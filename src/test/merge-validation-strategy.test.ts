@@ -107,8 +107,8 @@ test('package.json scripts remain the primary validation strategy', (t) => {
   assert.strictEqual(strategy.ok, true);
   assert.strictEqual(strategy.ok && strategy.kind, 'package-scripts');
   assert.deepStrictEqual(
-    strategy.ok ? strategy.steps.map((step) => step.label) : [],
-    ['npm run compile', 'npm test'],
+    strategy.ok ? strategy.steps.map(({ label, timeoutMs }) => [label, timeoutMs]) : [],
+    [['npm run compile', 20 * 60_000], ['npm test', 60 * 60_000]],
   );
 });
 
@@ -187,12 +187,14 @@ test('manifest strings and object entries both resolve to executable steps', (t)
     args: [],
     label: 'command 1',
     needsShell: true,
+    timeoutMs: 20 * 60_000,
   });
   assert.deepStrictEqual(strategy.steps[1], {
     command: process.execPath,
     args: ['-e', '0'],
     label: 'node probe',
     needsShell: false,
+    timeoutMs: 20 * 60_000,
   });
 });
 

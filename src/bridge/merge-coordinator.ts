@@ -67,7 +67,16 @@ export function recordMergeFailureReview(thread: DelegationThread, worktree: Mer
 /** Where a repository declares its own combined-validation commands. */
 export const VALIDATION_MANIFEST = path.join('.agent-mesh-bridge', 'validate.json');
 
-export interface ValidationStep { command: string; args: string[]; label: string; needsShell: boolean; }
+const VALIDATION_STEP_TIMEOUT_MS = 20 * 60 * 1000;
+const PACKAGE_TEST_TIMEOUT_MS = 60 * 60 * 1000;
+
+export interface ValidationStep {
+  command: string;
+  args: string[];
+  label: string;
+  needsShell: boolean;
+  timeoutMs: number;
+}
 
 export type ValidationStrategy =
   | { ok: true; kind: 'package-scripts'; steps: ValidationStep[] }
@@ -95,8 +104,8 @@ export function readValidationStrategy(cwd: string): ValidationStrategy {
       return { ok: false, error: 'Validation strategy must provide both package scripts "compile" and "test".' };
     }
     const steps: ValidationStep[] = [
-      { command: scripts.compile, args: [], label: 'npm run compile', needsShell: true },
-      { command: scripts.test, args: [], label: 'npm test', needsShell: true },
+      { command: scripts.compile, args: [], label: 'npm run compile', needsShell: true, timeoutMs: VALIDATION_STEP_TIMEOUT_MS },
+      { command: scripts.test, args: [], label: 'npm test', needsShell: true, timeoutMs: PACKAGE_TEST_TIMEOUT_MS },
     ];
     return { ok: true, kind: 'package-scripts', steps };
   }
@@ -120,7 +129,7 @@ export function readValidationStrategy(cwd: string): ValidationStrategy {
   const steps: ValidationStep[] = [];
   for (const [index, entry] of declared.entries()) {
     if (typeof entry === 'string' && entry.trim()) {
-      steps.push({ command: entry.trim(), args: [], label: `command ${index + 1}`, needsShell: true });
+      steps.push({ command: entry.trim(), args: [], label: `command ${index + 1}`, needsShell: true, timeoutMs: VALIDATION_STEP_TIMEOUT_MS });
       continue;
     }
     if (!entry || typeof entry !== 'object' || typeof entry.command !== 'string' || !entry.command.trim()) {
@@ -128,7 +137,7 @@ export function readValidationStrategy(cwd: string): ValidationStrategy {
     }
     const args = Array.isArray(entry.args) ? entry.args.map((value: unknown) => String(value)) : [];
     const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : `command ${index + 1}`;
-    steps.push({ command: entry.command.trim(), args, label, needsShell: entry.shell === true });
+    steps.push({ command: entry.command.trim(), args, label, needsShell: entry.shell === true, timeoutMs: VALIDATION_STEP_TIMEOUT_MS });
   }
   return { ok: true, kind: 'manifest', steps };
 }
@@ -1289,7 +1298,8 @@ export class MergeCoordinator {
         .join(path.delimiter);
       const env = { ...process.env, [pathKey]: searchPath };
       const logPath = this.attemptLogs.get(threadId)?.path;
-      if (logPath) fs.appendFileSync(logPath, `\n$ ${step.command} ${step.args.join(' ')}\n`, 'utf8');
+      const timeoutMinutes = step.timeoutMs / 60_000;
+      if (logPath) fs.appendFileSync(logPath, `\n$ ${step.command} ${step.args.join(' ')}\n${step.label} timeout: ${timeoutMinutes} minutes\n`, 'utf8');
       const { child, start } = this.spawnMergeChild(threadId, step.command, step.args, cwd, env, step.needsShell);
       const windows = process.platform === 'win32';
       let childBirthId = !windows && child.pid ? getProcessBirthId(child.pid) : undefined;
@@ -1305,14 +1315,16 @@ export class MergeCoordinator {
       };
       child.stdout!.on('data', record);
       child.stderr!.on('data', record);
+      let timedOut = false;
       const timer = setTimeout(() => {
+        timedOut = true;
         if (windowsJobOf(child)) {
           killProcessTree(child, childBirthId, true);
           return;
         }
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 5_000).unref();
-      }, 20 * 60 * 1000);
+      }, step.timeoutMs);
       timer.unref?.();
       child.on('close', (code) => { clearTimeout(timer); resolveResult({ code, output }); });
       // Spawn/pipe failure is not proof of exit: stop the tree and let `close`
@@ -1355,6 +1367,11 @@ export class MergeCoordinator {
       const result = await resultPromise;
       this.lock.detachChildPid(child.pid);
       const code = trackingError ? -1 : result.code;
+      if (timedOut) {
+        const message = `${step.label} timed out after ${timeoutMinutes} minutes (exit ${code})`;
+        if (logPath) fs.appendFileSync(logPath, `\n${message}\n`, 'utf8');
+        return { ok: false, error: `${message}: ${trackingError?.message || result.output}` };
+      }
       if (logPath) fs.appendFileSync(logPath, `\n${step.label} ${code === 0 ? 'passed' : `failed (exit ${code})`}\n`, 'utf8');
       if (code !== 0) return { ok: false, error: `${step.label} failed (exit ${code}): ${trackingError?.message || result.output}` };
       if (!this.isMergeStillAllowed(threadId, sourceCommit)) return { ok: false, error: 'Task was paused or deleted during combined validation.' };
