@@ -114,6 +114,18 @@ describe('bridge policy - optional best-effort concurrency limits', () => {
     saveBridgePolicy({ concurrency: { enabled: false } }, root);
     assert.strictEqual(concurrencyPolicy(root).enabled, false);
   });
+
+  test('saving the current policy drops retired ledger compaction settings', () => {
+    fs.writeFileSync(path.join(root, 'bridge-policy.json'), JSON.stringify({
+      contextCompaction: false,
+      contextCompactionMinChars: 123,
+      concurrency: { enabled: false },
+    }));
+    saveBridgePolicy({ concurrency: { enabled: false } }, root);
+    const persisted = JSON.parse(fs.readFileSync(path.join(root, 'bridge-policy.json'), 'utf8'));
+    assert.equal('contextCompaction' in persisted, false);
+    assert.equal('contextCompactionMinChars' in persisted, false);
+  });
 });
 
 describe('merge gate - pendingMerges', () => {

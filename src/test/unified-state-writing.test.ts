@@ -1473,7 +1473,7 @@ describe('Unified State Writing (Task 01) Tests', () => {
       assert.strictEqual(disk().archivedAt, undefined);
     });
 
-    test('historical compaction needs successful trigger and durable original output', async () => {
+    test('round updates cannot set legacy compacted state', async () => {
       const { disk } = setupReviewFixture(taskStore, tempDir);
       await taskStore.transitionExecution('review_test', 0, (t) => {
         t.rounds.unshift({ ...t.rounds[0], round: 0, status: 'completed', output: 'original historical output' });
@@ -1528,7 +1528,7 @@ describe('Unified State Writing (Task 01) Tests', () => {
       }
     });
 
-    test('historical compaction with valid trigger assessment and durable raw output file succeeds and reloads cleanly', async () => {
+    test('retired ledger compaction write is refused for historical and current rounds', async () => {
       const { disk } = setupReviewFixture(taskStore, tempDir);
       await taskStore.transitionExecution('review_test', 0, (t) => {
         t.rounds.unshift({ ...t.rounds[0], round: 0, status: 'completed', output: 'original historical output' });
@@ -1548,16 +1548,42 @@ describe('Unified State Writing (Task 01) Tests', () => {
         undefined,
         { operationId: 'op-current', generation: 2, runId: 'run-current' },
       );
-      assert.ok(res);
-      assert.strictEqual(disk().rounds[0].output, 'compact capsule');
-      assert.strictEqual(disk().rounds[0].isCompacted, true);
+      assert.strictEqual(res, undefined);
+      assert.strictEqual(disk().rounds[0].output, 'original historical output');
+      assert.strictEqual(disk().rounds[0].isCompacted, undefined);
+      assert.strictEqual(disk().rounds[0].rawOutputFilePath, undefined);
+
+      const currentOutput = disk().rounds[1].output;
+      const currentRes = await taskStore.updateRound(
+        'review_test',
+        1,
+        {
+          isCompacted: true,
+          output: 'current-round capsule',
+          compactSummary: { headline: 'forged summary' } as any,
+          rawOutputFilePath,
+          outputBytes: 27,
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { operationId: 'op-current', generation: 2, runId: 'run-current' },
+      );
+      assert.strictEqual(currentRes, undefined);
+      assert.strictEqual(disk().rounds[1].output, currentOutput);
+      assert.strictEqual(disk().rounds[1].isCompacted, undefined);
 
       // Reload fresh from disk
       const freshStore = new TaskStore(tempDir);
       try {
         const reloaded = freshStore.getTask('review_test');
-        assert.strictEqual(reloaded?.rounds[0].output, 'compact capsule');
-        assert.strictEqual(reloaded?.rounds[0].isCompacted, true);
+        assert.strictEqual(reloaded?.rounds[0].output, 'original historical output');
+        assert.strictEqual(reloaded?.rounds[0].isCompacted, undefined);
+        assert.strictEqual(reloaded?.rounds[0].rawOutputFilePath, undefined);
+        assert.strictEqual(reloaded?.rounds[1].output, currentOutput);
+        assert.strictEqual(reloaded?.rounds[1].isCompacted, undefined);
       } finally {
         freshStore.dispose();
       }
@@ -1655,7 +1681,7 @@ describe('Unified State Writing (Task 01) Tests', () => {
       assert.strictEqual(disk().archivedAt, undefined);
     });
 
-    test('compaction original archive must contain the original output', async () => {
+    test('round updates cannot attach an unrelated output archive', async () => {
       const { disk } = setupReviewFixture(taskStore, tempDir);
       await taskStore.transitionExecution('review_test', 0, (t) => {
         t.rounds[0].assessment = { success: true } as any;

@@ -120,7 +120,7 @@ result.tokenUsage = accumulated（覆盖最后一次 attempt 的值）
 
 ### 4.3 与压缩、改派、队列的共存
 
-1. **铁律 20（滞后压缩）**：压缩只改写 `round.output`，`round.tokenUsage` / `executorAgent` / `executorModel` 属结构化元数据，**严禁清空或篡改**；压缩后仍能 100% 读到该轮历史消耗。
+1. **历史压缩兼容**：既有压缩轮次的 `round.tokenUsage` / `executorAgent` / `executorModel` 属结构化元数据，**严禁清空或篡改**；下线写入功能不改变旧账本读取。
 2. **铁律 18（改派）**：每轮的 `executorAgent` / `executorModel` 在**收轮时**写入（用实际执行者与实际模型），与 `tokenUsage.agent/model` 互相印证；token 缺失时执行者信息依然完整。
 3. **铁律 8/19**：采集是纯解析，不拉起任何进程；查询走既有 MCP 通道，不引入轮询。
 
@@ -154,7 +154,7 @@ interface DelegationRound {
 ### 5.3 冷热分层
 
 - 计量数据体积极小（每轮约 250 字节），随账本热存即可，不进冷存。
-- 账本体积仍由 `round.output` 主导，继续由铁律 20 的滞后压缩控制。
+- 账本体积仍主要由 `round.output` 决定；历史压缩轮次按兼容规则读取，新轮次不再由账本压缩写入器改写。
 
 ---
 
