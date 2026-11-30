@@ -1119,7 +1119,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
         thread.reviewWake.gaveUp
           ? '自动重试已停止，请点击下方“🔁 重新检视下发者（唤醒失败）”手动重试。'
           : thread.reviewWake.autoRetryAt
-            ? `桥接将在 ${new Date(thread.reviewWake.autoRetryAt).toLocaleString()} 自动重新唤醒（第 ${(thread.reviewWake.autoRetryAttempts || 0) + 1} 次自动尝试）。`
+            ? `Historical autoRetryAt: ${new Date(thread.reviewWake.autoRetryAt).toLocaleString()} (legacy record; it will not automatically wake).`
             : ''
       }</div>
       <div style="font-size: 12px; opacity: 0.75; margin-top: 4px;">该任务仍在等待检视；它只会阻挡同任务后续轮次；其他任务可在独立 worktree 并发执行。</div>
@@ -1142,9 +1142,12 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
       <div style="font-size: 13px; opacity: 0.95; margin-top: 6px;"><strong>失败原因：</strong>${escapeHtml(thread.failure?.reason || '未记录原因')}</div>
       <div style="font-size: 12px; opacity: 0.8; margin-top: 4px;">
         ${thread.reviewFailure?.kind === 'unresolvable_park'
-          ? '检视方挂起在一个桥接无法观测的外部依赖上（未记录 waitingForThreadId），自动恢复不可能成功。'
-          : '检视唤醒的自动重试预算已耗尽，不会再有自动唤醒。'}
-        ${thread.reviewFailure?.by ? ` 记录者：${escapeHtml(thread.reviewFailure.by)}。` : ''}
+          ? '审阅依赖不可观测，无法自动恢复。'
+          : thread.reviewFailure?.kind === 'owner_exited'
+            ? '审阅进程已退出且未持久化裁决，可手动重新审阅。'
+            : thread.reviewFailure?.kind === 'retries_exhausted'
+              ? '审阅自动重试预算已耗尽。'
+              : '审阅因上述原因停止。'}${thread.reviewFailure?.by ? ` 记录者：${escapeHtml(thread.reviewFailure.by)}。` : ''}
       </div>
       <div style="font-size: 12px; opacity: 0.75; margin-top: 4px;">该状态是终态（与 failed 一样已释放队列槽）。验收通过的产物不会被删除；可点下方“重新检视下发者”在原会话重试，或直接下发返修 / 手动验收。</div>
     </div>
@@ -1195,8 +1198,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   ${renderStashRecoveryAction(thread, historical)}
   <div class="action-bar" ${(historical || thread.status === 'failed' && thread.failure?.stage === 'merge') ? 'style="display:none"' : ''}>
     ${thread.status === 'failed' && thread.failure?.stage === 'execution' ? `<button class="retry-btn" style="background: #dc2626; color: white;" onclick="retryFailedRound()">🔄 重试失败轮次 (Retry Failed)</button>` : ''}
-    ${thread.status === 'reviewing' && thread.reviewWake && thread.reviewWake.round === (thread.currentRound || 1) ? `<button class="notify-btn" onclick="wakeUpCaller()">🔁 重新检视下发者（唤醒失败）</button>` : ''}
-    ${(thread.status === 'failed' && thread.failure?.stage === 'review') ? `<button class="notify-btn" onclick="wakeUpCaller()">🔁 重新检视下发者（检视失败）</button>` : ''}
+    ${thread.status === 'failed' && thread.failure?.stage === 'review' ? `<button class="notify-btn" onclick="wakeUpCaller()">🔁 重新检视下发者</button>` : ''}
     ${(['running', 'queued', 'merging', 'wait_decision'].includes(thread.status) || !!thread.execution?.run || !!thread.execution?.next || !!thread.execution?.queue || (thread.status === 'reviewing' && thread.worktree?.mergePending && ['blocked', 'conflict', 'validation_failed'].includes(thread.worktree.integration?.phase || ''))) ? `<button style="background:#ea580c;color:white;" onclick="pauseTask()">⏸ 暂停任务 (Pause)</button>` : ''}
     ${thread.status === 'paused' ? `<button class="resume-btn" onclick="resumeTask()">▶ 恢复执行 (Resume)</button>` : ''}
     ${(thread.status === 'reviewing' || (thread.status === 'failed' && ['execution', 'review'].includes(thread.failure?.stage || ''))) ? `<button class="resume-btn" onclick="resumeTask()">▶ 下发返修要求 / 重新执行</button>` : ''}

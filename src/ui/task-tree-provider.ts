@@ -142,7 +142,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
         : reviewWake.quotaExhausted
           ? ` · ⚠️配额不足${
               reviewWake.autoRetryAt
-                ? `(自动重试 ${new Date(reviewWake.autoRetryAt).toLocaleTimeString()})`
+                ? `(历史计划时间 ${new Date(reviewWake.autoRetryAt).toLocaleTimeString()}；旧记录不会自动唤醒)`
                 : ''
             }`
           : reviewWake.kind === 'timeout'

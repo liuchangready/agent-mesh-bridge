@@ -105,7 +105,7 @@ stateDiagram-v2
 - `noteMergeFailure()` 保留 fingerprint、初次失败不算 retry、连续第六次 retry 失败的算法；达到阈值时写 `failed/merge`，reason/code 取触发阈值的失败，而非旧开发轮错误。低于阈值时合入问题交回 `reviewing`。
 - 合并失败落账后，停止该任务自动合并和 Reviewer 唤醒，按既有取消/退出机制释放进程、角色和会话租约。不能仅改成 `failed` 后仍被开发失败通知重新激活。
 - `notifyReviewerOfFailure()`、失败唤醒队列重放只处理 `failed/execution`；review/merge/bootstrap 走自己的路径。旧 pending failure wake 重放时重新读取任务并检查阶段，拒绝错阶段重放。
-- `ReviewWakeScheduler` 的普通检视耗尽和合并 Reviewer 重试分支分别落账到 review/merge；候选仍由 `isReviewerWakeEligible()`、预算、角色和会话锁决定，不把所有 `failed` 纳入定时调度。
+- v2 dedicated review 的结果、配额和自动重试由 `ExecutionController` 分类并记入 execution；历史 `reviewWake` 仅保留读取，不再驱动调度。
 
 ### 跨进程与延迟结果
 
@@ -176,7 +176,7 @@ failed 的 verdict/error 首先使用当前 `failure.reason`；review 阶段必�
 |---|---|
 | 类型与兼容 | `src/bridge/types.ts`、`task-store.ts`：8 状态、failure、版本保护、规范化、筛选和归档入口 |
 | 失败写入 | `async-dispatcher.ts`、`task-supervisor.ts`、`rework-controller.ts`、`reviewer-bootstrap.ts`、`review-wake.ts`、`merge-recovery.ts`；检查 native compaction 和其它动态失败分支 |
-| 恢复/回调 | `callback-manager.ts`、`review-wake-scheduler.ts`、`task-retarget.ts`、`task-control.ts`、`caller-poll-guard.ts`；失败队列重放和旧轮回调 |
+| 恢复/回调 | `callback-manager.ts`、`execution-controller.ts`、`task-retarget.ts`、`task-control.ts`、`caller-poll-guard.ts`；历史状态只读，v2 结果通过受保护写入 |
 | 集成/保留 | `merge-coordinator.ts`、`task-summary.ts`、`task-archive.ts`；完成单调性、摘要、合并预算和安全归档 |
 | 控制面/展示 | `mcp-server.ts`、`src/extension.ts`、`src/ui/task-status-formatter.ts`、`task-tree-provider.ts`、`detail-panel.ts`；schema、payload、消息处理、命令和按钮 |
 | 文档 | `AGENTS.md`、`DESIGN.md`、`docs/MERGE_REVIEW_DESIGN.md`、`docs/TASK_RUNNING_REWORKING_MERGE_DESIGN.md` 等仍声明旧状态的规范段落；历史说明明确标注旧值 |

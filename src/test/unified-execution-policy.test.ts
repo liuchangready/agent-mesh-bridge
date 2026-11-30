@@ -342,6 +342,7 @@ describe('Unified Execution Policy Tests', () => {
     const fixture = await setupFixture({ useFastLock: true });
     try {
       const thread = createThread('thread_s4', 'develop');
+      thread.status = 'running';
       thread.execution!.run = {
         id: 'run_test_quota',
         owner: { pid: process.pid, birthId: String(process.pid) },
@@ -359,7 +360,7 @@ describe('Unified Execution Policy Tests', () => {
         reason: 'Rate limit exceeded',
         quotaResetsAt: new Date(Date.now() + 60_000).toISOString(),
         transient: true,
-      });
+      }, { operationId: thread.execution!.operationId, generation: thread.execution!.generation, round: thread.execution!.round });
 
       let fresh = fixture.store.getTask('thread_s4');
       assert.strictEqual(fresh?.status, 'queued');
@@ -370,6 +371,9 @@ describe('Unified Execution Policy Tests', () => {
       // Reset run for 2nd test
       const rev = fresh!.execution!.revision;
       await fixture.store.transitionExecution('thread_s4', rev, (t) => {
+        t.status = 'running';
+        t.execution!.next = undefined;
+        t.execution!.queue = undefined;
         t.execution!.run = {
           id: 'run_test_quota_2',
           owner: { pid: process.pid, birthId: String(process.pid) },
@@ -385,7 +389,7 @@ describe('Unified Execution Policy Tests', () => {
         code: 'RATE_LIMITED',
         reason: 'Unknown rate limit',
         transient: false,
-      });
+      }, { operationId: fresh!.execution!.operationId, generation: fresh!.execution!.generation, round: fresh!.execution!.round });
 
       fresh = fixture.store.getTask('thread_s4');
       assert.strictEqual(fresh?.status, 'failed');

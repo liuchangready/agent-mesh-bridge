@@ -15,6 +15,7 @@ import {
   parseInUseSessionId,
 } from '../bridge/autonomous-runner';
 import { AgentDetector } from '../bridge/agent-detector';
+import { RateLimitTracker } from '../bridge/rate-limit-tracker';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
@@ -343,6 +344,24 @@ describe('AutonomousRunner Tests', () => {
       'RATE_LIMITED',
       'the transcript must not be mistaken for a provider refusal',
     );
+  });
+
+  test('failed assistant transcript mentioning HTTP 429 does not poison the rate-limit tracker', async (t) => {
+    const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-rate-limit-transcript-'));
+    t.after(() => fs.rmSync(storageDir, { recursive: true, force: true }));
+    const tracker = new RateLimitTracker(storageDir);
+    const local = new AutonomousRunner(new AgentDetector({ claude_code: process.execPath }, tracker));
+    local.buildCommand = () => ({
+      command: process.execPath,
+      args: ['-e', `console.log(${JSON.stringify('{"type":"assistant","message":"The unit test asserts HTTP 429 and retry after 90 seconds"}')});process.exit(1)`],
+      useShell: false,
+    });
+    const result = await local.executeOnce({
+      agent: 'claude_code', prompt: 'x', isRework: false, receiverSessionId: 'sess-rate-limit-transcript',
+      timeoutMs: 60_000, silenceTimeoutMs: 60_000,
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(tracker.getRateLimitInfo('claude_code'), undefined);
   });
 
   test('waits for the real child close and PID-binding ACK before settling', async (t) => {

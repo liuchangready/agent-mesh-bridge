@@ -1,5 +1,5 @@
 import { assertDedicatedTask } from './types';
-import { getTaskExecutionPath, isReviewerWakeEligible, isMergeReview } from './types';
+import { getTaskExecutionPath, isMergeReview } from './types';
 import type { ChildProcess } from 'child_process';
 import * as path from 'path';
 import * as crypto from 'crypto';
@@ -7,23 +7,18 @@ import { EventEmitter } from 'events';
 import {
   DelegationThread,
   DelegationRound,
-  ReviewWakeState,
   ResponseAssessment,
-  TaskInterruption,
   isValidSessionId,
-  appendInterruption,
 } from './types';
 import { AgentDetector } from './agent-detector';
 import type { TaskStore } from './task-store';
 import { aggregateThreadTokenUsage, formatTokenCount } from './token-usage-collector';
-import { applyReviewFailure, buildReviewWakeState } from './review-wake';
-import { detectRateLimitSignal } from './autonomous-runner';
+import { detectStructuredRateLimitSignal } from './autonomous-runner';
 import { createReviewerLogWriter } from './reviewer-log';
 import { assertCanExecute } from './agent-capabilities';
 import { AutonomousRunner } from './autonomous-runner';
 import type { NativeRunPreparationContext } from './native-session-compactor';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
-import { noteMergeFailure } from './merge-recovery';
 import { ExecutionController } from './execution-controller';
 import {
   buildReviewerBootstrapPrompt,
@@ -226,7 +221,7 @@ export class CallbackManager extends EventEmitter {
     round: DelegationRound,
     onChildPid?: (pid: number | undefined, childProcess?: ChildProcess, childBirthId?: string) => void | Promise<void>,
     executionIdentity?: NativeRunPreparationContext,
-  ): Promise<{ success: boolean; error?: string; exitCode?: number; output?: string; assessment?: ResponseAssessment }> {
+  ): Promise<{ success: boolean; error?: string; exitCode?: number; output?: string; assessment?: ResponseAssessment; transient?: boolean; quotaResetsAt?: string }> {
     assertDedicatedTask(thread);
     if (thread.execution?.version !== 2) {
       return Promise.resolve({ success: false, error: 'Historical tasks cannot start a reviewer.' , exitCode: -1 });
@@ -294,178 +289,34 @@ export class CallbackManager extends EventEmitter {
       onChildPid,
     }).then((result) => {
       reviewerLog.writeOutcome(result);
+      // stdout contains reviewer and tool transcripts, which may quote tests or
+      // source text mentioning 429. Only structured provider error envelopes,
+      // stderr, the runner's error, and its classified assessment are trusted.
+      const structuredProviderErrors = (result.stdout || '').split(/\r?\n/)
+        .filter((line) => detectStructuredRateLimitSignal(line));
+      const providerErrorText = [result.stderr || '', result.error || '',
+        result.assessment?.errorCode === 'RATE_LIMITED' ? result.assessment.reason || '' : '',
+        ...structuredProviderErrors].filter(Boolean).join('\n');
+      const tracker = this.detector.getRateLimitTracker();
+      const assessmentCode = result.assessment?.errorCode;
+      const canClassifyQuota = !result.interruption && result.assessment?.success !== true &&
+        !['EMPTY_OUTPUT', 'TIMEOUT', 'INTERRUPTED'].includes(assessmentCode || '');
+      const rateLimited = canClassifyQuota && (assessmentCode === 'RATE_LIMITED' || structuredProviderErrors.length > 0 ||
+        (result.exitCode !== 0 && typeof runner.isRateLimitOrQuotaError === 'function' && runner.isRateLimitOrQuotaError(providerErrorText)));
       return {
         success: result.exitCode === 0 && result.assessment?.success === true,
         exitCode: result.exitCode,
         error: result.error,
         output: result.stdout,
         assessment: result.assessment,
+        // An explicit provider quota classification wins over transport text
+        // that may accompany the same response (for example ECONNRESET).
+        transient: rateLimited ? false : runner.isTransientError(result),
+        // Tracker entries may contain its diagnostic one-hour fallback. Only a
+        // timestamp explicitly present in trusted provider context can defer a run.
+        quotaResetsAt: rateLimited ? tracker.parseExplicitResetAt(providerErrorText) : undefined,
       };
     }).finally(() => reviewerLog.close());
   }
-  public finalizeWake(
-    thread: DelegationThread,
-    round: DelegationRound,
-    callerSessionId: string,
-    outcome: { exitCode?: number; output?: string; error?: string; assessment?: ResponseAssessment; interruption?: TaskInterruption; attemptId?: string },
-    wakeKind: 'review' | 'failure' = 'review',
-  ): ReviewWakeState | undefined {
-    const output = outcome.output || '';
-    const signal = detectRateLimitSignal(output);
-    const clean = !outcome.error && outcome.exitCode === 0 && !signal && (!outcome.assessment || outcome.assessment.success);
 
-    // Failure notifications are informational; their exit status is not a
-    // review verdict and must not create or clear the review retry plan.
-    if (wakeKind === 'failure') return undefined;
-
-    // Re-read the authoritative ledger: a tool call may have handed off to a
-    // rework, parked the review, or approved the task while this process exits.
-    let target = thread;
-    if (this.taskStore) {
-      try {
-        this.taskStore.loadFromDisk();
-        const current = this.taskStore.getTask(thread.threadId);
-        // Deleted and archived tasks must never be resurrected from this
-        // callback's stale in-memory copy.
-        if (!current || current.archivedAt || (current.failureRevision || 0) !== (thread.failureRevision || 0)) return undefined;
-        target = current;
-      } catch {
-        return undefined;
-      }
-    }
-
-    const mergeWake = isMergeReview(thread) && isReviewerWakeEligible(thread);
-    if (mergeWake && target.status === 'wait_decision' && outcome.assessment && !outcome.assessment.success) {
-      const reason = outcome.assessment.reason || outcome.assessment.errorCode;
-      if (outcome.interruption) appendInterruption(target, outcome.interruption);
-      const budget = noteMergeFailure(target, 'reviewer', outcome.assessment.errorCode, reason);
-      target.mergeHistory = [...(target.mergeHistory || []), { id: crypto.randomUUID(), number: (target.mergeHistory?.length || 0) + 1,
-        at: new Date().toISOString(), phase: 'reviewer', result: 'failed', error: reason, attemptId: outcome.attemptId, assessment: outcome.assessment, interruption: outcome.interruption, ...budget }];
-      target.updatedAt = new Date().toISOString(); this.taskStore?.upsertTask(target);
-      return undefined;
-    }
-    if (mergeWake && target.status === 'queued' && target.queuePhase === 'merge' && outcome.assessment && !outcome.assessment.success && target.worktree?.integration) {
-      const priorAt = Date.parse(target.worktree.integration.updatedAt || '') || 0;
-      target.status = 'reviewing';
-      target.queuePhase = undefined;
-      target.worktree.integration = { ...target.worktree.integration, phase: 'blocked', error: `Reviewer ${outcome.assessment.errorCode}: ${outcome.assessment.reason || 'response failed'}`, updatedAt: new Date(Math.max(Date.now(), priorAt + 1)).toISOString() };
-    }
-    if (mergeWake && outcome.attemptId && (!isMergeReview(target) || !isReviewerWakeEligible(target))) {
-      const result = target.status === 'paused' ? 'cancelled' : 'completed';
-      target.mergeHistory = [...(target.mergeHistory || []), { id: crypto.randomUUID(), attemptId: outcome.attemptId,
-        number: (target.mergeHistory?.length || 0) + 1, at: new Date().toISOString(), phase: 'reviewer', result,
-        assessment: outcome.assessment, interruption: outcome.interruption }];
-      this.taskStore?.upsertTask(target);
-    }
-    if (target.status === 'completed' || (isMergeReview(target) && (!mergeWake || !isReviewerWakeEligible(target)))) {
-      if (target.reviewWake?.round === round.round) {
-        target.reviewWake = undefined;
-        target.updatedAt = new Date().toISOString();
-        try {
-          this.taskStore?.upsertTask(target);
-        } catch {}
-      }
-      return undefined;
-    }
-
-    // Paused/failed/deleted/review_failed tasks no longer own a review slot.
-    if (target.status !== 'reviewing' && !(mergeWake && isReviewerWakeEligible(target))) return undefined;
-
-    const handedOff =
-      (target.rounds || []).some((candidate) => candidate.round > round.round && candidate.type !== 'approval') ||
-      !!target.reviewBlocked;
-    if (handedOff) {
-      // Clear only this round's plan. A late callback must not erase a newer
-      // round's retry state.
-      if (target.reviewWake?.round === round.round) {
-        target.reviewWake = undefined;
-        target.updatedAt = new Date().toISOString();
-        try {
-          this.taskStore?.upsertTask(target);
-        } catch {}
-      }
-      return undefined;
-    }
-
-    // A callback for a prior round cannot write a retry plan for the new one.
-    if (!mergeWake && target.currentRound !== round.round) return undefined;
-
-    const failure = clean
-      ? 'REVIEW_NO_DECISION: reviewer exited successfully without a recorded approve_task, request_rework, or review block'
-      : outcome.error || outcome.assessment?.reason;
-
-    const tracker = this.detector.getRateLimitTracker();
-    let quota = signal ? tracker.recordExhaustion(thread.initiatorAgent, output) : undefined;
-    if (!quota) {
-      // The wake may fail with a generic transport error while the agent is
-      // already cooling down; keep the known reset window rather than backing off
-      // blindly and burning a retry before the quota is back.
-      const active = tracker.getRateLimitInfo(thread.initiatorAgent);
-      if (active?.isExhausted && active.resetsAt) quota = active;
-    }
-
-    const state = buildReviewWakeState({
-      round: round.round,
-      agent: thread.initiatorAgent,
-      output,
-      error: failure,
-      exitCode: outcome.exitCode,
-      // Attempts accumulate only within the same round: a rework starts a fresh
-      // review and must get its own budget.
-      previous: target.reviewWake?.round === round.round ? (mergeWake ? { ...target.reviewWake, autoRetryAttempts: 0 } : target.reviewWake) : undefined,
-      quota,
-    });
-    target.reviewWake = state;
-    target.updatedAt = new Date().toISOString();
-    if (mergeWake) {
-      if (outcome.interruption) appendInterruption(target, outcome.interruption);
-      const reason = state.lastError;
-      const code = signal ? 'RATE_LIMITED' : /auth|credential|permission|denied|eacces/i.test(reason) ? 'AUTH_OR_PERMISSION' :
-        /spawn.*(?:enoent|not found)|failed to launch/i.test(outcome.error || '') ? 'CLI_START_FAILED' :
-          (outcome.assessment?.errorCode || (outcome.exitCode === undefined ? 'CLI_START_FAILED' : `EXIT_${outcome.exitCode}`));
-      const budget = noteMergeFailure(target, 'reviewer', code, reason);
-      if ((target.status === 'failed' && target.failure?.stage === 'merge') || code === 'AUTH_OR_PERMISSION') { state.autoRetryAt = undefined; state.gaveUp = true; }
-      const number = (target.mergeHistory?.length || 0) + 1;
-      target.mergeHistory = [...(target.mergeHistory || []), {
-        id: crypto.randomUUID(), number, at: target.updatedAt, phase: 'reviewer', result: 'failed', attemptId: outcome.attemptId, error: state.lastError, errorCode: code, exitCode: outcome.exitCode, assessment: outcome.assessment, interruption: outcome.interruption, ...budget,
-      }];
-      if (code === 'AUTH_OR_PERMISSION' && isMergeReview(target)) {
-        const decisionId = crypto.randomUUID();
-        target.mergeHistory.push({ id: decisionId, decisionId, number: number + 1, at: target.updatedAt, phase: 'decision', result: 'requested',
-          decisionStage: 'merge', question: 'How should the reviewer proceed after the authentication or permission failure?', background: reason,
-          suggestion: 'Restore the required credentials or permissions, then submit a decision.' });
-        target.mergeControl = { ...target.mergeControl!, revision: target.mergeControl!.revision + 1, pendingDecisionId: decisionId, decisionStage: 'merge' };
-        target.status = 'wait_decision';
-      }
-    } else if (state.gaveUp) {
-      // The retry budget is spent: no reviewer will ever be woken again on its
-      // own. Surface that as a terminal `review_failed` (releasing the queue
-      // slot) with the concrete cause, rather than a silent `reviewing`.
-      applyReviewFailure(target, {
-        kind: 'retries_exhausted',
-        reason: `检视唤醒自动重试已耗尽（${state.attempts} 次失败）：${state.lastError}`,
-        round: round.round,
-        by: 'callback',
-        wake: state,
-      });
-    }
-    try {
-      this.taskStore?.upsertTask(target);
-    } catch {}
-
-    this.emit('callbackFailed', {
-      thread: target,
-      round,
-      error: state.lastError,
-      callerSessionId,
-      exitCode: state.exitCode,
-      quotaExhausted: state.quotaExhausted === true,
-      quotaResetsAt: state.quotaResetsAt,
-      quotaResetsAtFormatted: state.quotaResetsAtFormatted,
-      quotaReason: state.quotaReason,
-      autoRetryAt: state.autoRetryAt,
-      gaveUp: state.gaveUp === true,
-    });
-    return state;
-  }
 }
