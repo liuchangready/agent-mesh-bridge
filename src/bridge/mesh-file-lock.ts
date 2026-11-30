@@ -5,9 +5,17 @@ import * as path from 'path';
 import { spawn } from 'child_process';
 import { windowsMeshMutexName } from './windows-process-helper';
 import { getProcessBirthId, probeProcessIdentity, probeProcessIdentityAsync } from './platform';
+import { requestWindowsMergeHost } from './windows-merge-host';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const CHILD_ACK_TIMEOUT_MS = 10_000;
+export interface NativeMergeRunIdentity {
+  threadId: string;
+  runId: string;
+  operationId: string;
+  generation: number;
+  deliveryTarget: { branch: string; ref: string; repositoryPath: string; checkoutPath?: string; baseCommit?: string };
+}
 const lockPathKey = (value: string): string => {
   const resolved = path.resolve(value);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -17,6 +25,8 @@ export interface MeshLockHelperEvidence {
   pid?: number;
   birthId?: string;
   channelPath: string;
+  reason?: string;
+  native?: { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity };
 }
 
 export class MeshLockAcquisitionError extends Error {
@@ -29,6 +39,33 @@ export class MeshLockAcquisitionError extends Error {
     super(message, options);
     this.name = 'MeshLockAcquisitionError';
   }
+}
+
+function hasCompleteNativeReleaseReceipt(receipt: any): boolean {
+  const proof = receipt?.releaseProof;
+  const run = receipt?.run;
+  const proofRun = proof?.run;
+  const target = run?.deliveryTarget;
+  const completeRun = typeof run?.threadId === 'string' && !!run.threadId && typeof run?.runId === 'string' && !!run.runId &&
+    typeof run?.operationId === 'string' && !!run.operationId && Number.isSafeInteger(run?.generation) && run.generation > 0 &&
+    typeof target?.branch === 'string' && !!target.branch && target.ref === `refs/heads/${target.branch}` &&
+    typeof target?.repositoryPath === 'string' && path.isAbsolute(target.repositoryPath);
+  const sameRun = !!run && !!proofRun && run.threadId === proofRun.threadId && run.runId === proofRun.runId &&
+    run.operationId === proofRun.operationId && run.generation === proofRun.generation &&
+    run.deliveryTarget?.branch === proofRun.deliveryTarget?.branch && run.deliveryTarget?.ref === proofRun.deliveryTarget?.ref &&
+    run.deliveryTarget?.repositoryPath === proofRun.deliveryTarget?.repositoryPath &&
+    run.deliveryTarget?.checkoutPath === proofRun.deliveryTarget?.checkoutPath &&
+    run.deliveryTarget?.baseCommit === proofRun.deliveryTarget?.baseCommit;
+  return completeRun && receipt?.version === 2 && receipt?.state === 'released' && typeof receipt?.mutexName === 'string' &&
+    typeof receipt?.token === 'string' && !!receipt.token && typeof receipt?.jobName === 'string' && !!receipt.jobName &&
+    Number.isSafeInteger(receipt?.hostPid) && typeof receipt?.hostBirthId === 'string' && !!receipt.hostBirthId &&
+    proof?.token === receipt.token && proof?.mutexName === receipt.mutexName && proof?.jobName === receipt.jobName &&
+    proof?.hostPid === receipt.hostPid && proof?.hostBirthId === receipt.hostBirthId &&
+    proof?.subtreeExitConfirmed === true && proof?.activeProcesses === 0 && sameRun &&
+    Array.isArray(receipt?.launchers) && receipt.launchers.every((launcher: any) => launcher?.state === 'finished' &&
+      Number.isSafeInteger(launcher?.pid) && typeof launcher?.birthId === 'string' && !!launcher.birthId &&
+      launcher?.jobName === receipt.jobName && typeof launcher?.id === 'string' && !!launcher.id &&
+      typeof launcher?.prefix === 'string' && path.isAbsolute(launcher.prefix));
 }
 
 function readOptionalText(filePath: string): string | undefined {
@@ -48,6 +85,18 @@ interface MeshLockLease {
   childAcks: Map<number, { resolve: (birthId?: string) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; timeout: NodeJS.Timeout }>;
   childBirthIds: Map<number, string>;
   detachedChildren: Set<number>;
+  releasePromise?: Promise<boolean>;
+}
+
+interface NativeMeshLockLease {
+  token: string;
+  mutexName: string;
+  statePath: string;
+  jobName: string;
+  hostPid: number;
+  hostBirthId: string;
+  identity: NativeMergeRunIdentity;
+  releaseError?: string;
   releasePromise?: Promise<boolean>;
 }
 
@@ -104,12 +153,13 @@ export class MeshFileLock {
   private static readonly locallyHeldPaths = new Set<string>();
   readonly lockPath: string;
   private activeLease?: MeshLockLease;
+  private activeNativeLease?: NativeMeshLockLease;
   constructor(lockPath = path.join(os.homedir(), '.agent-mesh-bridge', 'merge.lock')) {
     this.lockPath = lockPath;
   }
 
   get isHeld(): boolean {
-    return Boolean(this.activeLease);
+    return Boolean(this.activeLease || this.activeNativeLease);
   }
 
   public hasLocalOwner(): boolean {
@@ -119,10 +169,33 @@ export class MeshFileLock {
 
   public getActiveHelperEvidence(): MeshLockHelperEvidence | undefined {
     const lease = this.activeLease;
+    if (this.activeNativeLease) {
+      const native = this.activeNativeLease;
+      return { pid: native.hostPid, birthId: native.hostBirthId, channelPath: native.statePath, reason: native.releaseError,
+        native: { mutexName: native.mutexName, token: native.token, statePath: native.statePath, jobName: native.jobName,
+          hostPid: native.hostPid, hostBirthId: native.hostBirthId, identity: native.identity } };
+    }
     return lease ? { pid: lease.helperPid, birthId: lease.helperBirthId, channelPath: lease.channelPath } : undefined;
   }
 
   public confirmHelperExit(evidence: MeshLockHelperEvidence): boolean {
+    if (evidence.native) {
+      try {
+        const receipt = JSON.parse(fs.readFileSync(evidence.native.statePath, 'utf8'));
+        const proof = receipt?.releaseProof;
+        const sameRun = (left: any, right: any) => left?.threadId === right?.threadId && left?.runId === right?.runId &&
+          left?.operationId === right?.operationId && left?.generation === right?.generation &&
+          left?.deliveryTarget?.branch === right?.deliveryTarget?.branch && left?.deliveryTarget?.ref === right?.deliveryTarget?.ref &&
+          left?.deliveryTarget?.repositoryPath === right?.deliveryTarget?.repositoryPath && left?.deliveryTarget?.checkoutPath === right?.deliveryTarget?.checkoutPath &&
+          left?.deliveryTarget?.baseCommit === right?.deliveryTarget?.baseCommit;
+        const sameIdentity = sameRun(receipt?.run, evidence.native.identity) && sameRun(proof?.run, evidence.native.identity);
+        return hasCompleteNativeReleaseReceipt(receipt) && receipt?.mutexName === evidence.native.mutexName &&
+          receipt?.token === evidence.native.token && receipt?.jobName === evidence.native.jobName && receipt?.hostPid === evidence.native.hostPid &&
+          receipt?.hostBirthId === evidence.native.hostBirthId && proof?.token === receipt.token && proof?.jobName === receipt.jobName &&
+          proof?.hostPid === receipt.hostPid && proof?.hostBirthId === receipt.hostBirthId && proof?.subtreeExitConfirmed === true &&
+          proof?.activeProcesses === 0 && sameIdentity;
+      } catch { return false; }
+    }
     if (!evidence.pid || !evidence.birthId) return false;
     const state = probeProcessIdentity(evidence.pid, evidence.birthId);
     if (state !== 'exited') return false;
@@ -133,7 +206,25 @@ export class MeshFileLock {
     return true;
   }
 
+  /** Return immutable native Job exit evidence only after the full exact receipt check. */
+  public confirmedNativeJobExitProof(evidence: MeshLockHelperEvidence): Record<string, unknown> | undefined {
+    if (!evidence.native || !this.confirmHelperExit(evidence)) return undefined;
+    try {
+      const receipt = JSON.parse(fs.readFileSync(evidence.native.statePath, 'utf8'));
+      return {
+        mutexName: receipt.mutexName, token: receipt.token, jobName: receipt.jobName,
+        hostPid: receipt.hostPid, hostBirthId: receipt.hostBirthId,
+        run: structuredClone(receipt.run), releaseProof: structuredClone(receipt.releaseProof),
+      };
+    } catch { return undefined; }
+  }
+
   dispose(): void {
+    if (this.activeNativeLease) {
+      const lease = this.activeNativeLease;
+      if (!lease.releasePromise) lease.releasePromise = this.releaseNativeLease(lease);
+      void lease.releasePromise.then((ok) => { if (ok && this.activeNativeLease === lease) { this.activeNativeLease = undefined; MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath)); } });
+    }
     if (this.activeLease) {
       const lease = this.activeLease;
       lease.releasePromise = this.waitForLeaseRelease(lease);
@@ -149,6 +240,16 @@ export class MeshFileLock {
     timeoutMs: number = CHILD_ACK_TIMEOUT_MS,
   ): Promise<boolean> {
     if (!release) return true;
+    const native = this.activeNativeLease;
+    if (native) {
+      try { release(); } catch { return false; }
+      const pending = native.releasePromise;
+      if (!pending) return false;
+      const confirmed = await Promise.race([pending, new Promise<boolean>((resolve) => { const timer = setTimeout(() => resolve(false), timeoutMs); timer.unref?.(); })]);
+      if (confirmed && this.activeNativeLease === native) { this.activeNativeLease = undefined; MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath)); }
+      return confirmed;
+    }
+
     const lease = this.activeLease;
     try { release(); } catch { return false; }
     if (!lease) return false;
@@ -170,8 +271,110 @@ export class MeshFileLock {
     }
   }
 
-  async acquire(onWait?: () => void, cancelled?: () => boolean, timeoutMs?: number, tryOnly = false): Promise<(() => void) | undefined> {
+  public getNativeJobLease(): { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity } | undefined {
+    const lease = this.activeNativeLease;
+    return lease ? { mutexName: lease.mutexName, token: lease.token, statePath: lease.statePath, jobName: lease.jobName,
+      hostPid: lease.hostPid, hostBirthId: lease.hostBirthId, identity: lease.identity } : undefined;
+  }
+
+  /** Bind a short-lived merge worker to the already-owned native Job lease. */
+  public adoptNativeJobLease(lease: { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity }): void {
+    if (process.platform !== 'win32' || this.activeNativeLease || this.activeLease || !lease.token || !lease.jobName || !lease.hostBirthId) {
+      throw new MeshLockAcquisitionError('Cannot adopt an absent, conflicting, or unverified native merge lease.', 'unconfirmed', { channelPath: lease.statePath });
+    }
+    const receipt = JSON.parse(fs.readFileSync(lease.statePath, 'utf8'));
+    const proofMatches = receipt?.state === 'active' && receipt?.mutexName === lease.mutexName && receipt?.token === lease.token &&
+      receipt?.jobName === lease.jobName && receipt?.hostPid === lease.hostPid && receipt?.hostBirthId === lease.hostBirthId &&
+      receipt?.run?.runId === lease.identity.runId && receipt?.run?.operationId === lease.identity.operationId &&
+      receipt?.run?.generation === lease.identity.generation && receipt?.run?.threadId === lease.identity.threadId;
+    if (!proofMatches) throw new MeshLockAcquisitionError('Native merge worker lease receipt does not match its durable run identity.', 'unconfirmed', { channelPath: lease.statePath });
+    this.activeNativeLease = { ...lease };
+    MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
+  }
+
+  /** Stop and confirm the complete shared native Job subtree without releasing its mutex. */
+  public async stopNativeJobSubtree(timeoutMs = CHILD_ACK_TIMEOUT_MS): Promise<boolean> {
+    const lease = this.activeNativeLease;
+    if (!lease) return false;
+    try {
+      // The host uses a bounded 10s Job/launcher completion window. Leave a
+      // separate response margin so the local RPC cannot time out just before
+      // the host persists exact process-handle exit evidence.
+      const reply = await requestWindowsMergeHost('stop', lease.mutexName, lease.token, Math.max(timeoutMs + 5_000, 15_000), lease.statePath,
+        lease.identity as unknown as Record<string, unknown>, undefined, undefined,
+        { pid: lease.hostPid, birthId: lease.hostBirthId });
+      if (reply.status !== 'stopped' || reply.activeProcesses !== 0 || reply.subtreeExitConfirmed !== true) {
+        lease.releaseError = reply.error || `Native Job stop was not confirmed (${reply.status}).`;
+        return false;
+      }
+      const receipt = JSON.parse(fs.readFileSync(lease.statePath, 'utf8'));
+      const sameRun = (left: any, right: any) => left?.threadId === right?.threadId && left?.runId === right?.runId &&
+        left?.operationId === right?.operationId && left?.generation === right?.generation &&
+        left?.deliveryTarget?.branch === right?.deliveryTarget?.branch && left?.deliveryTarget?.ref === right?.deliveryTarget?.ref &&
+        left?.deliveryTarget?.repositoryPath === right?.deliveryTarget?.repositoryPath &&
+        left?.deliveryTarget?.checkoutPath === right?.deliveryTarget?.checkoutPath && left?.deliveryTarget?.baseCommit === right?.deliveryTarget?.baseCommit;
+      const matches = receipt?.version === 2 && receipt?.state === 'active' && receipt?.mutexName === lease.mutexName &&
+        receipt?.token === lease.token && receipt?.hostPid === lease.hostPid && receipt?.hostBirthId === lease.hostBirthId &&
+        receipt?.jobName === lease.jobName && sameRun(receipt?.run, lease.identity) && Array.isArray(receipt?.launchers) &&
+        receipt.launchers.every((launcher: any) => launcher?.state === 'finished' && launcher?.jobName === lease.jobName &&
+          Number.isSafeInteger(launcher?.pid) && typeof launcher?.birthId === 'string' && !!launcher.birthId);
+      if (!matches) { lease.releaseError = 'Native Job stop was acknowledged without a matching durable launcher exit receipt.'; return false; }
+      lease.releaseError = undefined;
+      return true;
+    } catch (error) { lease.releaseError = (error as Error)?.message || String(error); return false; }
+  }
+
+  private async releaseNativeLease(lease: NativeMeshLockLease): Promise<boolean> {
+    try {
+      const reply = await requestWindowsMergeHost('release', lease.mutexName, lease.token, CHILD_ACK_TIMEOUT_MS, lease.statePath,
+        lease.identity as unknown as Record<string, unknown>, undefined, undefined,
+        { pid: lease.hostPid, birthId: lease.hostBirthId });
+      if (reply.status !== 'released') { lease.releaseError = reply.error || `Native host rejected release with status ${reply.status}.`; return false; }
+      const confirmed = this.confirmHelperExit({ pid: lease.hostPid, birthId: lease.hostBirthId, channelPath: lease.statePath,
+        native: { mutexName: lease.mutexName, token: lease.token, statePath: lease.statePath, jobName: lease.jobName,
+          hostPid: lease.hostPid, hostBirthId: lease.hostBirthId, identity: lease.identity } });
+      if (!confirmed) lease.releaseError = 'Native host reply was released, but the durable release receipt did not match the acquired host, Job, token, and run.';
+      return confirmed;
+    } catch (error) { lease.releaseError = (error as Error)?.message || String(error); return false; }
+  }
+
+  async acquire(onWait?: () => void, cancelled?: () => boolean, timeoutMs?: number, tryOnly = false, nativeWindowsV2TryLock = false, nativeRunIdentity?: NativeMergeRunIdentity): Promise<(() => void) | undefined> {
     if (cancelled?.()) return undefined;
+    // The native V2 lease owns admission through the complete merge operation.
+    if (process.platform === 'win32' && tryOnly && nativeWindowsV2TryLock) {
+      if (!nativeRunIdentity || !Number.isInteger(nativeRunIdentity.generation) || !nativeRunIdentity.operationId || !nativeRunIdentity.runId || !nativeRunIdentity.threadId) {
+        throw new MeshLockAcquisitionError('Native Windows merge admission requires a complete durable run identity.', 'unconfirmed', { channelPath: this.lockPath });
+      }
+      fs.mkdirSync(path.dirname(this.lockPath), { recursive: true });
+      const probeToken = crypto.randomUUID();
+      const mutexName = windowsMeshMutexName(this.lockPath);
+      const indexPath = `${this.lockPath}.native-host.json`;
+      const statePath = path.join(`${this.lockPath}.native-receipts`, `${probeToken}.json`);
+      let probe;
+      try {
+        probe = await requestWindowsMergeHost('acquire', mutexName, probeToken, timeoutMs ?? 5_000, statePath,
+          nativeRunIdentity as unknown as Record<string, unknown>, undefined, indexPath);
+      } catch (error) {
+        // Reconcile a possibly late acquire in request order. The native host
+        // treats release of an absent token as an idempotent acknowledgement.
+        throw new MeshLockAcquisitionError(`Native Windows merge host failed: ${(error as Error).message}`, 'unconfirmed', { channelPath: `${this.lockPath}.${probeToken}` }, { cause: error });
+      }
+      if (probe.status === 'busy') return undefined;
+      if (probe.status === 'unconfirmed') {
+        throw new MeshLockAcquisitionError(`Native Windows merge lock remains quarantined: ${probe.error || 'prior owner evidence is unresolved'}`, 'unconfirmed', { channelPath: `${this.lockPath}.${probeToken}` });
+      }
+      if (probe.status !== 'acquired') {
+        throw new MeshLockAcquisitionError(`Native Windows merge host rejected the lock probe: ${probe.error || probe.status}`, 'not_acquired', { channelPath: `${this.lockPath}.${probeToken}` });
+      }
+      if (!probe.jobName || !probe.hostPid || !probe.hostBirthId) throw new MeshLockAcquisitionError('Native merge host acquired the mutex without complete host/Job identity.', 'unconfirmed', { channelPath: `${this.lockPath}.${probeToken}` });
+      const lease: NativeMeshLockLease = { token: probeToken, mutexName, statePath, jobName: probe.jobName, hostPid: probe.hostPid, hostBirthId: probe.hostBirthId, identity: nativeRunIdentity };
+      this.activeNativeLease = lease;
+      MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
+      return () => {
+        if (this.activeNativeLease !== lease) return;
+        if (!lease.releasePromise) lease.releasePromise = this.releaseNativeLease(lease);
+      };
+    }
     // On Windows, launching the hidden helper is a separate (and sometimes
     // slow) CIM/PowerShell handshake. The worker's atomic startup record
     // starts the contention budget once its PID and birthId are both known.
@@ -341,7 +544,7 @@ export class MeshFileLock {
     const lease: MeshLockLease = { token, helper: child, helperPid, helperBirthId, channelPath, childAcks, childBirthIds, detachedChildren };
     this.activeLease = lease;
     MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
-    return () => {
+    const release = () => {
       if (this.activeLease !== lease) return;
       try {
         const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
@@ -352,6 +555,25 @@ export class MeshFileLock {
       lease.releasePromise = this.waitForLeaseRelease(lease);
       this.signalRelease(lease);
     };
+    // Check persisted native evidence only after this request owns the shared
+    // mutex. A still-live V2 owner must be reported as ordinary contention;
+    // an exited owner with an unresolved receipt is quarantined before writes.
+    if (process.platform === 'win32' && !nativeWindowsV2TryLock) {
+      const nativeStatePath = `${this.lockPath}.native-host.json`;
+      try {
+        const previous = JSON.parse(fs.readFileSync(nativeStatePath, 'utf8'));
+        if (previous?.mutexName !== windowsMeshMutexName(this.lockPath) || !hasCompleteNativeReleaseReceipt(previous)) {
+          throw new Error('A prior native merge lease is not backed by a complete release receipt.');
+        }
+      } catch (error: any) {
+        if (error?.code !== 'ENOENT') {
+          await this.releaseAndConfirm(release, CHILD_ACK_TIMEOUT_MS);
+          throw new MeshLockAcquisitionError(`Native merge lease evidence is unresolved: ${error?.message || error}`,
+            'unconfirmed', { channelPath: nativeStatePath }, { cause: error });
+        }
+      }
+    }
+    return release;
   }
 
   attachChildPid(pid: number | undefined, cancelled?: () => boolean, expectedBirthId?: string): Promise<string | void> {

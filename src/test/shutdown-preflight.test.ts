@@ -8,6 +8,7 @@ import { inspectShutdownPreflight, inspectV2RuntimeActivation, loadShutdownPrefl
 import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
 import { getProcessBirthId, probeProcessIdentity, setProcessBirthIdProvider } from '../bridge/platform';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
+import { windowsMeshMutexName } from '../bridge/windows-process-helper';
 
 const mutableFs = require('node:fs') as typeof fs;
 const cliPackageVersion: string = require('../../package.json').version;
@@ -78,6 +79,41 @@ test('shutdown preflight is read-only and reports paused, decisions, pending wak
     assert.ok(report.blockers.some((item) => item.code === 'MIXED_HOST_VERSIONS'));
     assert.deepEqual(fs.readFileSync(path.join(threadsDir, 'fixture.json')), before);
     assert.deepEqual(fs.readdirSync(storage), ['threads'], 'inspection must not create coordination or registry directories');
+  } finally { fs.rmSync(storage, { recursive: true, force: true }); }
+});
+
+test('shutdown preflight treats an active native merge-host receipt as an owner and validates its delivery identity', () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-native-merge-preflight-'));
+  try {
+    const lockPath = path.join(storage, 'merge.lock');
+    const receiptPath = `${lockPath}.native-host.json`;
+    const receipt = {
+      version: 2,
+      mutexName: windowsMeshMutexName(lockPath),
+      token: 'lease-token',
+      state: 'active',
+      hostPid: 4242,
+      hostBirthId: 'host-birth',
+      jobName: 'Local\\AgentMeshMergeJob_fixture',
+      updatedAt: new Date().toISOString(),
+      run: {
+        threadId: 'merge-fixture', runId: 'run-1', operationId: 'operation-1', generation: 3,
+        deliveryTarget: { branch: 'main', ref: 'refs/heads/main', repositoryPath: path.resolve(storage, 'repo') },
+      },
+    };
+    fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+    const snapshot = loadShutdownPreflightSnapshot(storage);
+    const report = inspectShutdownPreflight({
+      ...snapshot,
+      expectedVersion: '1.2.36', components: matchingVersions,
+      probe: (pid, birthId) => pid === 4242 && birthId === 'host-birth' ? 'alive' : 'unknown',
+    });
+    assert.ok(report.blockers.some((item) => item.code === 'PROCESS_STILL_ALIVE' && item.threadId === 'merge-fixture'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(receiptPath, 'utf8')), receipt, 'preflight must not mutate native host evidence');
+
+    fs.writeFileSync(receiptPath, JSON.stringify({ ...receipt, run: { ...receipt.run, deliveryTarget: undefined } }));
+    const invalid = loadShutdownPreflightSnapshot(storage);
+    assert.ok(invalid.readErrors.some((error) => error.includes('native merge host receipt schema')));
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
@@ -540,6 +576,37 @@ test('runtime activation admits valid v2 recovery but requires exact component p
     assert.ok(missing.blockers.some((item) => item.code === 'RUNTIME_COMPONENT_INVENTORY_UNVERIFIED'));
 
     writeInventory(runtimeInventory(packageRoot, version));
+    const mergeLockPath = path.join(storage, 'merge.lock');
+    fs.writeFileSync(`${mergeLockPath}.native-host.json`, JSON.stringify({
+      version: 2,
+      mutexName: windowsMeshMutexName(mergeLockPath),
+      token: 'unresolved-native-token',
+      state: 'active',
+      hostPid: 4242,
+      hostBirthId: 'exited-native-host-birth',
+      jobName: 'Local\\AgentMeshMergeJob_orphan',
+      updatedAt: new Date().toISOString(),
+      run: {
+        threadId: 'orphaned-native-merge', runId: 'run-native-merge', operationId: 'operation-native-merge', generation: 2,
+        deliveryTarget: { branch: 'main', ref: 'refs/heads/main', repositoryPath: packageRoot },
+      },
+    }));
+    const unresolvedNativeLease = inspectV2RuntimeActivation({
+      ...loadShutdownPreflightSnapshot(storage), storageDir: storage, components,
+      probe: (pid, birthId) => pid === 4242 && birthId === 'exited-native-host-birth' ? 'exited' : 'unknown',
+    });
+    assert.equal(unresolvedNativeLease.ready, false, 'an active native lease remains blocking after its host PID exits');
+    assert.ok(unresolvedNativeLease.blockers.some((item) => item.code === 'NATIVE_MERGE_LEASE_UNCONFIRMED' && item.threadId === 'orphaned-native-merge'));
+    const unresolvedReceipt = JSON.parse(fs.readFileSync(`${mergeLockPath}.native-host.json`, 'utf8'));
+    fs.writeFileSync(`${mergeLockPath}.native-host.json`, JSON.stringify({ ...unresolvedReceipt, state: 'released', launchers: [], releaseProof: { token: unresolvedReceipt.token } }));
+    const missingReceiptProof = inspectV2RuntimeActivation({
+      ...loadShutdownPreflightSnapshot(storage), storageDir: storage, components,
+      probe: () => 'exited',
+    });
+    assert.equal(missingReceiptProof.ready, false, 'a released label without a matching subtree proof cannot enable V2');
+    assert.ok(missingReceiptProof.blockers.some((item) => item.code === 'PREFLIGHT_READ_ERROR' && item.evidence.includes('native merge release receipt')));
+    fs.unlinkSync(`${mergeLockPath}.native-host.json`);
+
     const v2Task = { threadId: 'v2-daily-recovery', status: 'running', execution: { version: 2, run: {
       id: 'run-survives-v2-restart', owner: { pid: process.pid, birthId: getProcessBirthId(process.pid) }, state: 'active', step: 'develop',
     }, next: { phase: 'review', round: 1, sourceRunId: 'run-survives-v2-restart' } }, rounds: [], summary: {} } as any;

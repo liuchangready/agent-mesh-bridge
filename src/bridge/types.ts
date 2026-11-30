@@ -75,6 +75,10 @@ export interface ExecutionRun {
     pid?: number;
     birthId?: string;
     channelPath: string;
+    native?: {
+      mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string;
+      identity: { threadId: string; runId: string; operationId: string; generation: number; deliveryTarget: { branch: string; ref: string; repositoryPath: string; checkoutPath?: string; baseCommit?: string } };
+    };
     reason: string;
     observedAt: string;
   };
@@ -742,6 +746,7 @@ export interface WorktreeInfo {
     candidateCommit?: string;
     mergedCommit?: string;
     stashRecoveryPending?: boolean;
+    landingRecoveryPending?: boolean;
     stashRecoveryLockHeld?: boolean;
     stashRestore?: { status: string; sha?: string; error?: string };
     error?: string;

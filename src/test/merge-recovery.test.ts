@@ -7,6 +7,7 @@ import { testWorkspace } from './workspace-fixture';
 import { DelegationThread } from '../bridge/types';
 import { failureFingerprint, noteMergeFailure, resetMergeBudget } from '../bridge/merge-recovery';
 import { TaskStore } from '../bridge/task-store';
+import { MergeCoordinator } from '../bridge/merge-coordinator';
 import { ReworkController } from '../bridge/rework-controller';
 import { ExecutionController } from '../bridge/execution-controller';
 import { AgentDetector } from '../bridge/agent-detector';
@@ -128,6 +129,8 @@ test('pending stash metadata recovery survives stale writes and pause/resume wit
   let wakes = 0; callback.notifyReviewer = async () => { wakes++; return true; };
   const controller = new ReworkController(store, callback);
   const thread = task(root);
+  thread.execution = { version: 2, revision: 1, operationId: 'landing-recovery-op', phase: 'review', round: 1,
+    generation: 1, attempt: 0, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 2 } };
   thread.execution = { version: 2, revision: 1, operationId: 'stash-recovery-op', phase: 'review', round: 1,
     generation: 1, attempt: 0, autoRetriesUsed: 0,
     budget: { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 2 } };
@@ -137,9 +140,9 @@ test('pending stash metadata recovery survives stale writes and pause/resume wit
   stale.worktree!.approvedCommit = 'stale-candidate'; store.upsertTask(stale);
   assert.equal(store.getTask(thread.threadId)!.worktree!.integration!.stashRecoveryLockHeld, true);
   assert.equal(store.getTask(thread.threadId)!.worktree!.approvedCommit, 'candidate');
-  await assert.rejects(() => controller.requestRework({ threadId: thread.threadId, feedback: 'change it' }), /stash metadata recovery/i);
-  await assert.rejects(() => controller.approveTask({ threadId: thread.threadId }), /stash metadata recovery/i);
-  await assert.rejects(() => controller.requestMergeDecision(thread.threadId, 'Choose?', '', ''), /stash metadata recovery/i);
+  await assert.rejects(() => controller.requestRework({ threadId: thread.threadId, feedback: 'change it' }), /pending recovery/i);
+  await assert.rejects(() => controller.approveTask({ threadId: thread.threadId }), /pending recovery/i);
+  await assert.rejects(() => controller.requestMergeDecision(thread.threadId, 'Choose?', '', ''), /pending recovery/i);
   const control = new TaskControlService(store, undefined, undefined, root);
   assert.equal((await control.pauseTask(thread.threadId, 'pause', 'test')).status, 'PAUSED');
   await assert.rejects(controller.resumePausedTask(thread.threadId), /V2 execution controller is unavailable/);
@@ -150,6 +153,57 @@ test('pending stash metadata recovery survives stale writes and pause/resume wit
   assert.equal(saved.worktree!.integration!.phase, 'blocked'); assert.equal(saved.worktree!.integration!.stashRecoveryPending, true);
   assert.equal(saved.callerSessionId, thread.callerSessionId); assert.equal(saved.receiverSessionId, thread.receiverSessionId);
   controller.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('pending checkout landing recovery rejects approval and rework without replacing the candidate', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-landing-recovery-controls-'));
+  const store = new TaskStore(root); const detector = new AgentDetector(); const callback = new CallbackManager(detector, root);
+  const controller = new ReworkController(store, callback);
+  const thread = task(root);
+  thread.execution = { version: 2, revision: 1, operationId: 'landing-recovery-control-op', phase: 'review', round: 1,
+    generation: 1, attempt: 0, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 2 } };
+  thread.worktree!.integration!.landingRecoveryPending = true;
+  const approved = thread.worktree!.approvedCommit;
+  store.upsertTask(thread);
+  const taskFile = path.join(thread.worktree!.path, 'later-user-file.txt');
+  fs.writeFileSync(taskFile, 'preserve while recovery is pending\n');
+  await assert.rejects(() => controller.approveTask({ threadId: thread.threadId }), /landed merge transaction.*pending recovery/i);
+  await assert.rejects(() => controller.requestRework({ threadId: thread.threadId, feedback: 'replace candidate' }), /landed merge transaction.*pending recovery/i);
+  const current = store.reloadTask(thread.threadId)!;
+  assert.equal(current.worktree!.approvedCommit, approved);
+  assert.equal(current.status, thread.status);
+  assert.equal(current.worktree!.integration!.landingRecoveryPending, true);
+  assert.equal(fs.readFileSync(taskFile, 'utf8'), 'preserve while recovery is pending\n');
+  controller.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('Windows merge transaction publication retries transient EPERM atomically and preserves the old journal on persistent failure', { skip: process.platform !== 'win32' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-transaction-rename-'));
+  const store = new TaskStore(root);
+  const coordinator = new MergeCoordinator(store, root);
+  const file = path.join(root, 'merge-transactions', 'thread_atomic_tx.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{"phase":"old"}');
+  let attempts = 0;
+  (coordinator as any).__transactionRename = (source: string, destination: string) => {
+    attempts++;
+    if (attempts === 1) { const error: any = new Error('injected transient replacement conflict'); error.code = 'EPERM'; throw error; }
+    fs.renameSync(source, destination);
+  };
+  (coordinator as any).writeTransaction(file, { phase: 'new' });
+  assert.equal(attempts, 2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { phase: 'new' });
+
+  const durableBeforeFailure = fs.readFileSync(file, 'utf8');
+  let persistentAttempts = 0;
+  (coordinator as any).__transactionRename = () => {
+    persistentAttempts++;
+    const error: any = new Error('injected persistent replacement conflict'); error.code = 'EPERM'; throw error;
+  };
+  assert.throws(() => (coordinator as any).writeTransaction(file, { phase: 'must-not-publish' }), /persistent replacement conflict/);
+  assert.equal(persistentAttempts, 20, 'replacement retries are bounded');
+  assert.equal(fs.readFileSync(file, 'utf8'), durableBeforeFailure, 'the prior recovery journal remains intact');
+  store.dispose(); fs.rmSync(root, { recursive: true, force: true });
 });
 
 test('a historical merge decision cannot start a reviewer', async () => {

@@ -474,10 +474,15 @@ export class TaskControlService {
     }, { force, allowExisting: true });
     const fresh = reservation.thread;
     const existingCleanup = fresh.cleanup?.previousCleanup || (fresh.cleanup?.action === 'delete' ? undefined : fresh.cleanup);
-    const stashPending = !!(fresh.worktree?.integration?.stashRecoveryLockHeld ||
-      false);
+    const pendingStashTransaction = this.readPendingStashTransaction(threadId);
+    const stashPending = !!(fresh.worktree?.integration?.stashRecoveryPending ||
+      fresh.worktree?.integration?.stashRecoveryLockHeld || pendingStashTransaction);
     const retainResources = !!fresh.execution?.run || !!existingCleanup || stashPending;
     const manifest = this.cleanupManifest(fresh, reservation.token, normalizedReason, by, force, retainResources);
+    if (pendingStashTransaction) {
+      manifest.stashRecoveryPending = true;
+      manifest.stashRecoveryReason = `Merge transaction ${pendingStashTransaction.phase} remains pending for stash recovery.`;
+    }
     manifest.previousCleanup = existingCleanup;
     manifest.stage = 'pending';
 
@@ -877,6 +882,19 @@ export class TaskControlService {
     };
   }
 
+  /** Read transaction evidence without treating malformed or mismatched files as safe. */
+  private readPendingStashTransaction(threadId: string): any | undefined {
+    const file = path.join(this.storageDir, 'merge-transactions', `${threadId}.json`);
+    try {
+      const tx = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (tx?.threadId !== threadId) return undefined;
+      const publicationPending = tx.stashCleanupPending === true ||
+        tx.phase === 'stash_cleanup_prepared' || tx.phase === 'stash_reflog_published' ||
+        tx.phase === 'stash_cleanup_rolled_back' || tx.phase === 'stash_cleanup_needs_recovery';
+      return publicationPending && tx.stashToken && tx.stashSha && tx.stashCleanup ? tx : undefined;
+    } catch { return undefined; }
+  }
+
   private async resumeTombstonedCleanup(threadId: string, force = false): Promise<TaskControlResult | undefined> {
     const file = path.join(this.storageDir, 'deleted_tasks.log');
     if (!fs.existsSync(file)) return undefined;
@@ -920,6 +938,27 @@ export class TaskControlService {
         message: `Task ${threadId} was already deleted. Prior archive/cleaner ownership is ${ownerState}; task assets remain isolated.` };
     }
     const run = manifest.execution?.run;
+    // Deletion records the stash transaction state in its tombstone before
+    // removing the ledger entry. Do not reread the transaction here: after
+    // acquiring the merge lock below we take one verified snapshot and use it
+    // for both recovery and cleanup decisions.
+    const stashPending = !!(manifest.stashRecoveryPending || thread.worktree?.integration?.stashRecoveryPending || thread.worktree?.integration?.stashRecoveryLockHeld ||
+      (thread.worktree?.integration as any)?.stashCleanupPending || (thread.worktree?.integration as any)?.recoveryRequired);
+    if (stashPending) {
+      const nativeMergeJobExitProof = run?.mergeLockHelper
+        ? this.mergeLock.confirmedNativeJobExitProof({
+            pid: run.mergeLockHelper.pid, birthId: run.mergeLockHelper.birthId,
+            channelPath: run.mergeLockHelper.channelPath, native: run.mergeLockHelper.native,
+          })
+        : undefined;
+      await this.taskStore.updateTombstoneCleanupManifest(threadId, manifest.token, {
+        retainResources: true, stashRecoveryPending: true,
+        stashRecoveryReason: manifest.stashRecoveryReason || 'Task ledger contains pending stash recovery evidence.',
+        ...(nativeMergeJobExitProof ? { nativeMergeJobExitProof } : {}),
+      }).catch(() => false);
+      return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user',
+        message: `Task ${threadId} is deleted. ${nativeMergeJobExitProof ? 'The exact native merge Job exit receipt is confirmed; ' : 'The native merge Job exit receipt is not confirmed; '} ${manifest.stashRecoveryReason || 'stash recovery remains pending.'} Task resources were retained.` };
+    }
     const existingProof = manifest.runExitProof;
     if (run && (!existingProof || existingProof.runId !== run.id || existingProof.operationId !== manifest.execution.operationId || existingProof.generation !== manifest.execution.generation)) {
       let confirmed = false;
@@ -933,6 +972,7 @@ export class TaskControlService {
         const jobsFinished = (run.subtrees || []).every((tree: any) => !tree.windowsJob || windowsJobFinished(tree.windowsJob));
         const helperFinished = !run.mergeLockHelper || this.mergeLock.confirmHelperExit({
           pid: run.mergeLockHelper.pid, birthId: run.mergeLockHelper.birthId, channelPath: run.mergeLockHelper.channelPath,
+          native: run.mergeLockHelper.native,
         });
         confirmed = launch.safeToClean && identitiesExited && jobsFinished && helperFinished;
       }
@@ -946,12 +986,6 @@ export class TaskControlService {
         return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user', message: `Task ${threadId} is deleted. Run exit was observed but its proof could not be durably recorded; resources remain isolated.` };
       }
       manifest = { ...manifest, runExitProof: proof, retainResources: false };
-    }
-    const stashPending = !!(thread.worktree?.integration?.stashRecoveryPending || thread.worktree?.integration?.stashRecoveryLockHeld ||
-      (thread.worktree?.integration as any)?.stashCleanupPending || (thread.worktree?.integration as any)?.recoveryRequired);
-    if (stashPending) {
-      await this.taskStore.updateTombstoneCleanupManifest(threadId, manifest.token, { retainResources: true }).catch(() => false);
-      return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user', message: `Task ${threadId} is deleted. Stash or merge recovery evidence remains pending and task resources were retained.` };
     }
     if ((thread.artifactDir && !this.isSafeArtifactDir(thread)) ||
         (thread.worktree && !isIsolatedTaskWorktree(thread.worktree))) {
@@ -979,7 +1013,15 @@ export class TaskControlService {
         transactionSnapshot = JSON.parse(fs.readFileSync(transactionPath, 'utf8'));
         if (transactionSnapshot.phase === 'ledger_written') ledgerWrittenProven = this.isVerifiedLedgerWritten(thread, transactionSnapshot);
         if (!ledgerWrittenProven && !['complete', 'committed'].includes(transactionSnapshot.phase)) {
-          await this.taskStore.updateTombstoneCleanupManifest(threadId, manifest.token, { retainResources: true }).catch(() => false);
+          const transactionStashPending = transactionSnapshot.stashCleanupPending === true ||
+            ['stash_cleanup_prepared', 'stash_reflog_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery'].includes(transactionSnapshot.phase);
+          await this.taskStore.updateTombstoneCleanupManifest(threadId, manifest.token, {
+            retainResources: true,
+            ...(transactionStashPending ? {
+              stashRecoveryPending: true,
+              stashRecoveryReason: `Merge transaction ${transactionSnapshot.phase || 'unknown'} remains pending for stash recovery.`,
+            } : {}),
+          }).catch(() => false);
           return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user', message: `Task ${threadId} was deleted. Merge transaction ${transactionSnapshot.phase || 'unknown'} is preserved for recovery.` };
         }
       }

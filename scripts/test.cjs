@@ -79,6 +79,8 @@ const LAYER_MAPPING = {
   ]),
   integration: new Set([
     'mock-agents-e2e.test.js',
+    'native-merge-pause-recovery.test.js',
+    'native-post-cas-recovery.test.js',
     'concurrency.test.js',
     'git-worktree-merge.test.js',
     'git-worktree-recovery.test.js',
@@ -110,6 +112,7 @@ const priority = new Map([
   ['git-worktree-stash-part2.test.js', 1],
   ['git-worktree-merge.test.js', 2],
   ['unified-execution-integration.test.js', 3],
+  ['native-merge-pause-recovery.test.js', 4],
   ['git-worktree-locks.test.js', 4],
   ['concurrency.test.js', 5],
   ['mcp-server.test.js', 6],

@@ -1,4 +1,4 @@
-import { spawnWindowsJob, startWindowsJob, windowsJobOf } from './windows-job';
+import { bindWindowsMergeJob, finishWindowsMergeJob, openWindowsMergeJob, spawnWindowsJob, spawnWindowsMergeJob, startWindowsJob, startWindowsMergeJob, windowsJobOf } from './windows-job';
 import { taskArtifactBase } from './round-log';
 import { requireDeliveryTarget } from './types';
 import { assertDedicatedTask } from './types';
@@ -169,20 +169,34 @@ export class MergeCoordinator {
   private readonly attemptLogs = new Map<string, { id: string; number: number; path: string; logFileNumber: number; candidateTree?: string }>();
   private activeChildPidCallback?: (pid: number, childProcess?: ReturnType<typeof spawn>, childBirthId?: string) => void | Promise<void>;
 
-  private spawnJobIfV2(threadId: string, command: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv, shell = false) {
+  private async spawnJobIfV2(threadId: string, command: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv, shell = false) {
     const task = this.store.getTask(threadId);
     if (process.platform !== 'win32' || !this.activeChildPidCallback || task?.execution?.version !== 2 || !task.artifactDir) return;
+    const nativeLease = this.lock.getNativeJobLease();
+    // This process is itself a confirmed member of the shared native Job.
+    // Windows Job inheritance puts all of its descendants in that same Job,
+    // so they need no second launcher/host connection.
+    if (nativeLease && process.env.MESH_NATIVE_MERGE_WORKER === '1') {
+      return spawn(command, args, { cwd, env, shell, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    }
+    if (nativeLease) return spawnWindowsMergeJob(command, args, { cwd, env, shell, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+      path.join(task.artifactDir, 'worker_log'), getProcessBirthId(process.pid) ?? '', nativeLease);
     return spawnWindowsJob(command, args, { cwd, env, shell, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
       path.join(task.artifactDir, 'worker_log'), getProcessBirthId(process.pid) ?? '');
   }
 
-  private spawnMergeChild(threadId: string, command: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv, shell = false) {
+  private async spawnMergeChild(threadId: string, command: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv, shell = false) {
     if (!this.activeChildPidCallback) {
       return { child: spawn(command, args, { cwd, env, shell, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }) };
     }
-    const jobChild = this.spawnJobIfV2(threadId, command, args, cwd, env, shell);
+    const jobChild = await this.spawnJobIfV2(threadId, command, args, cwd, env, shell);
     if (jobChild) {
-      return { child: jobChild, start: () => { startWindowsJob(jobChild); jobChild.stdin!.end(); } };
+      return { child: jobChild, start: async () => {
+        const nativeLease = this.lock.getNativeJobLease();
+        if (nativeLease && windowsJobOf(jobChild)?.sharedJobName) openWindowsMergeJob(jobChild);
+        else startWindowsJob(jobChild);
+        jobChild.stdin!.end();
+      } };
     }
     // Keep the real command behind the run binding and the OS lock helper ACK.
     // EOF without the start byte means the owner exited before admission.
@@ -201,7 +215,7 @@ export class MergeCoordinator {
     const child = spawn(node, ['-e', script, JSON.stringify({ command, args, shell })],
       { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     child.stdin!.on('error', (error) => child.emit('error', error));
-    return { child, start: () => child.stdin!.end('1') };
+    return { child, start: () => { child.stdin!.end('1'); } };
   }
 
   constructor(
@@ -218,18 +232,25 @@ export class MergeCoordinator {
     return this.lock;
   }
 
-  private async loggedGit(threadId: string, cwd: string, args: string[], raw = false): Promise<string> {
+  private async loggedGit(threadId: string, cwd: string, args: string[], raw = false, allowPausedStashRecovery = false): Promise<string> {
     const thread = this.store.getTask(threadId);
-    if (!thread?.worktree?.approvedCommit || !this.isMergeStillAllowed(threadId, thread.worktree.approvedCommit)) throw new Error('Merge task was paused or deleted before Git could start.');
+    const sourceCommit = thread?.worktree?.approvedCommit;
+    const isAllowed = () => {
+      const latest = this.store.getTask(threadId);
+      return !!sourceCommit && (this.isMergeStillAllowed(threadId, sourceCommit) ||
+        (allowPausedStashRecovery && latest?.status === 'paused' && !latest.cleanup && latest.worktree?.approvedCommit === sourceCommit));
+    };
+    if (!sourceCommit || !isAllowed()) throw new Error('Merge task was paused or deleted before Git could start.');
     const logPath = this.attemptLogs.get(threadId)?.path;
     if (logPath) fs.appendFileSync(logPath, `\n$ git ${args.join(' ')}\n`, 'utf8');
     const registration = this.executions.begin(threadId, thread?.currentRound || 0, 'merge-git', cwd);
     let child: ReturnType<typeof spawn>;
-    let start: (() => void) | undefined;
-    try { ({ child, start } = this.spawnMergeChild(threadId, gitExecutable(this.storageDir), args, cwd)); }
+    let start: (() => void | Promise<void>) | undefined;
+    try { ({ child, start } = await this.spawnMergeChild(threadId, gitExecutable(this.storageDir), args, cwd)); }
     catch (error) { this.executions.end(registration); throw error; }
     const windows = process.platform === 'win32';
-    let childBirthId = !windows && child.pid ? getProcessBirthId(child.pid) : undefined;
+    const nativeJobForChild = this.lock.getNativeJobLease();
+    let childBirthId = child.pid && (!windows || nativeJobForChild) ? getProcessBirthId(child.pid) : undefined;
     let stdout = ''; let stderr = ''; let trackingError: Error | undefined;
     try { this.executions.attachChildPid(child.pid, registration); }
     catch (error) { trackingError = error as Error; killProcessTree(child, childBirthId, true); }
@@ -250,9 +271,16 @@ export class MergeCoordinator {
     child.once('close', (code) => resolveResult({ code, error: childError }));
     const timer = setTimeout(() => killProcessTree(child, childBirthId, true), 30_000);
     timer.unref?.();
+    const nativeLeaseForChild = this.lock.getNativeJobLease();
     try {
-      const cancelled = () => !this.isMergeStillAllowed(threadId, thread.worktree!.approvedCommit!);
-      if (windows && !trackingError) {
+      const cancelled = () => !isAllowed();
+      const nativeJob = nativeJobForChild;
+      if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1' && child.pid) {
+        const bound = await bindWindowsMergeJob(child, nativeJob);
+        if (bound.pid !== child.pid) throw new Error('Native merge launcher PID changed before controller binding.');
+        childBirthId = bound.birthId;
+      }
+      if (windows && !trackingError && !nativeJob) {
         try {
           const birthId = await this.lock.attachChildPid(child.pid, cancelled);
           if (child.pid && !childHasExited(child)) {
@@ -275,20 +303,24 @@ export class MergeCoordinator {
       }
       // The child is already spawned: a rejected identity binding must stop this
       // subtree and be surfaced, never skip straight to the cleanup in `finally`.
-      try { if (child.pid && !trackingError && (!windows || (childBirthId && !childHasExited(child)))) await this.activeChildPidCallback?.(child.pid, child, childBirthId); }
+      try { if (child.pid && !trackingError && (!windows || nativeJob || (childBirthId && !childHasExited(child)))) await this.activeChildPidCallback?.(child.pid, child, childBirthId); }
       catch (error: any) {
         trackingError = error as Error;
         if (error?.code !== 'CHILD_BINDING_IN_PROGRESS') killProcessTree(child, childBirthId, true);
       }
       try { if (!windows && !trackingError) await this.lock.attachChildPid(child.pid, cancelled); }
       catch (error) { trackingError = error as Error; killProcessTree(child, childBirthId, true); }
-      if (start && !trackingError) start();
+      if (start && !trackingError) {
+        try { await start(); }
+        catch (error) { trackingError = error as Error; killProcessTree(child, childBirthId, true); }
+      }
       else if (start) child.stdin!.end();
       const result = await completion;
       if (logPath) fs.appendFileSync(logPath, `\n[exit ${result.code}]\n`, 'utf8');
       if (trackingError || result.error || result.code !== 0) throw new Error(`Git command failed (${args.join(' ')}): ${trackingError?.message || result.error?.message || stderr.trim() || `exit ${result.code}`}`);
       return raw ? stdout : stdout.trim();
     } finally {
+      if (nativeLeaseForChild && process.env.MESH_NATIVE_MERGE_WORKER !== '1') await finishWindowsMergeJob(child, nativeLeaseForChild).catch(() => false);
       clearTimeout(timer); this.lock.detachChildPid(child.pid); this.executions.end(registration);
     }
   }
@@ -305,7 +337,12 @@ export class MergeCoordinator {
     threadId: string,
     onChildPid?: (pid: number, childProcess?: ReturnType<typeof spawn>, childBirthId?: string) => void | Promise<void>,
     externalLease?: () => void,
+    inProcessNativeWorker = false,
   ): Promise<MergeResult> {
+    const nativeLease = this.lock.getNativeJobLease();
+    if (!inProcessNativeWorker && process.platform === 'win32' && externalLease && nativeLease) {
+      return this.runNativeMergeWorker(threadId, onChildPid, nativeLease);
+    }
     this.activeChildPidCallback = onChildPid;
     try {
       const result = await this.mergeApprovedOnce(threadId, externalLease);
@@ -315,6 +352,51 @@ export class MergeCoordinator {
       return result;
     } finally {
       this.activeChildPidCallback = undefined;
+    }
+  }
+
+  private async runNativeMergeWorker(
+    threadId: string,
+    onChildPid: ((pid: number, childProcess?: ReturnType<typeof spawn>, childBirthId?: string) => void | Promise<void>) | undefined,
+    lease: NonNullable<ReturnType<MeshFileLock['getNativeJobLease']>>,
+  ): Promise<MergeResult> {
+    const task = this.store.getTask(threadId);
+    if (!task?.artifactDir) throw new Error('Native merge worker requires a persisted task artifact directory.');
+    const workerScript = path.join(__dirname, 'windows-merge-worker.js');
+    if (!fs.existsSync(workerScript)) throw new Error(`Native merge worker script is missing: ${workerScript}`);
+    const workerRequest = JSON.stringify({ storageDir: this.storageDir, threadId, lockPath: this.lock.lockPath,
+      identity: lease.identity, lease, testHooksFile: (this as any).__nativeWorkerTestHooksFile });
+    const child = await spawnWindowsMergeJob(process.execPath, [workerScript, workerRequest], {
+      cwd: this.storageDir, env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    }, path.join(taskArtifactBase(threadId, this.storageDir, task.artifactDir), 'worker_log'), getProcessBirthId(process.pid) || '', lease);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8'); child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+    let bound = false;
+    try {
+      const identity = await bindWindowsMergeJob(child, lease);
+      if (identity.pid !== child.pid) throw new Error('Native merge worker launcher binding changed before controller registration.');
+      await onChildPid?.(identity.pid, child, identity.birthId);
+      bound = true;
+      openWindowsMergeJob(child);
+      const closed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve, reject) => {
+        let childError: Error | undefined;
+        child.once('error', (error) => { childError = error; });
+        child.once('close', (code, signal) => resolve({ code, signal, error: childError }));
+      });
+      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop();
+      if (closed.code !== 0 || !line) throw new Error(`Native merge worker failed (${closed.code ?? closed.signal ?? 'unknown'}): ${stderr.trim() || closed.error?.message || 'no result received'}`);
+      const response = JSON.parse(line) as { result?: MergeResult; error?: { message?: string } };
+      if (response.error) throw new Error(response.error.message || 'Native merge worker failed without a message.');
+      if (!response.result || typeof response.result.status !== 'string') throw new Error('Native merge worker returned an invalid result.');
+      if (!await finishWindowsMergeJob(child, lease)) throw new Error('Native merge worker exited without a matching launcher completion receipt.');
+      this.store.ensureUpToDate();
+      return response.result;
+    } catch (error) {
+      if (bound) await this.lock.stopNativeJobSubtree().catch(() => false);
+      throw error;
     }
   }
 
@@ -571,7 +653,14 @@ export class MergeCoordinator {
         this.store.upsertTask(thread);
       }
       if (prior?.validationPath && prior.validationPath !== resolutionPath && !(worktree.supersededMergeResolutionPaths || []).includes(prior.validationPath)) await this.cleanupValidationWorktree(repoPath, threadId, prior.validationPath);
-      const tx = { threadId, sourceCommit, targetOldCommit, phase: 'preparing', at: new Date().toISOString() } as any;
+      const execution = thread.execution?.version === 2 ? thread.execution : undefined;
+      const tx = {
+        threadId, sourceCommit, targetOldCommit, phase: 'preparing', at: new Date().toISOString(),
+        executionIdentity: execution?.run ? {
+          runId: execution.run.id, operationId: execution.operationId,
+          generation: execution.generation, round: execution.round,
+        } : undefined,
+      } as any;
       this.writeTransaction(txPath, tx);
       const scratchRoot = thread.artifactDir
         ? taskValidationDir(thread.artifactDir)
@@ -831,7 +920,14 @@ export class MergeCoordinator {
     const prepare = (head: string, before: Buffer) => {
       const { after, afterRef } = build(head, before);
       tx.stashCleanup = { common, beforeRef: head, afterRef, beforeLog: before.toString('base64'), afterLog: after.toString('base64') };
-      tx.phase = 'stash_cleanup_prepared'; this.writeTransaction(file, tx);
+      // From this point a process interruption can leave either the original or
+      // the proposed reflog/ref pair on disk. Publish the recovery intent before
+      // the first protected metadata write so pause/delete and tombstone recovery
+      // cannot mistake a prepared journal for a completed merge.
+      tx.phase = 'stash_cleanup_prepared';
+      tx.stashCleanupPending = true;
+      tx.stashRestoreError = 'Stash metadata publication was interrupted or is in progress.';
+      this.writeTransaction(file, tx);
       return { after, afterRef: tx.stashCleanup.afterRef as string };
     };
     const apply = (head: string) => {
@@ -989,11 +1085,12 @@ export class MergeCoordinator {
     const registration = this.executions.begin(threadId, this.store.getTask(threadId)?.currentRound || 0, 'merge-git', cwd);
     let child: ReturnType<typeof spawn>;
     const executable = gitExecutable(this.storageDir);
-    try { child = this.spawnJobIfV2(threadId, executable, ['update-ref', '--stdin'], cwd) ??
+    try { child = await this.spawnJobIfV2(threadId, executable, ['update-ref', '--stdin'], cwd) ??
       spawn(executable, ['update-ref', '--stdin'], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (failure) { this.executions.end(registration); throw failure; }
     const windows = process.platform === 'win32';
-    let childBirthId = !windows && child.pid ? getProcessBirthId(child.pid) : undefined;
+    const nativeJobForValidation = this.lock.getNativeJobLease();
+    let childBirthId = child.pid && (!windows || nativeJobForValidation) ? getProcessBirthId(child.pid) : undefined;
     let output = ''; let error = ''; let prepared = false; let committed = false;
     const completion = new Promise<boolean>((resolve) => {
       child.stdin!.on('error', (failure) => { error += failure.message; });
@@ -1029,15 +1126,23 @@ export class MergeCoordinator {
     try {
       if (!child.pid) throw new Error('Git stash cleanup process has no PID.');
       this.executions.attachChildPid(child.pid, registration);
-      const birthId = await this.lock.attachChildPid(child.pid);
+      const nativeJob = this.lock.getNativeJobLease();
+      const birthId = nativeJob ? getProcessBirthId(child.pid) : await this.lock.attachChildPid(child.pid);
       if (windows) {
         if (typeof birthId !== 'string' || childHasExited(child)) throw new Error('Could not verify the Git stash cleanup child identity from the mesh lock helper.');
         childBirthId = birthId;
       }
+      if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1') {
+        const bound = await bindWindowsMergeJob(child, nativeJob);
+        if (bound.pid !== child.pid) throw new Error('Native stash cleanup launcher PID changed before controller binding.');
+        childBirthId = bound.birthId;
+      }
       await this.activeChildPidCallback?.(child.pid, child, childBirthId);
-      startWindowsJob(child);
+      if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1') openWindowsMergeJob(child);
+      else startWindowsJob(child);
       child.stdin!.write(`start\noption no-deref\ndelete refs/stash ${sha}\nprepare\n`);
       const removed = await completion;
+      if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1' && !await finishWindowsMergeJob(child, nativeJob)) throw new Error('Native merge host could not persist the stash cleanup launcher exit receipt.');
       if (!removed && error) {
         const log = this.attemptLogs.get(threadId)?.path;
         if (log) fs.appendFileSync(log, `\n[local stash cleanup] ${error}\n`, 'utf8');
@@ -1065,7 +1170,7 @@ export class MergeCoordinator {
         tx.phase = 'stash_restoring'; this.writeTransaction(file, tx);
         if (gitOutput(cwd, ['rev-parse', '--verify', `${matches[0].ref}^{commit}`]) !== tx.stashSha) throw new Error('The landing stash moved before restoration.');
         if (log) fs.appendFileSync(log, `\n[local stash restore] ${matches[0].ref} ${tx.stashSha}\n`, 'utf8');
-        gitOutput(cwd, ['-c', 'core.autocrlf=false', 'stash', 'apply', '--index', tx.stashSha]);
+        await this.loggedGit(threadId, cwd, ['-c', 'core.autocrlf=false', 'stash', 'apply', '--index', tx.stashSha], false, true);
         tx.phase = 'stash_applied'; this.writeTransaction(file, tx);
       }
       if (!multiRecovery) { tx.phase = 'stash_cleanup_started'; this.writeTransaction(file, tx); }
@@ -1300,7 +1405,7 @@ export class MergeCoordinator {
       const logPath = this.attemptLogs.get(threadId)?.path;
       const timeoutMinutes = step.timeoutMs / 60_000;
       if (logPath) fs.appendFileSync(logPath, `\n$ ${step.command} ${step.args.join(' ')}\n${step.label} timeout: ${timeoutMinutes} minutes\n`, 'utf8');
-      const { child, start } = this.spawnMergeChild(threadId, step.command, step.args, cwd, env, step.needsShell);
+      const { child, start } = await this.spawnMergeChild(threadId, step.command, step.args, cwd, env, step.needsShell);
       const windows = process.platform === 'win32';
       let childBirthId = !windows && child.pid ? getProcessBirthId(child.pid) : undefined;
       let output = '';
@@ -1334,7 +1439,13 @@ export class MergeCoordinator {
         killProcessTree(child, childBirthId, true);
       });
       const cancelled = () => !this.isMergeStillAllowed(threadId, sourceCommit);
-      if (windows && !trackingError) {
+      const nativeJob = this.lock.getNativeJobLease();
+      if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1' && child.pid) {
+        const bound = await bindWindowsMergeJob(child, nativeJob);
+        if (bound.pid !== child.pid) throw new Error('Native validation launcher PID changed before controller binding.');
+        childBirthId = bound.birthId;
+      }
+      if (windows && !trackingError && !nativeJob) {
         try {
           const birthId = await this.lock.attachChildPid(child.pid, cancelled);
           if (child.pid && !childHasExited(child)) {
@@ -1354,7 +1465,7 @@ export class MergeCoordinator {
       try { if (!windows && !trackingError) await this.lock.attachChildPid(child.pid, cancelled); }
       catch (error) { trackingError = error as Error; killProcessTree(child, childBirthId, true); }
       try {
-        if (child.pid && !trackingError && (!windows || (childBirthId && !childHasExited(child)))) {
+        if (child.pid && !trackingError && (!windows || nativeJob || (childBirthId && !childHasExited(child)))) {
           await this.activeChildPidCallback?.(child.pid, child, childBirthId);
         }
       }
@@ -1362,9 +1473,13 @@ export class MergeCoordinator {
         trackingError = error as Error;
         if (error?.code !== 'CHILD_BINDING_IN_PROGRESS') killProcessTree(child, childBirthId, true);
       }
-      if (start && !trackingError) start();
+      if (start && !trackingError) {
+        try { await start(); }
+        catch (error) { trackingError = error as Error; killProcessTree(child, childBirthId, true); }
+      }
       else if (start) child.stdin!.end();
       const result = await resultPromise;
+      if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1' && !await finishWindowsMergeJob(child, nativeJob)) trackingError = trackingError || new Error('Native merge host could not persist the validation launcher exit receipt.');
       this.lock.detachChildPid(child.pid);
       const code = trackingError ? -1 : result.code;
       if (timedOut) {
@@ -1465,7 +1580,7 @@ export class MergeCoordinator {
       thread.mergeHistory = [...(thread.mergeHistory || []), { id: crypto.randomUUID(), number: (thread.mergeHistory?.length || 0) + 1,
         at: new Date().toISOString(), phase: 'stash_restore', result: stashRestore.status, error: stashRestore.error, attemptId: this.attemptLogs.get(threadId)?.id }];
     }
-    thread.status = 'completed'; worktree.integration = { ...worktree.integration, phase: 'merged', targetOldCommit, targetCommit: commit, targetPath, mergedCommit, stashRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, updatedAt: new Date().toISOString() };
+    thread.status = 'completed'; worktree.integration = { ...worktree.integration, phase: 'merged', targetOldCommit, targetCommit: commit, targetPath, mergedCommit, stashRecoveryPending: false, landingRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, error: undefined, updatedAt: new Date().toISOString() };
     if (worktree.deliveryTarget) worktree.deliveryTarget.checkoutPath = targetPath;
     if (validation) worktree.validation = validation;
     worktree.mergePending = false; thread.updatedAt = new Date().toISOString();
@@ -1492,7 +1607,7 @@ export class MergeCoordinator {
             current.mergeHistory = thread.mergeHistory;
             const latestWorktree = current.worktree!;
             latestWorktree.integration = { ...latestWorktree.integration!, phase: 'merged', targetOldCommit, targetCommit: commit, targetPath, mergedCommit,
-              stashRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, updatedAt: thread.updatedAt };
+              stashRecoveryPending: false, landingRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, error: undefined, updatedAt: thread.updatedAt };
             if (latestWorktree.deliveryTarget) latestWorktree.deliveryTarget.checkoutPath = targetPath;
             if (validation) latestWorktree.validation = validation;
             latestWorktree.mergePending = false;
@@ -1521,7 +1636,17 @@ export class MergeCoordinator {
   /** Durable stash journal proof used when the task-ledger pending CAS is exhausted. */
   public hasPendingStashCleanupJournal(threadId: string): boolean {
     const tx = this.readTransaction(this.transactionPath(threadId));
-    return tx?.threadId === threadId && tx.stashCleanupPending === true;
+    return tx?.threadId === threadId && (tx.stashCleanupPending === true ||
+      // Older transactions could publish the reflog phase before setting the
+      // boolean. That phase proves metadata publication is only half complete.
+      tx.phase === 'stash_reflog_published' ||
+      // A worker can exit immediately after the target CAS, before recording
+      // checkout synchronization or stash restoration. The original landing
+      // stash is still part of the unfinished transaction and must be
+      // recovered under the next merge lease rather than settled as complete.
+      (['stash_created', 'validated', 'ref_updated', 'checkout_synced', 'stash_restoring', 'stash_applied',
+        'stash_cleanup_started', 'stash_cleanup_prepared', 'stash_ref_published', 'stash_cleanup_rolled_back',
+        'stash_cleanup_needs_recovery'].includes(tx.phase)));
   }
 
   public getLandedPendingStashRecovery(threadId: string): {
@@ -1535,11 +1660,18 @@ export class MergeCoordinator {
     stashSha: string;
     error: string;
     stashRecoveryLockHeld: boolean;
+    executionIdentity?: { runId: string; operationId: string; generation: number; round: number };
   } | undefined {
     const tx = this.readTransaction(this.transactionPath(threadId));
     const thread = this.store.reloadTask(threadId);
     const worktree = thread?.worktree;
-    if (!tx || tx.threadId !== threadId || tx.stashCleanupPending !== true || !tx.stashSha ||
+    const landedButUnsettled = tx && [
+      'validated', 'stash_created', 'ref_updated', 'checkout_synced', 'stash_restoring', 'stash_applied',
+      'stash_cleanup_started', 'stash_cleanup_prepared', 'stash_reflog_published', 'stash_ref_published',
+      'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery', 'stash_restore_conflict',
+    ].includes(tx.phase);
+    if (!tx || tx.threadId !== threadId ||
+        !(tx.stashCleanupPending === true || tx.phase === 'stash_reflog_published' || landedButUnsettled) ||
         !tx.candidateCommit || !tx.sourceCommit || !tx.targetOldCommit || !worktree?.approvedCommit ||
         tx.sourceCommit !== worktree.approvedCommit || !worktree.deliveryTarget) return undefined;
     try {
@@ -1549,8 +1681,9 @@ export class MergeCoordinator {
       return {
         phase: String(tx.phase), sourceCommit: tx.sourceCommit, candidateCommit: tx.candidateCommit,
         targetOldCommit: tx.targetOldCommit, targetRef: ref, targetCommit, checkoutPath: tx.checkoutPath,
-        stashSha: tx.stashSha, error: tx.stashRestoreError || 'Stash metadata cleanup remains pending.',
+        stashSha: tx.stashSha || '', error: tx.stashRestoreError || 'Landing transaction remains incomplete.',
         stashRecoveryLockHeld: tx.phase === 'stash_cleanup_needs_recovery',
+        executionIdentity: tx.executionIdentity,
       };
     } catch { return undefined; }
   }
@@ -1563,7 +1696,20 @@ export class MergeCoordinator {
     try {
       const fd = fs.openSync(tmp, 'wx', 0o600);
       try { fs.writeFileSync(fd, JSON.stringify(value, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-      fs.renameSync(tmp, file);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const injectedRename = (this as any).__transactionRename as ((source: string, destination: string) => void) | undefined;
+          if (injectedRename) injectedRename(tmp, file);
+          else fs.renameSync(tmp, file);
+          break;
+        } catch (error: any) {
+          // Antivirus/indexer/readers may briefly deny replacing an existing
+          // transaction on Windows. Retry the same atomic rename only; never
+          // remove the destination or weaken the durable old transaction.
+          if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 19) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+      }
       if (process.platform !== 'win32') { const dirFd = fs.openSync(path.dirname(file), 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); } }
     } finally { try { fs.unlinkSync(tmp); } catch {} }
   }
