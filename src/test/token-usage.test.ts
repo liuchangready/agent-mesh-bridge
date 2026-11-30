@@ -127,24 +127,23 @@ describe('token usage - per-agent normalization', () => {
     assert.strictEqual(usage.costSource, 'native');
   });
 
-  test('Antigravity: per-step usage is summed and the conversation-total result is ignored', () => {
+  test('Antigravity: uncached input and cache reads are added per step, independently of the conversation total', () => {
     const stdout = [
-      '{"event":"step_update","step_update":{"usage":{"input_tokens":1000,"cache_read_tokens":200,"output_tokens":50,"thinking_tokens":20,"total_tokens":1050}}}',
-      '{"event":"step_update","step_update":{"usage":{"input_tokens":1500,"cache_read_tokens":300,"output_tokens":60,"thinking_tokens":30,"total_tokens":1560}}}',
-      // A conversation total (13 turns, millions of tokens). Adding this would
-      // double count the whole session.
-      '{"event":"result","result":{"usage":{"input_tokens":9999999,"output_tokens":999999,"total_tokens":10999998}}}',
+      // Two real usage events and the conversation result from M2-02 round 5.
+      '{"event":"step_update","step_update":{"usage":{"input_tokens":165914,"output_tokens":1044,"thinking_tokens":606,"cache_read_tokens":0,"total_tokens":166958}}}',
+      '{"event":"step_update","step_update":{"usage":{"input_tokens":8610,"output_tokens":1382,"thinking_tokens":142,"cache_read_tokens":165915,"total_tokens":9992}}}',
+      '{"event":"result","result":{"usage":{"input_tokens":2640526,"output_tokens":492820,"cache_read_tokens":111990427,"total_tokens":3133346}}}',
     ].join('\n');
 
     const usage = collectTokenUsage({ agent: 'antigravity', stdout });
 
-    assert.strictEqual(usage.uncachedInputTokens, 2_000); // (1000-200) + (1500-300)
-    assert.strictEqual(usage.cacheReadTokens, 500);
-    assert.strictEqual(usage.promptTokens, 2_500);
-    assert.strictEqual(usage.outputTokens, 110);
-    assert.strictEqual(usage.reasoningTokens, 50); // subset, never added again
-    assert.strictEqual(usage.totalTokens, 2_610);
-    assert.strictEqual(usage.nativeTotalTokens, 2_610);
+    assert.strictEqual(usage.uncachedInputTokens, 174_524);
+    assert.strictEqual(usage.cacheReadTokens, 165_915);
+    assert.strictEqual(usage.promptTokens, 340_439);
+    assert.strictEqual(usage.outputTokens, 2_426);
+    assert.strictEqual(usage.reasoningTokens, 748);
+    assert.strictEqual(usage.totalTokens, 342_865);
+    assert.strictEqual(usage.nativeTotalTokens, 176_950);
   });
 
   test('Codex: cached and cache-write tokens are subsets of input; reasoning is not added twice', () => {
@@ -215,6 +214,79 @@ describe('token usage - fallbacks', () => {
     assert.strictEqual(formatTokenCount(950), '950');
     assert.strictEqual(formatTokenCount(23_450), '23k');
     assert.strictEqual(formatTokenCount(1_500_000), '1.50M');
+  });
+});
+
+describe('Codex resumed usage through the runner', () => {
+  const sessionId = '01a1549a-0034-7843-8af8-846a650058eb';
+  const before = { input_tokens: 189_063_822, cached_input_tokens: 186_508_160,
+    output_tokens: 406_186, reasoning_output_tokens: 198_085 };
+  const after = { input_tokens: 204_949_897, cached_input_tokens: 202_355_328,
+    output_tokens: 424_415, reasoning_output_tokens: 204_236 };
+
+  function usageEvent(total: typeof before): string {
+    return JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { ...total, total_tokens: total.input_tokens + total.output_tokens },
+    } } });
+  }
+
+  function fixture() {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-codex-usage-'));
+    cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    const file = path.join(home, 'sessions', '2026', '11', '28', `rollout-2026-11-28T16-48-50-${sessionId}.jsonl`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const runner = new AutonomousRunner({ getRateLimitTracker: () => ({ isExhausted: () => false }) } as any);
+    const run = (total: typeof before, previousTokenUsage?: TokenUsageMetrics, reportedSessionId = sessionId) => runner.execute({
+      agent: 'codex',
+      prompt: 'continue',
+      model: 'fixture',
+      isRework: true,
+      receiverSessionId: sessionId,
+      previousTokenUsage,
+      extraEnv: { CODEX_HOME: home },
+      customCommand: { command: process.execPath, args: ['-e', `
+        require('fs').appendFileSync(${JSON.stringify(file)}, ${JSON.stringify(usageEvent(total) + '\n')});
+        console.log(JSON.stringify({type: 'thread.started', thread_id: ${JSON.stringify(reportedSessionId)}}));
+        console.log(JSON.stringify({type: 'item.completed', item: {type: 'agent_message', text: 'done'}}));
+        console.log(JSON.stringify({type: 'turn.completed', usage: ${JSON.stringify(total)}}));
+      `] },
+    });
+    return { file, run };
+  }
+
+  test('uses the Round 9 to 10 delta, then adds only the next attempt on same-round retry', async () => {
+    const { file, run } = fixture();
+    fs.writeFileSync(file, `${usageEvent(before)}\n`);
+
+    const first = await run(after);
+    assert.strictEqual(first.exitCode, 0);
+    assert.strictEqual(first.tokenUsage?.source, 'native_reported');
+    assert.strictEqual(first.tokenUsage?.uncachedInputTokens, 38_907);
+    assert.strictEqual(first.tokenUsage?.cacheReadTokens, 15_847_168);
+    assert.strictEqual(first.tokenUsage?.outputTokens, 18_229);
+    assert.strictEqual(first.tokenUsage?.reasoningTokens, 6_151);
+    assert.strictEqual(first.tokenUsage?.totalTokens, 15_904_304);
+
+    const retried = await run({ input_tokens: after.input_tokens + 100, cached_input_tokens: after.cached_input_tokens + 80,
+      output_tokens: after.output_tokens + 10, reasoning_output_tokens: after.reasoning_output_tokens + 4 }, first.tokenUsage);
+    assert.strictEqual(retried.exitCode, 0);
+    assert.strictEqual(retried.tokenUsage?.totalTokens, 15_904_414);
+    assert.strictEqual(retried.tokenUsage?.attempts, 2);
+  });
+
+  test('treats a missing baseline, mismatched session or reset counter as unknown input', async () => {
+    const { file, run } = fixture();
+    const missing = await run(after);
+    const mismatch = await run({ ...after, output_tokens: after.output_tokens + 10 }, undefined,
+      '01a1549a-0034-7843-8af8-846a650058ec');
+    const reset = await run(before);
+    for (const result of [missing, mismatch, reset]) {
+      assert.strictEqual(result.exitCode, 0);
+      assert.strictEqual(result.tokenUsage?.source, 'estimated');
+      assert.strictEqual(result.tokenUsage?.partial, true);
+      assert.strictEqual(result.tokenUsage?.promptTokens, 0);
+      assert.ok(result.tokenUsage.outputTokens > 0);
+    }
   });
 });
 

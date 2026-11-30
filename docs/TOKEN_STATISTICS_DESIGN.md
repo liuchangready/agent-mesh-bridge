@@ -13,9 +13,9 @@
 
 | # | 1.0.0 的问题 | 1.1.0 的结论 |
 | :-- | :--- | :-- |
-| 1 | 统一按 `total = inputTokens + outputTokens` 计算 | **不成立**。Codex / Antigravity 的 `input` 已含缓存，Claude / DSH 的 `input` 不含缓存。按 1.0.0 的公式，DSH 实测一步会**少报约 182 倍**（3,611 vs 657,435），Claude 会少报 45%，Antigravity 若再叠加缓存会多报 7.6%。必须先归一化（§2）。 |
+| 1 | 统一按 `total = inputTokens + outputTokens` 计算 | Codex 的 `input` 已含缓存，Antigravity / Claude / DSH 分字段上报。按 1.0.0 的公式，DSH 实测一步会少报约 182 倍（3,611 vs 657,435）。各端先按 §2 归一化。 |
 | 2 | 事件名/字段名凭印象写 | 与真实 CLI 不符：DSH 的 usage 在 `status/step_end`（camelCase），`final` **不带** usage（实测 42 个含 `final` 的日志 0 命中）；Codex 是扁平 `cached_input_tokens / cache_write_input_tokens / reasoning_output_tokens`；Claude 顶层是 `total_cost_usd` 而非 `cost_usd`。见 §3 能力矩阵。 |
-| 3 | 未区分“单次计数”与“会话累计” | Antigravity `result.usage` 是**整段会话累计**（实测 `input_tokens=17,276,704`、`num_turns=13`），不可与逐步 usage 相加；跨轮求和也会重复计费。必须规定每端**唯一可信来源**（§3）。 |
+| 3 | 未区分“单次计数”与“会话累计” | Antigravity 跳过 `result.usage` 累计值，汇总本次运行的逐步事件。Codex 续跑用原生会话累计计数的差值。 |
 | 4 | 三源并行（stdout / result / transcript）无去重 | 会翻倍。Antigravity 的 transcript 实测 4.1MB / 1319 条，且采样会话 id 在 `brain/<id>` 下无对应目录。v1 **砍掉 transcript 通道**，只解析 stdout 逐步 usage。 |
 | 5 | 重试/恢复/中断的累加点未落到代码 | `AutonomousRunner.execute()` 只返回最后一次 attempt；`buildInterruptedResult()` 不透传。1.1.0 明确累加点与传播链（§4）。 |
 | 6 | 线程级聚合落盘（`byRound` + `thread.tokenUsage` + `summary.totalTokens`） | 三重冗余且会被旧进程副本回写打回（与压缩被“复活”同类问题）。1.1.0 **只持久化轮级 `round.tokenUsage`**，线程级汇总一律读时派生（§5）。 |
@@ -58,7 +58,7 @@
 | Agent | `input` 是否含缓存 | 归一化规则 |
 | :--- | :--- | :--- |
 | Codex | **含**（`cached_input_tokens` 是子集） | `cacheRead = cached_input_tokens`；`uncached = max(0, input_tokens - cached_input_tokens - cache_write_input_tokens)`；`cacheWrite = cache_write_input_tokens` |
-| Antigravity | **含**（`cache_read_tokens` 是子集） | `cacheRead = cache_read_tokens`；`uncached = max(0, input_tokens - cache_read_tokens)`；`cacheWrite = 0`（该端不报） |
+| Antigravity | **不含**（cache 另计） | `uncached = input_tokens`；`cacheRead = cache_read_tokens`；`cacheWrite = 0`（该端不报） |
 | Claude | **不含**（cache 另计） | `uncached = input_tokens`；`cacheRead = cache_read_input_tokens`；`cacheWrite = cache_creation_input_tokens` |
 | DSH | **不含**（cache 另计） | `uncached = inputTokens`；`cacheRead = cacheReadTokens`；`cacheWrite = 0`（该端不报） |
 
@@ -74,7 +74,7 @@
 
 | Agent | usage 位置 | 真实字段 | 粒度 | 累计？ | 中断轮可用 | 备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Codex | stdout JSONL `{"type":"turn.completed","usage":{...}}` | `input_tokens` / `cached_input_tokens` / `cache_write_input_tokens` / `output_tokens` / `reasoning_output_tokens` / `total_tokens` | 每 turn | 否（单 turn 口径） | 否（只在结束时上报） | 多 turn 求和 |
+| Codex | 首次执行读 stdout `turn.completed.usage`。续跑读原生会话 `token_count.info.total_token_usage`。 | `input_tokens` / `cached_input_tokens` / `cache_write_input_tokens` / `output_tokens` / `reasoning_output_tokens` | 本次执行 | 续跑取累计差值 | 续跑存在可核验的新记录时可用 | 同一次执行只计一个来源 |
 | Claude | stdout 单个 JSON 结果包 | `usage.input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`；顶层 `total_cost_usd` / `num_turns` / `modelUsage` | 每次运行 | **待 fixture 钉死**（假设为本次运行累计） | 否 | 多模型时以 `modelUsage` 兜底 |
 | Antigravity | stdout JSONL `{"event":"step_update","step_update":{"usage":{...}}}` | `input_tokens` / `cache_read_tokens` / `output_tokens` / `thinking_tokens` / `total_tokens` | 每 step | 否 | **是** | `result` 事件是**会话累计**，禁止使用 |
 | DSH | stdout JSONL `{"type":"status","phase":"step_end","usage":{...}}` | `inputTokens` / `outputTokens` / `cacheReadTokens` / `totalTokens` | 每 step | 否 | **是** | `final` 事件**不带** usage；`turn_end` 也不带 |
@@ -82,7 +82,7 @@
 采集规则：
 
 1. **每端只认一个来源**，杜绝多源相加。
-2. 逐步事件（Antigravity / DSH）按 step 求和；轮级事件（Codex `turn.completed` / Claude 结果）按事件求和。
+2. Antigravity / DSH 按 step 求和。Codex 首次执行及 Claude 使用本次执行的 stdout 用量。Codex 续跑用同一原生会话在进程启动前后记录的累计计数相减。
 3. 遇到“会话累计”型结果（Antigravity `result`）**直接丢弃**，不参与聚合。
 4. 中断轮：能拿到逐步 usage 即为原生部分量（`partial=true`）；拿不到则只估输出，输入标未知。
 
@@ -92,7 +92,7 @@
 
 ### 4.1 采集时机
 
-**进程退出时一次性解析完整 stdout**。理由：runner 已把完整 stdout 留在内存（被 kill 的中断轮同样保留），流式解析既无必要又必须处理跨 chunk 半行 JSON 与重复计数。
+runner 在进程退出时解析缓冲的 stdout。对 Codex 续跑，runner 在启动前记录原生会话计数基线，退出后读取同一会话新写入的计数，校验身份并取差值。缺少可核验的基线或新计数时沿用仅估算输出的规则。
 
 采集器为**纯函数**模块 `src/bridge/token-usage-collector.ts`：
 

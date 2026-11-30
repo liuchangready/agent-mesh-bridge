@@ -2,15 +2,14 @@
  * Token accounting for delegated rounds.
  *
  * Pure functions only: no process is spawned, no file is read, nothing is
- * mutated. The runner hands over the stdout it already buffered, the collector
- * extracts whatever usage the CLI reported, and the result is normalized into
- * ONE shape (see `TokenUsageMetrics`).
+ * mutated. The runner hands over buffered stdout or a measured Codex resume
+ * delta, and the result is normalized into ONE shape (see `TokenUsageMetrics`).
  *
  * The normalization matters more than the parsing. The four receivers disagree
  * on what "input tokens" means:
  *
- *   Codex / Antigravity  input INCLUDES cache reads  (cache is a subset)
- *   Claude / DSH         input EXCLUDES cache reads  (cache is counted apart)
+ *   Codex                        input INCLUDES cache reads (cache is a subset)
+ *   Antigravity / Claude / DSH    input EXCLUDES cache reads (counted apart)
  *
  * With a single `input + output` formula a DSH step measured at
  * 2266 + 1345 + 653824 cached tokens would be reported as 3,611 instead of
@@ -36,6 +35,7 @@ import {
   TokenUsageMetrics,
 } from './types';
 import type { TaskStore } from './task-store';
+import type { CodexUsageCounters } from './codex-session';
 
 /**
  * The measurement already stored for a round, if any.
@@ -66,6 +66,8 @@ export interface TokenCollectionContext {
   agent: AgentId;
   /** The full stdout the runner buffered for this attempt. */
   stdout: string;
+  /** Present on a Codex resume. Missing counters mean the delta could not be verified. */
+  codexResume?: { counters?: CodexUsageCounters };
   /** The extracted final answer, used for the output-only estimate. */
   finalOutput?: string;
   /** Model the bridge asked for (`thread.targetModel`). */
@@ -232,7 +234,7 @@ function collectClaude(bucket: UsageBucket, event: any): void {
 /**
  * Antigravity: `{"event":"step_update","step_update":{"usage":{...}}}`.
  *
- * `input_tokens` already includes the cached part. The `result` event carries a
+ * `input_tokens` excludes `cache_read_tokens`. The `result` event carries a
  * conversation total and is intentionally ignored.
  */
 function collectAntigravity(bucket: UsageBucket, event: any): void {
@@ -243,7 +245,7 @@ function collectAntigravity(bucket: UsageBucket, event: any): void {
   const output = num(usage, 'output_tokens', 'outputTokens') ?? 0;
   const thinking = num(usage, 'thinking_tokens', 'thinkingTokens');
 
-  bucket.uncached += Math.max(0, input - cached);
+  bucket.uncached += input;
   bucket.cacheRead += cached;
   bucket.output += output;
   bucket.reasoning = addCount(bucket.reasoning, thinking);
@@ -380,8 +382,11 @@ function buildMetrics(
  * mistaken for "this round was free".
  */
 export function collectTokenUsage(ctx: TokenCollectionContext): TokenUsageMetrics {
-  const events = parseEvents(ctx.stdout || '');
-  const bucket = collectEvents(ctx.agent, events);
+  const resumedCodex = ctx.agent === 'codex' ? ctx.codexResume : undefined;
+  // A resumed CLI can emit the full conversation total in turn.completed.
+  // Count the run's native counter delta once, even when stdout also has usage.
+  const bucket = resumedCodex ? emptyBucket() : collectEvents(ctx.agent, parseEvents(ctx.stdout || ''));
+  if (resumedCodex?.counters) collectCodex(bucket, { usage: resumedCodex.counters });
 
   if (bucket.sawUsage) {
     const notes: string[] = [];
@@ -396,7 +401,8 @@ export function collectTokenUsage(ctx: TokenCollectionContext): TokenUsageMetric
     return buildMetrics(bucket, ctx, 'native_reported', true, !!ctx.interrupted, notes.join('; ') || undefined);
   }
 
-  // No native usage: estimate the output only, never the input.
+  // No verified native usage: estimate the output only, never the input.
+  const missingUsage = resumedCodex ? 'Codex resume usage delta unavailable' : 'CLI reported no usage';
   const estimatedOutput = estimateOutputTokens(ctx.finalOutput || '');
   if (estimatedOutput > 0) {
     const bucket2 = emptyBucket();
@@ -407,7 +413,7 @@ export function collectTokenUsage(ctx: TokenCollectionContext): TokenUsageMetric
       'estimated',
       true,
       true,
-      'CLI reported no usage; output estimated, input tokens unknown',
+      `${missingUsage}; output estimated, input tokens unknown`,
     );
   }
 
@@ -418,7 +424,7 @@ export function collectTokenUsage(ctx: TokenCollectionContext): TokenUsageMetric
     'unavailable',
     false,
     true,
-    'CLI reported no usage and no output was captured',
+    `${missingUsage} and no output was captured`,
   );
 }
 

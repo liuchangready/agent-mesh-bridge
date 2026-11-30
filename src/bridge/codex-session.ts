@@ -158,6 +158,87 @@ export function resolveCodexResumeId(sessionId: string, codexHome?: string): str
   return path.basename(found, '.jsonl');
 }
 
+export interface CodexUsageCounters {
+  input_tokens: number;
+  cached_input_tokens: number;
+  cache_write_input_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+}
+
+const MAX_USAGE_TAIL_BYTES = 4 * 1024 * 1024;
+const USAGE_KEYS = ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+  'output_tokens', 'reasoning_output_tokens'] as const;
+
+interface CodexUsageSnapshot {
+  file: string;
+  stats: fs.Stats;
+  counters: CodexUsageCounters;
+}
+
+export function captureCodexUsageBaseline(sessionId: string, codexHome: string): CodexUsageSnapshot | undefined {
+  const uuid = extractCodexThreadId(sessionId).toLowerCase();
+  if (!isBareCodexThreadId(uuid)) return undefined;
+  const file = findRolloutFile(path.join(codexHome, 'sessions'), uuid);
+  return file ? readCodexUsageSnapshot(file) : undefined;
+}
+
+/** Compare cumulative counters from one rollout, excluding records that predate this attempt. */
+export function measureCodexUsageSince(baseline: CodexUsageSnapshot): CodexUsageCounters | undefined {
+  const end = readCodexUsageSnapshot(baseline.file, baseline.stats.size);
+  if (!end || end.stats.dev !== baseline.stats.dev || end.stats.ino !== baseline.stats.ino) return undefined;
+  const delta = { ...end.counters };
+  for (const key of USAGE_KEYS) {
+    delta[key] -= baseline.counters[key];
+    if (delta[key] < 0) return undefined;
+  }
+  if (delta.input_tokens < delta.cached_input_tokens + delta.cache_write_input_tokens ||
+      delta.output_tokens < delta.reasoning_output_tokens) return undefined;
+  return delta;
+}
+
+/** Read complete token_count records from a bounded tail without replaying conversation messages. */
+function readCodexUsageSnapshot(file: string, from = 0): CodexUsageSnapshot | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const stats = fs.fstatSync(fd);
+    const start = Math.max(from, stats.size - MAX_USAGE_TAIL_BYTES);
+    if (!stats.isFile() || stats.size <= start) return undefined;
+    const offset = Math.max(0, start - 1);
+    const tail = Buffer.alloc(stats.size - offset);
+    if (fs.readSync(fd, tail, 0, tail.length, offset) !== tail.length) return undefined;
+    const lines = tail.toString('utf8').split('\n');
+    // Drop the partial prefix (or the delimiter immediately before `start`)
+    // and any unfinished record at the end of the file.
+    if (start > 0) lines.shift();
+    lines.pop();
+    for (const line of lines.reverse()) {
+      if (!line.includes('"token_count"')) continue;
+      const event = JSON.parse(line);
+      if (event.type !== 'event_msg' || event.payload?.type !== 'token_count') continue;
+      const total = event.payload.info?.total_token_usage;
+      if (!total) continue;
+      const counters: CodexUsageCounters = {
+        input_tokens: total.input_tokens,
+        cached_input_tokens: total.cached_input_tokens ?? 0,
+        cache_write_input_tokens: total.cache_write_input_tokens ?? 0,
+        output_tokens: total.output_tokens,
+        reasoning_output_tokens: total.reasoning_output_tokens ?? 0,
+      };
+      if (USAGE_KEYS.every((key) => Number.isSafeInteger(counters[key]) && counters[key] >= 0)) {
+        return { file, stats, counters };
+      }
+      return undefined;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 /** Newest-first scan of `sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl`. */
 function findRolloutFile(sessionsDir: string, uuid: string): string | undefined {
   let years: string[];

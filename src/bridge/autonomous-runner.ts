@@ -34,6 +34,7 @@ import { NativeSessionCompactor } from './native-session-compactor';
 import { NativeSessionLock, NativeSessionLease } from './native-session-lock';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
 import { SessionOwnershipStore, nativeSessionNamespace } from './session-ownership';
+import { captureCodexUsageBaseline, extractCodexThreadId, measureCodexUsageSince } from './codex-session';
 
 /** Default silence watchdog: 10 minutes (long model reasoning is not a hang). */
 export const DEFAULT_SILENCE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -1688,6 +1689,15 @@ export class AutonomousRunner {
         }
       }
 
+      const codexResumeId = options.agent === 'codex' && options.isRework
+        ? extractCodexThreadId(options.receiverSessionId).toLowerCase()
+        : undefined;
+      // Read after the launch guard and any native compaction, immediately
+      // before spawning this attempt in the same session namespace as the CLI.
+      const codexBaseline = codexResumeId
+        ? captureCodexUsageBaseline(codexResumeId, nativeSessionNamespace('codex', { homeDir: this.homeDir, env }))
+        : undefined;
+
       let child: child_process.ChildProcess;
       try {
         const spawnOptions: child_process.SpawnOptions = {
@@ -2084,14 +2094,19 @@ export class AutonomousRunner {
           }
         }
 
-        // Token accounting: parse the buffered stdout once, at exit. Streaming
-        // parsing would only add half-line JSON handling and double counting
-        // risk — the whole stream is already in memory, even for a round that
-        // was killed.
+        // Codex resumes use the change in cumulative counters for this attempt.
+        // The other paths can collect directly from their buffered stdout.
+        const codexResume = codexResumeId === undefined ? undefined : {
+          counters: codexBaseline && actualSessionId &&
+            extractCodexThreadId(actualSessionId).toLowerCase() === codexResumeId
+            ? measureCodexUsageSince(codexBaseline)
+            : undefined,
+        };
         const effectiveModel = this.resolveModel(options.agent, options.model);
         const tokenUsage = collectTokenUsage({
           agent: options.agent,
           stdout: stdoutData,
+          codexResume,
           finalOutput: extracted,
           effectiveModel,
           requestedModel: options.model,
