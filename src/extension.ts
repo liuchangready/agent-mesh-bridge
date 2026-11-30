@@ -11,7 +11,6 @@ import { AgentDetector } from './bridge/agent-detector';
 import { ActiveAgentResolver, applyConfiguredAgentDefault } from './bridge/active-agent-resolver';
 import { AutonomousRunner } from './bridge/autonomous-runner';
 import { CallbackManager } from './bridge/callback-manager';
-import { ReviewWakeScheduler } from './bridge/review-wake-scheduler';
 import { inspectV2RuntimeActivation, prepareRuntimePreflightSnapshot } from './bridge/shutdown-preflight';
 import { ReworkController } from './bridge/rework-controller';
 import { ExecutionController } from './bridge/execution-controller';
@@ -418,56 +417,6 @@ export function activate(context: vscode.ExtensionContext) {
   // A deferred wake must re-read the thread when it is replayed.
   callbackManager.setTaskStore(taskStore);
 
-  // A reviewer wake can die before it reviews anything (429 / exhausted quota).
-  // The thread then stays `reviewing` and blocks its workspace queue, so the
-  // scheduling plan lives in the ledger (`thread.reviewWake`) and this scheduler
-  // re-wakes the SAME caller session once the provider's quota is back.
-  //
-  // The same scheduler also runs the stall watchdog: a review whose process died
-  // without an exit event (host crash) or exited cleanly without acting would
-  // otherwise never expose a failure.
-  const reviewStallMinutes = vscode.workspace
-    .getConfiguration('agentMeshBridge')
-    .get<number>('reviewStallTimeoutMinutes', 10);
-  const reviewWakeScheduler = new ReviewWakeScheduler(taskStore, callbackManager, {
-    stallTimeoutMs: Math.max(1, reviewStallMinutes) * 60_000,
-    requireV2Execution: true,
-  });
-  context.subscriptions.push({ dispose: () => reviewWakeScheduler.dispose() });
-  // A restart kills whatever reviewer was mid-flight: the wake was launched by
-  // the previous host, so no exit event will ever arrive and no stall would be
-  // recorded until the next full timeout. One pass on activation surfaces those
-  // tasks immediately (it only flags reviews that are already past the stall
-  // threshold and have no live reviewer, so healthy ones are untouched).
-  reviewWakeScheduler.on('retryLaunched', ({ thread, round }) => {
-    vscode.window.showInformationMessage(
-      `🔁 [Agent Bridge] 已重新唤醒 ${thread.initiatorAgent} 检视任务【${thread.title}】(Round ${round.round})。`,
-    );
-  });
-  reviewWakeScheduler.on('reviewStalled', ({ threads }: { threads: any[] }) => {
-    if (!Array.isArray(threads) || threads.length === 0) return;
-    const names = threads
-      .slice(0, 5)
-      .map((t) => `【${t.title}】`)
-      .join('、');
-    const more = threads.length > 5 ? ` 等 ${threads.length} 个任务` : '';
-    const terminalFailures = threads.filter((t) => t.status === 'failed' && t.failure?.stage === 'review').length;
-    const tail =
-      terminalFailures > 0
-        ? `已记录为“检视失败”(failed/review，终态) 并释放队列槽；需手动重新检视或下发返修。`
-        : '已记录为检视卡住并安排自动重新检视。';
-    vscode.window
-      .showWarningMessage(`⚠️ [Agent Bridge] 检视未完成：${names}${more}${tail}`, '查看首个任务 (Details)')
-      .then((choice) => {
-        if (choice !== '查看首个任务 (Details)') return;
-        TaskDetailPanel.render(
-          context.extensionUri,
-          taskStore,
-          reworkController,
-          threads[0].threadId,
-        );
-      });
-  });
   const executionRegistry = new TaskExecutionRegistry(path.dirname(taskStore.getStoragePath()));
   context.subscriptions.push({ dispose: () => executionRegistry.dispose() });
   const reworkController = new ReworkController(taskStore, callbackManager, runtimeAdmission.ready);
@@ -486,8 +435,6 @@ export function activate(context: vscode.ExtensionContext) {
   configSync.setAgentMcpEnv(agentMcpEnvFor(dshProvider));
   if (runtimeAdmission.ready) {
     windowWorkspace.advertiseExecutionOwner();
-    reviewWakeScheduler.start();
-    void reviewWakeScheduler.runWatchdog();
     void executionController.scanAndDrain().catch(error => {
       console.error('[Agent Bridge] Initial execution scan failed:', error);
     });
@@ -569,10 +516,6 @@ export function activate(context: vscode.ExtensionContext) {
     statusBar.update();
     agentNodesProvider.refresh(false);
 
-    // Another process (an agent's MCP server) may have recorded a stalled
-    // review; re-arm the automatic retry so it is not left to a restart.
-    if (runtimeAdmission.ready) reviewWakeScheduler.reschedule();
-
     const taskList = Array.isArray(allTasks) ? allTasks : taskStore.getAllTasks();
     for (const t of taskList) {
       if (t.status === 'completed' && !knownCompletedThreadIds.has(t.threadId)) {
@@ -624,64 +567,6 @@ export function activate(context: vscode.ExtensionContext) {
     agentNodesProvider.refresh(false);
   });
 
-  callbackManager.on(
-    'callbackFailed',
-    async ({
-      thread,
-      error,
-      quotaExhausted,
-      quotaResetsAtFormatted,
-      autoRetryAt,
-      gaveUp,
-    }: {
-      thread: any;
-      error: string;
-      quotaExhausted?: boolean;
-      quotaResetsAtFormatted?: string;
-      autoRetryAt?: string;
-      gaveUp?: boolean;
-    }) => {
-      if (runtimeAdmission.ready) reviewWakeScheduler.reschedule();
-      const quotaLine = quotaExhausted
-        ? `\n原因：${thread.initiatorAgent} 配额/限流不足${
-            quotaResetsAtFormatted ? `（预计 ${quotaResetsAtFormatted} 恢复）` : ''
-          }。`
-        : '';
-      const retryLine = gaveUp
-        ? '\n自动重试已停止，请手动重新检视或直接验收/返修。'
-        : autoRetryAt
-          ? `\n已在 ${new Date(autoRetryAt).toLocaleTimeString()} 安排自动重新检视。`
-          : '';
-      vscode.window
-        .showWarningMessage(
-          `⚠️ [Agent Bridge] 检视唤醒失败：${error}。${quotaLine}${retryLine}`,
-          '重新检视 (Re-review)',
-          '查看日志 (View Log)',
-          '打开详情 (Details)',
-        )
-        .then((choice) => {
-          if (choice === '重新检视 (Re-review)') {
-            vscode.commands.executeCommand('agent-mesh-bridge.wakeUpCaller', thread.threadId);
-          } else if (choice === '查看日志 (View Log)') {
-            const logPath = path.join(os.homedir(), '.agent-mesh-bridge', 'callbacks.log');
-            vscode.workspace
-              .openTextDocument(logPath)
-              .then((doc) => vscode.window.showTextDocument(doc));
-          } else if (choice === '打开详情 (Details)') {
-            TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, thread.threadId);
-          }
-        });
-    },
-  );
-
-  /**
-   * Delete a task (or force-delete it) through one shared flow.
-   *
-   * The bridge refuses exactly one deletion: a temporary worktree whose output
-   * was never merged back (the merge gate). Force is the deliberate way past it,
-   * so the UI must offer that decision instead of leaving the user with a bare
-   * error — and it must say plainly what is about to be thrown away.
-   */
   const deleteTaskCommand = async (
     itemOrThreadId?: TaskTreeItem | string,
     force = false,
@@ -1382,7 +1267,6 @@ export function activate(context: vscode.ExtensionContext) {
 
         const success = await executionController.wakeReviewerV2(threadId, thread.execution.round, true);
         if (success) {
-          reviewWakeScheduler.reschedule();
           activeTreeProvider.refresh();
           recentTreeProvider.refresh();
           TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
@@ -1662,22 +1546,13 @@ export function activate(context: vscode.ExtensionContext) {
         !e.affectsConfiguration('agentMeshBridge.taskDataRoot') &&
         !e.affectsConfiguration('agentMeshBridge.requireModelApproval') &&
         !e.affectsConfiguration('agentMeshBridge.nativeSessionCompaction') &&
-        !e.affectsConfiguration('agentMeshBridge.concurrency') &&
-        !e.affectsConfiguration('agentMeshBridge.reviewStallTimeoutMinutes')
+        !e.affectsConfiguration('agentMeshBridge.concurrency')
       ) {
         return;
       }
       applyAgentDefaults();
       applyModelSettings();
       applyBridgePolicy();
-      reviewWakeScheduler.setStallTimeoutMs(
-        Math.max(
-          1,
-          vscode.workspace
-            .getConfiguration('agentMeshBridge')
-            .get<number>('reviewStallTimeoutMinutes', 10),
-        ) * 60_000,
-      );
       agentNodesProvider.refresh(false);
     }),
   );

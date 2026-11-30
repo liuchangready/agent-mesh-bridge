@@ -91,6 +91,7 @@ const LAYER_MAPPING = {
     'reviewer-bootstrap.test.js',
     'running-reworking-merge.test.js',
     'unified-execution-integration.test.js',
+    'v2-review-scheduling.test.js',
     'worktree-dispatch.test.js',
   ]),
 };

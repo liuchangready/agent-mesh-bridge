@@ -111,20 +111,6 @@ test('merge failures cannot be archived even without worktree metadata and filte
   } finally { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a delayed review outcome cannot overwrite a later failure generation', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stale-review-')); const store = new TaskStore(root);
-  try {
-    const item = task(root); item.status = 'reviewing'; item.rounds[0].status = 'completed';
-    store.upsertTask(item); const wakeSnapshot = structuredClone(item);
-    const newer = structuredClone(item); enterTaskFailure(newer, { stage: 'review', reason: 'first review', at: newer.updatedAt, round: 1 });
-    clearTaskFailure(newer); newer.status = 'reviewing'; store.upsertTask(newer);
-    const callback = new CallbackManager(new AgentDetector(), root); callback.setTaskStore(store);
-    callback.finalizeWake(wakeSnapshot, wakeSnapshot.rounds[0], 'reviewer', { exitCode: 1, error: 'late review' });
-    const saved = store.getTask(item.threadId)!;
-    assert.equal(saved.status, 'reviewing'); assert.equal(saved.failureRevision, 2); assert.equal(saved.reviewWake, undefined);
-  } finally { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); }
-});
-
 test('an old writer cannot restore rounds after archival', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-archived-stale-')); const store = new TaskStore(root);
   try {

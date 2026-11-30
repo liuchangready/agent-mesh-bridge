@@ -87,6 +87,37 @@ export class RateLimitTracker {
   }
 
   /**
+   * Return a recovery timestamp only when the provider supplied one explicitly.
+   * Unlike recordExhaustion(), this never invents a fallback duration.
+   */
+  public parseExplicitResetAt(errorText: string, now = Date.now()): string | undefined {
+    let durationMs: number | undefined;
+    const retryAfterMatch = errorText.match(/retry[-_ ]after\s*[:=]?\s*(\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)?/i);
+    const inMatch = errorText.match(/(?:resets\s+in|try\s+again\s+in)\s+(\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)?/i);
+    const relative = retryAfterMatch || inMatch;
+    if (relative) {
+      const val = Number.parseInt(relative[1], 10);
+      const unit = (relative[2] || (retryAfterMatch ? 's' : 'm')).toLowerCase();
+      durationMs = unit.startsWith('h') ? val * 3600_000 : unit.startsWith('m') ? val * 60_000 : val * 1000;
+    }
+
+    const atMatch = errorText.match(/resets\s+at\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]m)?/i);
+    if (durationMs === undefined && atMatch) {
+      let hours = Number.parseInt(atMatch[1], 10);
+      const minutes = Number.parseInt(atMatch[2], 10);
+      const ampm = atMatch[4]?.toLowerCase();
+      if (ampm === 'pm' && hours < 12) hours += 12;
+      if (ampm === 'am' && hours === 12) hours = 0;
+      const target = new Date(now);
+      target.setHours(hours, minutes, 0, 0);
+      if (target.getTime() <= now) target.setDate(target.getDate() + 1);
+      durationMs = target.getTime() - now;
+    }
+    if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs <= 0) return undefined;
+    return new Date(now + durationMs).toISOString();
+  }
+
+  /**
    * Parse error text or explicitly record exhaustion with recovery timestamp.
    */
   public recordExhaustion(
