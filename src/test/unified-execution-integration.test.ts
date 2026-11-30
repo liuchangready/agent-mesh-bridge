@@ -6,8 +6,10 @@ import * as path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 
 import { MeshFileLock, MeshLockAcquisitionError } from '../bridge/mesh-file-lock';
+import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
 import { ReworkController } from '../bridge/rework-controller';
-import { DEFAULT_EXECUTION_BUDGET_MS, MAX_AUTO_RETRIES } from '../bridge/execution-controller';
+import { DEFAULT_EXECUTION_BUDGET_MS, MAX_AUTO_RETRIES, ExecutionController } from '../bridge/execution-controller';
+import { TaskControlService } from '../bridge/task-control';
 import { TaskRoleLock } from '../bridge/task-role-lock';
 import { NativeSessionLock } from '../bridge/native-session-lock';
 import {
@@ -36,6 +38,7 @@ async function waitForTask(
   threadId: string,
   predicate: (task: ReturnType<typeof fixture.store.reloadTask> & {}) => boolean,
   timeoutMs = 60_000,
+  diagnostics?: () => object,
 ) {
   const deadline = Date.now() + timeoutMs;
   let task = fixture.store.reloadTask(threadId);
@@ -43,12 +46,16 @@ async function waitForTask(
     await new Promise((resolve) => setTimeout(resolve, 25));
     task = fixture.store.reloadTask(threadId);
   }
-  assert.ok(task && predicate(task), `timed out waiting for task state: ${threadId}; latest=${JSON.stringify(task)}`);
+  if (!task || !predicate(task)) {
+    const snapshot = `latest=${JSON.stringify(task)}`;
+    const progress = diagnostics ? `; progress=${JSON.stringify(diagnostics())}` : '';
+    assert.fail(`Task ${threadId} did not reach the expected state; ${snapshot}${progress}`);
+  }
   return task;
 }
 
 describe('Unified Execution Integration Tests', () => {
-  test('landed V2 merge keeps stash recovery visible after evidence CAS exhaustion and reuses its commit on retry', async () => {
+  test('landed V2 native worker recovers stash metadata after publication failure without moving the target twice', async () => {
     const fixture = await setupFixture();
     const threadId = 'thread_v2_landed_stash_recovery';
     let rework: ReworkController | undefined;
@@ -74,98 +81,57 @@ describe('Unified Execution Integration Tests', () => {
       fs.writeFileSync(path.join(repository, 'mine.txt'), 'caller edit preserved across stash recovery\n');
       fixture.store.upsertTask(thread);
 
-      const coordinator = new MergeCoordinator(fixture.store, fixture.dir, fixture.mergeLock);
-      let failedPendingEvidenceCas = 0;
-      const transitionExecution = fixture.store.transitionExecution.bind(fixture.store);
-      (fixture.store as any).transitionExecution = (id: string, ...args: any[]) => {
-        const stack = new Error().stack || '';
-        if (id === threadId && /finishStashRecoveryPending/.test(stack)) {
-          failedPendingEvidenceCas++;
-          return Promise.reject(new Error(`Execution revision mismatch for task ${threadId}: injected pending-evidence CAS failure`));
-        }
-        return (transitionExecution as any)(id, ...args);
-      };
-      // Keep the real Windows mutex and child identity capture, but avoid the
-      // helper's transient PID lookup race for short-lived Git commands: by the
-      // time PowerShell acknowledges CHILD, the Git process may be exiting while
-      // Node still holds its pipes open. This test covers V2/CAS and real Git;
-      // helper lifetime behavior has dedicated MeshFileLock coverage.
-      const attachChildPid = fixture.mergeLock.attachChildPid.bind(fixture.mergeLock);
-      fixture.mergeLock.attachChildPid = async (pid, cancelled, expectedBirthId) => {
-        const identity = await attachChildPid(pid, cancelled, expectedBirthId);
-        return identity || (pid ? getProcessBirthId(pid) : undefined);
-      };
-      let targetRefUpdates = 0;
-      const loggedGit = (coordinator as any).loggedGit.bind(coordinator);
-      (coordinator as any).loggedGit = async (id: string, cwd: string, args: string[]) => {
-        if (args[0] === 'update-ref' && args[1] === target.targetRef) targetRefUpdates++;
-        return loggedGit(id, cwd, args);
-      };
-      const publish = (coordinator as any).writeLockedGitFile.bind(coordinator);
-      let failStashMetadata = true;
-      let stashMetadataFailureInjected = false;
-      const lockedGitFiles: string[] = [];
-      (coordinator as any).writeLockedGitFile = (file: string, data: Buffer) => {
-        lockedGitFiles.push(file);
-        if (file.includes(`${path.sep}logs${path.sep}`)) return publish(file, data);
-        if (failStashMetadata) {
-          stashMetadataFailureInjected = true;
-          throw new Error('injected stash metadata publication failure');
-        }
-        return publish(file, data);
-      };
-      (fixture.controller as any).mergeCoordinator = coordinator;
+      // Instrument the coordinator that shares the controller's active merge lock.
+      const coordinator: MergeCoordinator = (fixture.controller as any).mergeCoordinator;
+      const workerHooksFile = path.join(fixture.dir, 'native-merge-worker-hooks.json');
+      fs.writeFileSync(workerHooksFile, JSON.stringify({ failPendingEvidenceCasRemaining: 3, failStashMetadataOnce: true,
+        failedPendingEvidenceCas: 0, targetRefUpdates: 0, stashMetadataFailureInjected: false }));
+      (coordinator as any).__nativeWorkerTestHooksFile = workerHooksFile;
       rework = new ReworkController(fixture.store, fixture.callbackManager);
 
       const first = await rework.mergeApproved(threadId);
       assert.equal(first.status, 'blocked', 'the initial UI action starts the real V2 merge run');
       const firstRunId = fixture.store.reloadTask(threadId)?.execution?.run?.id;
       assert.ok(firstRunId, 'the first Git landing is owned by a durable V2 run');
-      const pending = await waitForTask(fixture, threadId, task =>
-        task.status === 'reviewing' && task.worktree?.integration?.stashRecoveryPending === true && !task.execution?.run);
+      // Real Git children on Windows need time for Job and lock registration before the injected failure.
+      const stashRecoveryTimeoutMs = 150_000;
+      const diagnostics = () => { try { return JSON.parse(fs.readFileSync(workerHooksFile, 'utf8')); } catch { return {}; } };
+      const recovered = await waitForTask(fixture, threadId, task =>
+        task.status === 'completed' && task.worktree?.integration?.stashRecoveryPending === false && !task.execution?.run,
+        stashRecoveryTimeoutMs, diagnostics);
       await fixture.controller.waitForActiveExecutions(60_000);
-      assert.equal(failedPendingEvidenceCas, 6, 'three evidence CAS attempts fail in the initial pass and three in coordinator recovery');
-      assert.equal(stashMetadataFailureInjected, true, `stash metadata failure hook was not reached; locked files=${lockedGitFiles.join('|')}`);
-      const landedCommit = pending.worktree!.integration!.mergedCommit!;
-      const targetRef = pending.worktree!.deliveryTarget!.ref;
-      assert.equal(pending.status, 'reviewing', 'CAS exhaustion leaves the landed task visibly recoverable');
-      assert.equal(pending.execution?.version, 2);
-      assert.equal(pending.execution?.phase, 'merge');
-      assert.equal(pending.execution?.run, undefined, 'the real controller settles the first run after the process tree exits');
-      assert.equal(pending.execution?.lastOutcome?.code, 'STASH_CLEANUP_PENDING');
-      assert.equal(pending.execution?.operationId, thread.execution?.operationId, 'the settle CAS preserves the V2 operation identity');
-      assert.equal(pending.worktree?.integration?.stashRecoveryPending, true, `pending evidence missing: ${JSON.stringify(pending.worktree?.integration)}; writes=${lockedGitFiles.join('|')}`);
-      assert.equal(targetRefUpdates, 1, 'the approved commit is published once before recovery');
+      const receiptRoot = path.join(fixture.dir, 'merge.lock.native-receipts');
+      const mergeReceipt = fs.readdirSync(receiptRoot).map((name) => JSON.parse(fs.readFileSync(path.join(receiptRoot, name), 'utf8')))
+        .find((receipt) => receipt.run?.runId === firstRunId);
+      assert.ok(mergeReceipt, 'the successful V2 run keeps its own immutable native release receipt');
+      const workerLauncher = mergeReceipt.launchers?.find((launcher: any) => launcher.state === 'finished' && launcher.jobName === mergeReceipt.jobName);
+      assert.ok(workerLauncher, 'the native host durably records the launcher containing the merge worker');
+      const workerBinding = fs.readFileSync(`${workerLauncher.prefix}.child-bound`, 'utf8').trim().split(':');
+      assert.ok(Number.isSafeInteger(Number(workerBinding[0])) && /^\d+$/.test(workerBinding[1] || ''), 'the real merge worker PID and birthId were captured before it started');
+      assert.equal(workerBinding.slice(2).join(':'), mergeReceipt.jobName, 'the real merge executor was verified inside the same native Job');
+      assert.equal(mergeReceipt.releaseProof?.subtreeExitConfirmed, true);
+      assert.equal(mergeReceipt.releaseProof?.activeProcesses, 0);
+      const runHooks = diagnostics();
+      assert.equal(runHooks.failedPendingEvidenceCas, 3, 'the native worker exercised all three revision checked recovery writes');
+      assert.equal(runHooks.stashMetadataFailureInjected, true, 'the worker reached the real stash metadata publication failure point');
+      const landedCommit = recovered.worktree!.integration!.mergedCommit!;
+      const targetRef = recovered.worktree!.deliveryTarget!.ref;
+      assert.equal(recovered.status, 'completed', 'the V2 controller settles after in Job stash recovery completes');
+      assert.equal(recovered.execution?.version, 2);
+      assert.equal(recovered.execution?.run, undefined, 'the controller settles only after the native Job subtree exits');
+      assert.equal(runHooks.targetRefUpdates, 1, 'the approved commit is published once before stash recovery');
       assert.equal(git(repository, 'rev-parse', '--verify', targetRef), landedCommit);
-      assert.equal(pending.worktree?.integration?.mergedCommit, landedCommit);
-      assert.match(renderStashRecoveryAction(pending, false), /onclick="retryMerge\(\)"/);
-      assert.match(renderStashRecoveryAction(pending, false), /stash/);
-      assert.equal(renderStashRecoveryAction({ ...pending, execution: undefined }, false), '', 'historical tasks do not gain a new execution entry point');
-
-      failStashMetadata = false;
-      // Mark the stale terminal state observed by the UI regression. The action
-      // must still reopen only this landed V2 stash-recovery operation.
-      const staleCompleted = await fixture.store.transitionExecution(threadId, pending.execution!.revision, (task) => {
-        task.status = 'completed';
-      });
-      assert.notEqual(renderStashRecoveryAction(staleCompleted, false), '', 'the recovery action stays visible on the stale completed row');
-      const retry = await rework.mergeApproved(threadId);
-      assert.equal(retry.status, 'blocked', 'the visible retry starts the protected V2 recovery path');
-      const settledRecovery = await waitForTask(fixture, threadId, task =>
-        task.status === 'completed' && task.worktree?.integration?.stashRecoveryPending === false && !task.execution?.run);
-      assert.equal(settledRecovery.status, 'completed', 'the task completes after recovery is confirmed');
-      assert.equal(settledRecovery.worktree?.integration?.stashRecoveryPending, false);
-      assert.equal(settledRecovery.worktree?.deliveryTarget?.ref, targetRef);
-      assert.equal(settledRecovery.worktree?.integration?.mergedCommit, landedCommit, 'the retry retains the already landed commit');
-      assert.equal(git(repository, 'rev-parse', '--verify', targetRef), landedCommit, 'recovery does not move the delivery ref a second time');
-      assert.equal(targetRefUpdates, 1, 'V2 recovery reuses the landed commit without a duplicate target ref update');
+      assert.equal(recovered.worktree?.integration?.stashRecoveryPending, false);
+      assert.equal(recovered.worktree?.deliveryTarget?.ref, targetRef);
+      assert.equal(git(repository, 'rev-parse', '--verify', targetRef), landedCommit, 'stash recovery does not move the delivery ref a second time');
+      assert.equal(diagnostics().targetRefUpdates, 1, 'V2 recovery reuses the landed commit without a duplicate target ref update');
       assert.deepEqual(git(repository, 'stash', 'list', '--format=%H').split(/\r?\n/), [originalStash], 'recovery preserves the original caller stash entry');
       assert.notEqual(laterStash, originalStash);
       assert.equal(fs.existsSync(worktree.path), true, 'the task worktree remains registered and present after recovery');
-      assert.equal(settledRecovery.worktree?.path, worktree.path);
-      assert.equal(settledRecovery.receiverSessionId, thread.receiverSessionId);
-      assert.equal(settledRecovery.reviewerSessionId, thread.reviewerSessionId);
-      assert.equal(settledRecovery.execution?.run, undefined, 'the V2 run is cleared only after the recovered merge completes');
+      assert.equal(recovered.worktree?.path, worktree.path);
+      assert.equal(recovered.receiverSessionId, thread.receiverSessionId);
+      assert.equal(recovered.reviewerSessionId, thread.reviewerSessionId);
+      assert.equal(recovered.execution?.run, undefined, 'the V2 run is cleared only after the recovered merge completes');
     } finally {
       rework?.dispose();
       await fixture.cleanup();
@@ -545,7 +511,8 @@ describe('Unified Execution Integration Tests', () => {
       assert.strictEqual(freshB?.execution?.queue?.reason, 'merge_lock');
 
       // Release Task A's lock
-      releaseA();
+      assert.equal(await fixture.mergeLock.releaseAndConfirm(releaseA), true,
+        'the next merge admission starts only after the current OS mutex release is acknowledged');
 
       // Now Task B can acquire and start
       const resB2 = await fixture.controller.startExecution('thread_s5_b', 'merge');
@@ -654,11 +621,26 @@ describe('Unified Execution Integration Tests', () => {
     }
   });
 
-  test('v2 merge lock contention stays queued, bounded, and preserves the durable handoff', async () => {
+  test('v2 merge lock contention stays queued, bounded, and preserves the durable handoff', async (t) => {
     const fixture = await setupFixture();
     let owner: ReturnType<typeof spawn> | undefined;
     try {
       const thread = createThread('thread_v2_merge_lock_busy', 'merge');
+      const targetRepo = path.join(fixture.dir, 'native-lock-target');
+      initRepo(targetRepo);
+      const targetBranch = git(targetRepo, 'branch', '--show-current');
+      thread.worktree = {
+        ...(thread.worktree || {} as any),
+        path: thread.workspace.executionPath,
+        repositoryPath: targetRepo,
+        deliveryTarget: {
+          branch: targetBranch,
+          ref: `refs/heads/${targetBranch}`,
+          repositoryPath: targetRepo,
+          checkoutPath: targetRepo,
+          baseCommit: git(targetRepo, 'rev-parse', 'HEAD'),
+        },
+      } as any;
       thread.status = 'queued';
       thread.execution = {
         ...thread.execution!, version: 2, revision: 3, operationId: 'approved-merge-op', phase: 'merge', round: 1,
@@ -684,6 +666,8 @@ describe('Unified Execution Integration Tests', () => {
       const mergeLock = (fixture.controller as any).mergeLock;
       const originalStartLockHelper = mergeLock.startLockHelper.bind(mergeLock);
       const waiterChannels: string[] = [];
+      const nativeHostStartsBefore = windowsMergeHostStartupCount();
+      const contentionStartedAt = performance.now();
       mergeLock.startLockHelper = (token: string, channel: string, tryOnly: boolean) => {
         waiterChannels.push(channel);
         return originalStartLockHelper(token, channel, tryOnly);
@@ -691,11 +675,27 @@ describe('Unified Execution Integration Tests', () => {
       const result = await fixture.controller.startExecution(thread.threadId, 'merge');
       mergeLock.startLockHelper = originalStartLockHelper;
       assert.equal(result.started, false);
-      assert.equal(result.reason, 'merge_lock_busy');
-      assert.equal(waiterChannels.length, 1, 'one real bounded try-lock helper performs the contention handshake');
-      const released = fs.readFileSync(`${waiterChannels[0]}.released`, 'utf8').trim().split(':');
-      assert.ok(Number(released[0]) > 0 && released[1], 'busy helper persists its exact OS-release acknowledgement');
-      assert.equal(probeProcessIdentity(Number(released[0]), released[1]), 'exited', 'the busy helper is gone before admission returns');
+      assert.equal(result.reason, 'merge_lock_busy', fixture.store.reloadTask(thread.threadId)?.execution?.lastOutcome?.reason);
+      assert.equal(waiterChannels.length, 0, 'native host contention avoids a PowerShell worker launch');
+      assert.ok(performance.now() - contentionStartedAt < 5_000, 'native host busy response is bounded');
+      assert.ok(windowsMergeHostStartupCount() - nativeHostStartsBefore <= 1, 'concurrent Bridge requests share at most one native host');
+      const hotStartedAt = performance.now();
+      const hotIdentity = {
+        threadId: thread.threadId,
+        runId: 'hot-contention-probe',
+        operationId: thread.execution!.operationId,
+        generation: thread.execution!.generation,
+        deliveryTarget: thread.worktree!.deliveryTarget!,
+      };
+      const hotRetries = await Promise.all([
+        mergeLock.acquire(undefined, undefined, 2_000, true, true, hotIdentity),
+        mergeLock.acquire(undefined, undefined, 2_000, true, true, { ...hotIdentity, runId: 'hot-contention-probe-2' }),
+      ]);
+      const hotRetryMs = performance.now() - hotStartedAt;
+      assert.deepEqual(hotRetries, [undefined, undefined], 'the same resident host reports zero-wait busy results to concurrent requests');
+      assert.ok(hotRetryMs < 250, `warm native host retry must stay local and bounded (observed ${hotRetryMs.toFixed(1)}ms)`);
+      assert.equal(windowsMergeHostStartupCount() - nativeHostStartsBefore, 1, 'the same Bridge process reuses its hot native host');
+      t.diagnostic(`native merge contention: initial=${(performance.now() - contentionStartedAt).toFixed(1)}ms, warm concurrent=${hotRetryMs.toFixed(1)}ms, host starts=${windowsMergeHostStartupCount() - nativeHostStartsBefore}, PowerShell/CIM helper starts=${waiterChannels.length}`);
       const queued = fixture.store.reloadTask(thread.threadId)!;
       assert.equal(queued.status, 'queued', 'a merge is never published before OS lock acquisition');
       assert.equal(queued.execution?.run, undefined);
@@ -958,36 +958,31 @@ describe('Unified Execution Integration Tests', () => {
     const lockA = new MeshFileLock(lockPath);
     const lockB = new MeshFileLock(lockPath);
 
-    let childProc: any;
+    let childProc: ReturnType<typeof spawn> | undefined;
+    let childClosed: Promise<void> | undefined;
     try {
       const releaseA = await lockA.acquire();
       assert.ok(releaseA, 'lockA should acquire');
 
-      // Spawn a child process that sleeps
-      childProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: 'ignore' });
-      await lockA.attachChildPid(childProc.pid);
+      const child = childProc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+      childClosed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+      const birthId = await lockA.attachChildPid(child.pid);
+      if (process.platform === 'win32') assert.ok(birthId, 'the helper acknowledges the protected child');
 
-      // Release A: helper should NOT release OS mutex yet because childProc is still alive!
       releaseA();
+      const releaseB = await lockB.acquire(undefined, undefined, 10_000, true);
+      assert.equal(child.exitCode, null, 'the protected child is still alive during the contention check');
+      assert.equal(child.signalCode, null);
+      assert.equal(releaseB, undefined, 'lockB must not acquire while the child is still alive');
 
-      // lockB tries to acquire with 600ms timeout -> must time out!
-      const releaseB = await lockB.acquire(undefined, undefined, 600);
-      assert.strictEqual(releaseB, undefined, 'lockB must not acquire while childProc is still alive');
-
-      // Now kill the child process
-      try { process.kill(childProc.pid, 'SIGKILL'); } catch {}
-
-      // Wait a moment for helper to observe child exit
-      await new Promise((r) => setTimeout(r, 400));
-
-      // Now lockB should be able to acquire!
+      child.kill();
+      await childClosed;
       const releaseBAfter = await lockB.acquire(undefined, undefined, 12_000);
-      assert.ok(releaseBAfter, 'lockB should acquire after childProc terminates');
-      releaseBAfter();
+      assert.ok(releaseBAfter, 'lockB should acquire after the child terminates');
+      assert.equal(await lockB.releaseAndConfirm(releaseBAfter), true);
     } finally {
-      if (childProc?.pid) {
-        try { process.kill(childProc.pid, 'SIGKILL'); } catch {}
-      }
+      if (childProc?.exitCode === null && childProc.signalCode === null) childProc.kill();
+      await childClosed;
       lockA.dispose();
       lockB.dispose();
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

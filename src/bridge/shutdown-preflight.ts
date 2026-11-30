@@ -5,6 +5,7 @@ import { DelegationThread } from './types';
 import { probeProcessIdentity } from './platform';
 import { gitOutput } from './git-worktree';
 import { TASK_DATA_ROOT_DIRNAME } from './task-data-dir';
+import { windowsMeshMutexName } from './windows-process-helper';
 
 export interface PreflightComponentVersion {
   component: string;
@@ -152,6 +153,37 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
       threadId: item.threadId, source: 'execution.lock' });
   } catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`execution.lock: ${error?.message || error}`); }
   const mergeLockPath = path.join(storageDir, 'merge.lock');
+  const nativeMergeHostState = `${mergeLockPath}.native-host.json`;
+  try {
+    const state = JSON.parse(fs.readFileSync(nativeMergeHostState, 'utf8'));
+    const run = state?.run;
+    const target = run?.deliveryTarget;
+    const proof = state?.releaseProof;
+    const matchingRun = (left: any, right: any) => !!left && !!right && left.threadId === right.threadId && left.runId === right.runId &&
+      left.operationId === right.operationId && left.generation === right.generation && left.deliveryTarget?.branch === right.deliveryTarget?.branch &&
+      left.deliveryTarget?.ref === right.deliveryTarget?.ref && left.deliveryTarget?.repositoryPath === right.deliveryTarget?.repositoryPath &&
+      left.deliveryTarget?.checkoutPath === right.deliveryTarget?.checkoutPath && left.deliveryTarget?.baseCommit === right.deliveryTarget?.baseCommit;
+    if (!state || typeof state !== 'object' || state.version !== 2 || state.mutexName !== windowsMeshMutexName(mergeLockPath) ||
+        typeof state.token !== 'string' || !['active', 'released'].includes(state.state) ||
+        !Number.isSafeInteger(state.hostPid) || typeof state.hostBirthId !== 'string' ||
+        typeof state.jobName !== 'string' || !state.jobName ||
+        typeof run?.threadId !== 'string' || typeof run?.runId !== 'string' || typeof run?.operationId !== 'string' ||
+        !Number.isSafeInteger(run?.generation) || !target || typeof target.branch !== 'string' ||
+        target.ref !== `refs/heads/${target.branch}` || typeof target.repositoryPath !== 'string' || !path.isAbsolute(target.repositoryPath)) {
+      throw new Error('native merge host receipt schema or mutex identity is invalid');
+    }
+    if (state.state === 'released' && (proof?.token !== state.token || proof?.mutexName !== state.mutexName || proof?.jobName !== state.jobName ||
+        proof?.hostPid !== state.hostPid || proof?.hostBirthId !== state.hostBirthId || proof?.subtreeExitConfirmed !== true ||
+        proof?.activeProcesses !== 0 || !matchingRun(run, proof?.run) || !Array.isArray(state.launchers) ||
+        state.launchers.some((launcher: any) => launcher?.state !== 'finished' || !Number.isSafeInteger(launcher?.pid) ||
+          typeof launcher?.birthId !== 'string' || !launcher.birthId || launcher?.jobName !== state.jobName ||
+          typeof launcher?.id !== 'string' || typeof launcher?.prefix !== 'string' || !path.isAbsolute(launcher.prefix)))) {
+      throw new Error('native merge release receipt does not prove the matching host, Job subtree, and run identity');
+    }
+    if (state.state !== 'released') owners.push({ pid: state.hostPid, birthId: state.hostBirthId,
+      threadId: typeof state.run?.threadId === 'string' ? state.run.threadId : undefined,
+      source: 'native merge host lease without release receipt' });
+  } catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`merge.lock.native-host.json: ${error?.message || error}`); }
   const mergeOwner = `${mergeLockPath}.owner.json`;
   const readMergeChannel = (channelPath: string, source: string, owner?: any) => {
     const helperPidText = readText(`${channelPath}.helper-pid`)?.trim();
@@ -614,6 +646,14 @@ export function inspectV2RuntimeActivation(input: {
       return !!candidateRun && candidateRun.owner.pid === owner.pid && candidateRun.owner.birthId === owner.birthId &&
         candidateRun.mergeLockHelper?.channelPath === owner.helperChannelPath;
     });
+    if (owner.source === 'native merge host lease without release receipt') {
+      // A dead host PID is not an exit receipt for the lease's process tree.
+      // Keep the global merge gate closed until a matching durable release
+      // receipt is present, even when the ledger is empty or has no task row.
+      blockers.push({ code: 'NATIVE_MERGE_LEASE_UNCONFIRMED', threadId: owner.threadId,
+        evidence: `Native merge host lease is still marked active for ${owner.pid || 'unknown PID'}/${owner.birthId || 'missing birthId'}; host exit alone does not prove its protected job subtree exited.` });
+      continue;
+    }
     const run = task?.execution?.run;
     if (!run) continue;
     const identities = [run.owner, run.child, ...(run.subtrees || []).flatMap((tree) => [tree.root, ...tree.descendants])]

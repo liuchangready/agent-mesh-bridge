@@ -6,14 +6,21 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Collections.Generic;
+using System.Web.Script.Serialization;
 
 internal static class WindowsJob
 {
     private const uint KillOnClose = 0x2000;
     private const uint NoWindow = 0x08000000;
     private const uint ExtendedStartup = 0x00080000;
+    private const uint CreateSuspended = 0x00000004;
     private const uint WaitTimeout = 258;
     private const uint OwnerAccess = 0x00101000; // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    private const uint JobAllAccess = 0x001F001F;
+    private const uint ProcessAssignQuota = 0x0100;
+    private const uint ProcessTerminate = 0x0001;
+    private const uint ProcessSynchronize = 0x00100000;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct BasicLimits
@@ -60,6 +67,14 @@ internal static class WindowsJob
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateNamedJobObjectW(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenJobObjectW(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits info, int size);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -73,11 +88,15 @@ internal static class WindowsJob
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GetStdHandle(int kind);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -129,7 +148,7 @@ internal static class WindowsJob
         return text.Append('\\', 2 * backslashes).Append('"').ToString();
     }
 
-    private static Child Launch(IntPtr job, string[] args)
+    private static Child Launch(IntPtr job, string[] args, bool inheritedJob = false)
     {
         var info = new Startup { Size = (uint)Marshal.SizeOf(typeof(Startup)), Flags = 0x100 };
         IntPtr bytes = IntPtr.Zero;
@@ -141,14 +160,17 @@ internal static class WindowsJob
             info.Input = InheritStream(-10);
             info.Output = InheritStream(-11);
             info.Error = InheritStream(-12);
-            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
+            InitializeProcThreadAttributeList(IntPtr.Zero, inheritedJob ? 1 : 2, 0, ref bytes);
             info.Attributes = Marshal.AllocHGlobal(bytes);
-            Check(InitializeProcThreadAttributeList(info.Attributes, 2, 0, ref bytes), "Initialize process attributes");
+            Check(InitializeProcThreadAttributeList(info.Attributes, inheritedJob ? 1 : 2, 0, ref bytes), "Initialize process attributes");
             initialized = true;
-            jobAttribute = Marshal.AllocHGlobal(IntPtr.Size);
-            Marshal.WriteIntPtr(jobAttribute, job);
-            Check(UpdateProcThreadAttribute(info.Attributes, 0, (IntPtr)0x2000d, jobAttribute,
-                (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Set creation-time job membership");
+            if (!inheritedJob)
+            {
+                jobAttribute = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(jobAttribute, job);
+                Check(UpdateProcThreadAttribute(info.Attributes, 0, (IntPtr)0x2000d, jobAttribute,
+                    (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "Set creation-time job membership");
+            }
             streams = Marshal.AllocHGlobal(IntPtr.Size * 3);
             Marshal.WriteIntPtr(streams, 0, info.Input);
             Marshal.WriteIntPtr(streams, IntPtr.Size, info.Output);
@@ -157,7 +179,8 @@ internal static class WindowsJob
                 (IntPtr)(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero), "Restrict inherited standard streams");
 
             string line;
-            if (args[3] == "cmd")
+            string mode = args[3];
+            if (mode == "cmd" || mode.EndsWith(":cmd", StringComparison.Ordinal))
             {
                 string shell = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
                 line = Quote(shell) + " /d /s /c \"" + string.Join(" ", args, 4, args.Length - 4) + "\"";
@@ -170,7 +193,7 @@ internal static class WindowsJob
             }
             Child child;
             Check(CreateProcessW(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true,
-                ExtendedStartup | NoWindow, IntPtr.Zero, null, ref info, out child), "Create process in Job Object");
+                ExtendedStartup | NoWindow | (inheritedJob ? CreateSuspended : 0), IntPtr.Zero, null, ref info, out child), "Create process in Job Object");
             return child;
         }
         finally
@@ -204,8 +227,26 @@ internal static class WindowsJob
         File.Move(temporary, prefix + ".done");
     }
 
+    // Publish identity receipts atomically. File.Exists() is used by the
+    // controller as the readiness signal, so exposing a CreateNew file before
+    // its payload is flushed creates a valid-looking but empty binding window.
+    private static void PublishMarker(string prefix, string suffix, string value)
+    {
+        string target = prefix + suffix;
+        string temporary = target + ".tmp";
+        using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+        {
+            writer.Write(value);
+            writer.Flush();
+            stream.Flush(true);
+        }
+        File.Move(temporary, target);
+    }
+
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--merge-host") return MergeHost();
         if (args.Length < 5) return 125;
         string prefix = args[0];
         IntPtr owner = IntPtr.Zero;
@@ -220,10 +261,33 @@ internal static class WindowsJob
             Check(GetProcessTimes(owner, out created, out unused1, out unused2, out unused3), "Read Bridge process identity");
             if (created.ToString(CultureInfo.InvariantCulture) != args[2]) { Complete(prefix); return 125; }
 
-            job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
-            Check(job != IntPtr.Zero, "Create Job Object");
-            var limits = new ExtendedLimits { Basic = new BasicLimits { Flags = KillOnClose } };
-            Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))), "Set Job Object limits");
+            string mode = args[3];
+            bool sharedJob = mode.StartsWith("shared-job:", StringComparison.Ordinal);
+            if (sharedJob)
+            {
+                string jobName = mode.Substring("shared-job:".Length);
+                if (jobName.EndsWith(":cmd", StringComparison.Ordinal)) jobName = jobName.Substring(0, jobName.Length - 4);
+                if (String.IsNullOrWhiteSpace(jobName)) throw new InvalidOperationException("Shared merge Job identity is missing.");
+                job = OpenJobObjectW(JobAllAccess, false, jobName);
+                Check(job != IntPtr.Zero, "Open merge Job Object");
+                Check(AssignProcessToJobObject(job, GetCurrentProcess()), "Bind merge launcher to merge Job Object");
+                long launcherCreated, launcherExited, launcherKernel, launcherUser;
+                Check(GetProcessTimes(GetCurrentProcess(), out launcherCreated, out launcherExited, out launcherKernel, out launcherUser), "Read merge launcher identity");
+                PublishMarker(prefix, ".bound", GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + ":" + launcherCreated.ToString(CultureInfo.InvariantCulture));
+                // The launcher is now a member of the host-owned Job. Do not
+                // retain another Job handle across the admission gate: if the
+                // host dies before or during worker creation, KILL_ON_JOB_CLOSE
+                // must kill this launcher before it can honor a late .start.
+                CloseHandle(job);
+                job = IntPtr.Zero;
+            }
+            else
+            {
+                job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+                Check(job != IntPtr.Zero, "Create Job Object");
+                var limits = new ExtendedLimits { Basic = new BasicLimits { Flags = KillOnClose } };
+                Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))), "Set Job Object limits");
+            }
 
             // The business process starts only after the Bridge has bound this launcher to the run.
             var admission = System.Diagnostics.Stopwatch.StartNew();
@@ -236,7 +300,22 @@ internal static class WindowsJob
                 }
             }
             if (File.Exists(prefix + ".stop") || Exited(owner, 0)) { Complete(prefix); return 125; }
-            child = Launch(job, args);
+            child = Launch(job, args, sharedJob);
+            if (sharedJob)
+            {
+                bool childInJob;
+                long childCreated, childExited, childKernel, childUser;
+                Check(IsProcessInJob(child.Process, job, out childInJob) && childInJob, "Verify merge worker Job membership");
+                Check(GetProcessTimes(child.Process, out childCreated, out childExited, out childKernel, out childUser), "Read merge worker identity");
+                PublishMarker(prefix, ".child-bound", child.Pid.ToString(CultureInfo.InvariantCulture) + ":" + childCreated.ToString(CultureInfo.InvariantCulture) + ":" + args[3].Substring("shared-job:".Length));
+                Check(ResumeThread(child.Thread) != UInt32.MaxValue, "Open merge worker start gate after Job identity receipt");
+                // The merge host is the sole Job handle guardian. Keeping this
+                // launcher handle open would defeat KILL_ON_JOB_CLOSE when the
+                // host crashes: this process is itself a Job member and would
+                // otherwise keep its worker alive after the owner disappeared.
+                CloseHandle(job);
+                job = IntPtr.Zero;
+            }
             CloseHandle(child.Thread);
             bool cancelled = false;
             while (!Exited(child.Process, 20))
@@ -245,11 +324,11 @@ internal static class WindowsJob
             }
 
             // A normal CLI exit can leave background tasks behind too.
-            if (cancelled || ActiveProcesses(job) != 0)
+            if (!sharedJob && (cancelled || ActiveProcesses(job) != 0))
                 Check(TerminateJobObject(job, 125), "Stop Job Object processes");
             if (!Exited(child.Process, 10000)) throw new InvalidOperationException("Job root exit timed out");
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            while (ActiveProcesses(job) != 0)
+            while (!sharedJob && ActiveProcesses(job) != 0)
             {
                 if (watch.ElapsedMilliseconds >= 10000) throw new InvalidOperationException("Job descendants did not exit");
                 Thread.Sleep(20);
@@ -273,6 +352,512 @@ internal static class WindowsJob
             if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
             if (job != IntPtr.Zero) CloseHandle(job);
             if (owner != IntPtr.Zero) CloseHandle(owner);
+        }
+    }
+
+    // A single native process serves all V2 try-lock requests from one Bridge
+    // process. Mutexes are acquired with zero wait on this thread (ownership is
+    // thread-affine) and remain owned until an identity-matched release request
+    // or stdio EOF. No PowerShell/CIM process is involved in the hot path.
+    private sealed class Lease
+    {
+        internal Mutex Mutex;
+        internal IntPtr Job;
+        internal string JobName;
+        internal string Token;
+        internal string StatePath;
+        internal string IndexPath;
+        internal string HostBirthId;
+        internal int HostPid;
+        internal Dictionary<string, object> Identity;
+        internal Dictionary<string, Dictionary<string, object>> Launchers = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+        internal Dictionary<string, IntPtr> LauncherHandles = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+        internal bool Quarantined;
+        internal bool AdmissionClosed;
+        internal bool StopExitConfirmed;
+    }
+
+    private static string CurrentBirthId()
+    {
+        long created, exited, kernel, user;
+        Check(GetProcessTimes(GetCurrentProcess(), out created, out exited, out kernel, out user), "Read merge host process identity");
+        return created.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static Dictionary<string, object> ReadLeaseEvidence(string file)
+    {
+        if (String.IsNullOrEmpty(file) || !File.Exists(file)) return null;
+        return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
+    }
+
+    private static void WriteEvidenceFile(string file, Dictionary<string, object> evidence)
+    {
+        string directory = Path.GetDirectoryName(file);
+        if (!Path.IsPathRooted(file) || String.IsNullOrEmpty(directory)) throw new InvalidOperationException("Merge host state path must be absolute.");
+        Directory.CreateDirectory(directory);
+        string temporary = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            byte[] data = new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(evidence));
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { stream.Write(data, 0, data.Length); stream.Flush(true); }
+            if (File.Exists(file)) File.Replace(temporary, file, null);
+            else File.Move(temporary, file);
+        }
+        finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch (Exception) { } }
+    }
+
+    private static void WriteLeaseEvidence(Lease lease, Dictionary<string, object> evidence)
+    {
+        // The immutable per-lease receipt is the durable proof consumed by its run.
+        // The shared index only points at the current/latest lease and is never used
+        // as historical proof after another owner acquires the mutex.
+        WriteEvidenceFile(lease.StatePath, evidence);
+        evidence["receiptPath"] = lease.StatePath;
+        WriteEvidenceFile(lease.IndexPath, evidence);
+    }
+
+    private static string Value(Dictionary<string, object> value, string key)
+    {
+        return value != null && value.ContainsKey(key) ? Convert.ToString(value[key], CultureInfo.InvariantCulture) : null;
+    }
+
+    private static bool SameOptional(Dictionary<string, object> left, Dictionary<string, object> right, string key)
+    {
+        return Value(left, key) == Value(right, key);
+    }
+
+    private static bool ValidRunIdentity(Dictionary<string, object> identity)
+    {
+        var target = identity != null && identity.ContainsKey("deliveryTarget")
+            ? identity["deliveryTarget"] as Dictionary<string, object> : null;
+        string branch = Value(target, "branch");
+        string repository = Value(target, "repositoryPath");
+        string reference = Value(target, "ref");
+        object generation = identity != null && identity.ContainsKey("generation") ? identity["generation"] : null;
+        long generationNumber;
+        try { generationNumber = Convert.ToInt64(generation, CultureInfo.InvariantCulture); }
+        catch { return false; }
+        return !String.IsNullOrWhiteSpace(Value(identity, "threadId")) &&
+            !String.IsNullOrWhiteSpace(Value(identity, "runId")) &&
+            !String.IsNullOrWhiteSpace(Value(identity, "operationId")) && generationNumber > 0 &&
+            !String.IsNullOrWhiteSpace(branch) && reference == "refs/heads/" + branch &&
+            !branch.Contains("..") && !branch.Contains("@{") && Path.IsPathRooted(repository);
+    }
+
+    private static bool SameRunIdentity(Dictionary<string, object> left, Dictionary<string, object> right)
+    {
+        if (!ValidRunIdentity(left) || !ValidRunIdentity(right) ||
+            Value(left, "threadId") != Value(right, "threadId") ||
+            Value(left, "runId") != Value(right, "runId") ||
+            Value(left, "operationId") != Value(right, "operationId")) return false;
+        try
+        {
+            if (Convert.ToInt64(left["generation"], CultureInfo.InvariantCulture) != Convert.ToInt64(right["generation"], CultureInfo.InvariantCulture)) return false;
+        }
+        catch { return false; }
+        var lt = left["deliveryTarget"] as Dictionary<string, object>;
+        var rt = right["deliveryTarget"] as Dictionary<string, object>;
+        return SameOptional(lt, rt, "branch") && SameOptional(lt, rt, "ref") &&
+            SameOptional(lt, rt, "repositoryPath") && SameOptional(lt, rt, "checkoutPath") && SameOptional(lt, rt, "baseCommit");
+    }
+
+    private static bool ExactReleasedReceipt(Dictionary<string, object> receipt, string mutexName)
+    {
+        int hostPid;
+        if (receipt == null || Value(receipt, "state") != "released" || Value(receipt, "mutexName") != mutexName ||
+            String.IsNullOrWhiteSpace(Value(receipt, "token")) || String.IsNullOrWhiteSpace(Value(receipt, "jobName")) ||
+            !Int32.TryParse(Value(receipt, "hostPid"), out hostPid) || hostPid <= 0 || String.IsNullOrWhiteSpace(Value(receipt, "hostBirthId"))) return false;
+        var run = receipt.ContainsKey("run") ? receipt["run"] as Dictionary<string, object> : null;
+        var proof = receipt.ContainsKey("releaseProof") ? receipt["releaseProof"] as Dictionary<string, object> : null;
+        if (proof == null || Value(proof, "token") != Value(receipt, "token") ||
+            Value(proof, "mutexName") != mutexName || Value(proof, "jobName") != Value(receipt, "jobName") ||
+            Value(proof, "hostPid") != Value(receipt, "hostPid") || Value(proof, "hostBirthId") != Value(receipt, "hostBirthId") ||
+            Value(proof, "subtreeExitConfirmed") != "True" || Value(proof, "activeProcesses") != "0") return false;
+        var proofRun = proof.ContainsKey("run") ? proof["run"] as Dictionary<string, object> : null;
+        return SameRunIdentity(run, proofRun);
+    }
+
+    private static bool IndexedReceiptMatches(Dictionary<string, object> index, string indexPath, string mutexName)
+    {
+        if (!ExactReleasedReceipt(index, mutexName)) return false;
+        string receiptPath = Value(index, "receiptPath");
+        string token = Value(index, "token");
+        if (String.IsNullOrWhiteSpace(receiptPath) || String.IsNullOrWhiteSpace(token)) return false;
+        string directory = Path.GetFullPath(indexPath.Replace(".native-host.json", ".native-receipts"));
+        string fullPath = Path.GetFullPath(receiptPath);
+        if (!String.Equals(Path.GetDirectoryName(fullPath), directory, StringComparison.OrdinalIgnoreCase) ||
+            !String.Equals(Path.GetFileName(fullPath), token + ".json", StringComparison.OrdinalIgnoreCase)) return false;
+        Dictionary<string, object> historical;
+        try { historical = ReadLeaseEvidence(fullPath); }
+        catch { return false; }
+        return ExactReleasedReceipt(historical, mutexName) && Value(historical, "token") == token &&
+            Value(historical, "jobName") == Value(index, "jobName") && Value(historical, "hostPid") == Value(index, "hostPid") &&
+            Value(historical, "hostBirthId") == Value(index, "hostBirthId") &&
+            SameRunIdentity(historical.ContainsKey("run") ? historical["run"] as Dictionary<string, object> : null,
+                index.ContainsKey("run") ? index["run"] as Dictionary<string, object> : null);
+    }
+
+    private static object[] LauncherEvidence(Lease lease)
+    {
+        var values = new List<object>();
+        foreach (var launcher in lease.Launchers.Values) values.Add(launcher);
+        return values.ToArray();
+    }
+
+    private static Dictionary<string, object> LeaseEvidence(string name, Lease lease, string state, Dictionary<string, object> releaseProof = null)
+    {
+        var evidence = new Dictionary<string, object> {
+            { "version", 2 }, { "mutexName", name }, { "token", lease.Token }, { "state", state },
+            { "hostPid", lease.HostPid }, { "hostBirthId", lease.HostBirthId }, { "jobName", lease.JobName },
+            { "launchers", LauncherEvidence(lease) }, { "receiptPath", lease.StatePath }, { "updatedAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) }
+        };
+        if (lease.AdmissionClosed) evidence["admissionClosed"] = true;
+        if (lease.StopExitConfirmed) evidence["stopExitConfirmed"] = true;
+        if (lease.Identity != null) evidence["run"] = lease.Identity;
+        if (releaseProof != null) evidence["releaseProof"] = releaseProof;
+        return evidence;
+    }
+
+    private static Dictionary<string, object> ReleaseProof(string name, Lease lease, string reason)
+    {
+        return new Dictionary<string, object> {
+            { "token", lease.Token }, { "mutexName", name }, { "hostPid", lease.HostPid },
+            { "hostBirthId", lease.HostBirthId }, { "jobName", lease.JobName }, { "run", lease.Identity },
+            { "activeProcesses", 0 }, { "subtreeExitConfirmed", true }, { "reason", reason },
+            { "confirmedAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) },
+        };
+    }
+
+    private static bool WaitForJobEmpty(IntPtr job, int timeoutMs)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (ActiveProcesses(job) != 0)
+        {
+            if (watch.ElapsedMilliseconds >= timeoutMs) return false;
+            Thread.Sleep(20);
+        }
+        return true;
+    }
+
+    private static bool ConfirmRegisteredLaunchersExited(Lease lease, int timeoutMs)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var pair in lease.Launchers)
+        {
+            if (Value(pair.Value, "state") == "finished") continue;
+            if (Value(pair.Value, "state") != "active") return false;
+            IntPtr process;
+            if (!lease.LauncherHandles.TryGetValue(pair.Key, out process) || process == IntPtr.Zero) return false;
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user) ||
+                created.ToString(CultureInfo.InvariantCulture) != Value(pair.Value, "birthId")) return false;
+            int remaining = timeoutMs - (int)watch.ElapsedMilliseconds;
+            if (remaining < 0 || !Exited(process, (uint)remaining)) return false;
+            pair.Value["state"] = "finished";
+            CloseHandle(process); lease.LauncherHandles.Remove(pair.Key);
+        }
+        return true;
+    }
+
+    private static bool RequestMatchesLease(Dictionary<string, object> request, Lease lease)
+    {
+        string requestPath = Value(request, "statePath");
+        string token = Value(request, "token");
+        var identity = request.ContainsKey("identity") ? request["identity"] as Dictionary<string, object> : null;
+        return lease != null && !lease.Quarantined && lease.Token == token &&
+            String.Equals(Path.GetFullPath(requestPath ?? ""), Path.GetFullPath(lease.StatePath), StringComparison.OrdinalIgnoreCase) &&
+            SameRunIdentity(lease.Identity, identity);
+    }
+
+    private static bool WriteReleaseAndUnlock(string name, Lease lease, string reason)
+    {
+        if (lease == null || lease.Quarantined || lease.Job == IntPtr.Zero || ActiveProcesses(lease.Job) != 0) return false;
+        foreach (var launcher in lease.Launchers.Values)
+            if (Value(launcher, "state") != "finished") return false;
+        WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "released", ReleaseProof(name, lease, reason)));
+        lease.Mutex.ReleaseMutex();
+        lease.Mutex.Dispose();
+        CloseHandle(lease.Job);
+        lease.Job = IntPtr.Zero;
+        return true;
+    }
+
+    private static int MergeHost()
+    {
+        var serializer = new JavaScriptSerializer();
+        var leases = new Dictionary<string, Lease>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string line;
+            while ((line = Console.ReadLine()) != null)
+            {
+                object id = null;
+                var reply = new Dictionary<string, object>();
+                try
+                {
+                    var request = serializer.Deserialize<Dictionary<string, object>>(line);
+                    id = request.ContainsKey("id") ? request["id"] : null;
+                    reply["id"] = id;
+                    string operation = Convert.ToString(request["operation"], CultureInfo.InvariantCulture);
+                    string name = Convert.ToString(request["name"], CultureInfo.InvariantCulture);
+                    string token = Convert.ToString(request["token"], CultureInfo.InvariantCulture);
+                    reply["operation"] = operation;
+                    reply["name"] = name;
+                    reply["token"] = token;
+                    string statePath = request.ContainsKey("statePath") ? Convert.ToString(request["statePath"], CultureInfo.InvariantCulture) : null;
+                    string indexPath = request.ContainsKey("indexPath") ? Convert.ToString(request["indexPath"], CultureInfo.InvariantCulture) : statePath;
+                    var identity = request.ContainsKey("identity") ? request["identity"] as Dictionary<string, object> : null;
+                    if (String.IsNullOrEmpty(name) || String.IsNullOrEmpty(token)) throw new InvalidOperationException("Missing mutex identity.");
+                    if (operation == "acquire")
+                    {
+                        if (leases.ContainsKey(name)) { reply["status"] = "busy"; }
+                        else
+                        {
+                            var mutex = new Mutex(false, name);
+                            bool held = false;
+                            bool abandoned = false;
+                            try { held = mutex.WaitOne(0); }
+                            catch (AbandonedMutexException) { held = true; abandoned = true; }
+                            Dictionary<string, object> prior = null;
+                            try { prior = ReadLeaseEvidence(indexPath); }
+                            catch (Exception error)
+                            {
+                                leases.Add(name, new Lease { Mutex = mutex, Token = token, StatePath = statePath, IndexPath = indexPath, HostPid = (int)GetCurrentProcessId(), HostBirthId = CurrentBirthId(), Identity = identity });
+                                reply["status"] = "unconfirmed"; reply["error"] = "merge_host_state_unreadable: " + error.Message;
+                            }
+                            if (!reply.ContainsKey("status"))
+                            {
+                                if (!ValidRunIdentity(identity) || !Path.IsPathRooted(statePath ?? ""))
+                                { mutex.Dispose(); reply["status"] = "error"; reply["error"] = "invalid_merge_run_identity"; }
+                                else if (!held) { mutex.Dispose(); reply["status"] = "busy"; }
+                                else if ((abandoned && prior == null) || (prior != null && !IndexedReceiptMatches(prior, indexPath, name)))
+                                {
+                                    leases.Add(name, new Lease { Mutex = mutex, Token = token, StatePath = statePath, IndexPath = indexPath, HostPid = (int)GetCurrentProcessId(), HostBirthId = CurrentBirthId(), Identity = identity });
+                                    reply["status"] = "unconfirmed"; reply["error"] = abandoned ? "abandoned_mutex_requires_recovery" : "prior_merge_host_receipt_unresolved";
+                                }
+                                else
+                                {
+                                    string jobName = "Local\\AgentMeshMergeJob_" + Guid.NewGuid().ToString("N");
+                                    IntPtr mergeJob = CreateNamedJobObjectW(IntPtr.Zero, jobName);
+                                    Check(mergeJob != IntPtr.Zero, "Create merge Job Object");
+                                    var mergeLimits = new ExtendedLimits { Basic = new BasicLimits { Flags = KillOnClose } };
+                                    Check(SetInformationJobObject(mergeJob, 9, ref mergeLimits, Marshal.SizeOf(typeof(ExtendedLimits))), "Set merge Job Object limits");
+                                    var lease = new Lease { Mutex = mutex, Job = mergeJob, JobName = jobName, Token = token, StatePath = statePath, IndexPath = indexPath, HostPid = (int)GetCurrentProcessId(), HostBirthId = CurrentBirthId(), Identity = identity };
+                                    try
+                                    {
+                                        WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active"));
+                                        leases.Add(name, lease); reply["status"] = "acquired";
+                                        reply["jobName"] = jobName; reply["hostPid"] = lease.HostPid; reply["hostBirthId"] = lease.HostBirthId;
+                                    }
+                                    catch (Exception error)
+                                    {
+                                        leases.Add(name, lease); reply["status"] = "unconfirmed"; reply["error"] = "merge_host_active_receipt_failed: " + error.Message;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (operation == "release")
+                    {
+                        Lease lease;
+                        if (!leases.TryGetValue(name, out lease))
+                        { reply["status"] = "not_acquired"; }
+                        else if (!RequestMatchesLease(request, lease))
+                        { reply["status"] = "error"; reply["error"] = "lease_identity_mismatch"; }
+                        else
+                        {
+                            if (WriteReleaseAndUnlock(name, lease, "matched-release"))
+                            {
+                                leases.Remove(name);
+                                reply["status"] = "released";
+                            }
+                            else
+                            {
+                                var active = lease.Job == IntPtr.Zero ? UInt32.MaxValue : ActiveProcesses(lease.Job);
+                                var unfinished = new List<string>();
+                                foreach (var launcher in lease.Launchers.Values)
+                                    if (Value(launcher, "state") != "finished") unfinished.Add(Value(launcher, "id") ?? "unknown");
+                                reply["status"] = "unconfirmed";
+                                reply["error"] = "merge_job_subtree_not_confirmed_empty: activeProcesses=" + active.ToString(CultureInfo.InvariantCulture) +
+                                    "; unfinishedLaunchers=" + String.Join(",", unfinished.ToArray());
+                            }
+                        }
+                    }
+                    else if (operation == "stop")
+                    {
+                        Lease lease;
+                        if (!leases.TryGetValue(name, out lease) || !RequestMatchesLease(request, lease))
+                        { reply["status"] = "error"; reply["error"] = "lease_identity_mismatch"; }
+                        else if (lease.Quarantined || lease.Job == IntPtr.Zero)
+                        { reply["status"] = "unconfirmed"; reply["error"] = "merge_job_identity_unconfirmed"; }
+                        else
+                        {
+                            // Close admission durably before signaling or taking
+                            // any exit evidence. Every delayed reserve/register
+                            // in this lease is rejected from this point on.
+                            lease.AdmissionClosed = true;
+                            WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active"));
+                            if (ActiveProcesses(lease.Job) != 0 && !TerminateJobObject(lease.Job, 125))
+                                reply["error"] = "merge_job_termination_unconfirmed";
+                            var stopWatch = System.Diagnostics.Stopwatch.StartNew();
+                            if (!reply.ContainsKey("error") && WaitForJobEmpty(lease.Job, 10000) &&
+                                ConfirmRegisteredLaunchersExited(lease, Math.Max(0, 10000 - (int)stopWatch.ElapsedMilliseconds)))
+                            {
+                                lease.StopExitConfirmed = true;
+                                WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active"));
+                                reply["status"] = "stopped"; reply["activeProcesses"] = 0; reply["subtreeExitConfirmed"] = true;
+                            }
+                            else
+                            {
+                                reply["status"] = "unconfirmed";
+                                if (!reply.ContainsKey("error")) reply["error"] = "merge_job_subtree_exit_not_confirmed";
+                                reply["activeProcesses"] = lease.Job == IntPtr.Zero ? UInt32.MaxValue : ActiveProcesses(lease.Job);
+                            }
+                        }
+                    }
+                    else if (operation == "reserve")
+                    {
+                        Lease lease;
+                        if (!leases.TryGetValue(name, out lease) || !RequestMatchesLease(request, lease))
+                        { reply["status"] = "error"; reply["error"] = "lease_identity_mismatch"; }
+                        else if (lease.AdmissionClosed)
+                        { reply["status"] = "error"; reply["error"] = "merge_job_admission_closed"; }
+                        else
+                        {
+                            object launcherValue; request.TryGetValue("launcher", out launcherValue);
+                            var launcher = launcherValue as Dictionary<string, object>;
+                            string idValue = Value(launcher, "id"); string prefix = Value(launcher, "prefix"); string jobName = Value(launcher, "jobName");
+                            Guid parsedId;
+                            if (!Guid.TryParse(idValue, out parsedId) || String.IsNullOrWhiteSpace(prefix) || !Path.IsPathRooted(prefix) ||
+                                Path.GetFileName(prefix) != "bridge-job-" + idValue || jobName != lease.JobName || lease.Launchers.ContainsKey(idValue))
+                            { reply["status"] = "error"; reply["error"] = "invalid_launcher_reservation"; }
+                            else
+                            {
+                                launcher["state"] = "reserved"; lease.Launchers[idValue] = launcher;
+                                        WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active")); reply["status"] = "reserved";
+                            }
+                        }
+                    }
+                    else if (operation == "register")
+                    {
+                        Lease lease;
+                        if (!leases.TryGetValue(name, out lease) || !RequestMatchesLease(request, lease))
+                        { reply["status"] = "error"; reply["error"] = "lease_identity_mismatch"; }
+                        else if (lease.AdmissionClosed)
+                        { reply["status"] = "error"; reply["error"] = "merge_job_admission_closed"; }
+                        else
+                        {
+                            object launcherValue;
+                            request.TryGetValue("launcher", out launcherValue);
+                            var launcher = launcherValue as Dictionary<string, object>;
+                            int launcherPid;
+                            string launcherId = Value(launcher, "id");
+                            Dictionary<string, object> reserved;
+                            if (launcher == null || !lease.Launchers.TryGetValue(launcherId ?? "", out reserved) || Value(reserved, "state") != "reserved" ||
+                                Value(reserved, "prefix") != Value(launcher, "prefix") ||
+                                !Int32.TryParse(Value(launcher, "pid"), out launcherPid) || launcherPid <= 0 || String.IsNullOrWhiteSpace(Value(launcher, "birthId")) ||
+                                Value(launcher, "jobName") != lease.JobName || String.IsNullOrWhiteSpace(Value(launcher, "prefix")) || !Path.IsPathRooted(Value(launcher, "prefix")))
+                            { reply["status"] = "error"; reply["error"] = "invalid_launcher_identity"; }
+                            else
+                            {
+                                IntPtr process = OpenProcess(0x1000 | ProcessSynchronize, false, (uint)launcherPid);
+                                bool keepProcessHandle = false;
+                                try
+                                {
+                                    long created, exited, kernel, user; bool inJob = false;
+                                    if (process == IntPtr.Zero || !GetProcessTimes(process, out created, out exited, out kernel, out user) ||
+                                        created.ToString(CultureInfo.InvariantCulture) != Value(launcher, "birthId") || !IsProcessInJob(process, lease.Job, out inJob) || !inJob)
+                                    { reply["status"] = "unconfirmed"; reply["error"] = "launcher_job_binding_unconfirmed"; }
+                                    else
+                                    {
+                                        launcher["state"] = "active"; lease.Launchers[launcherId] = launcher;
+                                        lease.LauncherHandles[launcherId] = process; keepProcessHandle = true;
+                                        WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active"));
+                                        reply["status"] = "registered";
+                                    }
+                                }
+                                finally { if (process != IntPtr.Zero && !keepProcessHandle) CloseHandle(process); }
+                            }
+                        }
+                    }
+                    else if (operation == "finish")
+                    {
+                        Lease lease;
+                        if (!leases.TryGetValue(name, out lease) || !RequestMatchesLease(request, lease))
+                        { reply["status"] = "error"; reply["error"] = "lease_identity_mismatch"; }
+                        else
+                        {
+                            object launcherValue; request.TryGetValue("launcher", out launcherValue);
+                            var launcher = launcherValue as Dictionary<string, object>;
+                            string launcherId = Value(launcher, "id"); Dictionary<string, object> registered;
+                            int launcherPid;
+                            if (launcher == null || !lease.Launchers.TryGetValue(launcherId ?? "", out registered) || Value(registered, "state") != "active" ||
+                                Value(registered, "pid") != Value(launcher, "pid") || Value(registered, "birthId") != Value(launcher, "birthId") ||
+                                !Int32.TryParse(Value(launcher, "pid"), out launcherPid))
+                            { reply["status"] = "error"; reply["error"] = "launcher_finish_identity_mismatch"; }
+                            else
+                            {
+                                IntPtr process;
+                                if (!lease.LauncherHandles.TryGetValue(launcherId ?? "", out process))
+                                { reply["status"] = "unconfirmed"; reply["error"] = "launcher_process_handle_missing"; }
+                                else
+                                {
+                                    long created, exited, kernel, user;
+                                    if (!GetProcessTimes(process, out created, out exited, out kernel, out user) ||
+                                        created.ToString(CultureInfo.InvariantCulture) != Value(launcher, "birthId") || !Exited(process, 0))
+                                    { reply["status"] = "unconfirmed"; reply["error"] = "launcher_exit_unconfirmed"; }
+                                    else
+                                    {
+                                        registered["state"] = "finished"; lease.Launchers[launcherId] = registered;
+                                        WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active"));
+                                        CloseHandle(process); lease.LauncherHandles.Remove(launcherId); reply["status"] = "finished";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (operation == "ping") reply["status"] = "ready";
+                    else throw new InvalidOperationException("Unknown merge host operation.");
+                }
+                catch (Exception error)
+                {
+                    reply["id"] = id; reply["status"] = "error"; reply["error"] = error.Message;
+                }
+                Console.WriteLine(serializer.Serialize(reply));
+                Console.Out.Flush();
+            }
+            foreach (var pair in leases)
+            {
+                var lease = pair.Value;
+                try
+                {
+                    if (lease.Job != IntPtr.Zero)
+                    {
+                        if (ActiveProcesses(lease.Job) != 0) TerminateJobObject(lease.Job, 125);
+                        if (WaitForJobEmpty(lease.Job, 10000) && ConfirmRegisteredLaunchersExited(lease, 10000)) {
+                            WriteLeaseEvidence(lease, LeaseEvidence(pair.Key, lease, "active"));
+                            WriteReleaseAndUnlock(pair.Key, lease, "stdio-eof");
+                        }
+                    }
+                }
+                catch (Exception) { lease.Quarantined = true; }
+            }
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine("Bridge Windows merge host: " + error.Message);
+            return 125;
+        }
+        finally
+        {
+            foreach (var lease in leases.Values)
+            {
+                try { lease.Mutex.Dispose(); } catch (Exception) { }
+                try { if (lease.Job != IntPtr.Zero) CloseHandle(lease.Job); } catch (Exception) { }
+                foreach (var process in lease.LauncherHandles.Values) try { CloseHandle(process); } catch (Exception) { }
+            }
         }
     }
 }

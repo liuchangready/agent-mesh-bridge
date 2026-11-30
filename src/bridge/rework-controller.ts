@@ -33,6 +33,10 @@ import { ExecutionController } from './execution-controller';
 import { requireV2ExecutionEligibility } from './execution-gate';
 import { reviewDependencyIssue } from './review-wake';
 
+function hasPendingLandingRecovery(thread?: DelegationThread): boolean {
+  return Boolean(thread?.worktree?.integration?.landingRecoveryPending || thread?.worktree?.integration?.stashRecoveryPending);
+}
+
 export class ReworkController {
   private taskStore: TaskStore;
   private callbackManager: CallbackManager;
@@ -125,7 +129,7 @@ export class ReworkController {
       throw new Error(`Cannot request rework: task ${params.threadId} is paused; resume it first.`);
     }
     if ((thread.status === 'failed' && thread.failure?.stage === 'merge') || thread.status === 'wait_decision' || thread.status === 'merging' || (thread.status === 'queued' && thread.queuePhase === 'merge')) throw new Error(`Cannot request rework while task is ${thread.status}.`);
-    if (thread.worktree?.integration?.stashRecoveryPending) throw new Error(`Cannot request rework while stash metadata recovery is pending.`);
+    if (hasPendingLandingRecovery(thread)) throw new Error(`Cannot request rework while the landed merge transaction is pending recovery.`);
     this.assertDedicatedReviewerReady(thread, 'request rework');
     assertCanExecute(params.targetAgent || thread.targetAgent, 'receive rework');
     if (
@@ -541,7 +545,7 @@ export class ReworkController {
     }
     this.assertDedicatedReviewerReady(thread, 'approve task');
     if ((thread.status === 'failed' && thread.failure?.stage === 'merge') || thread.status === 'wait_decision' || thread.status === 'merging' || (thread.status === 'queued' && thread.queuePhase === 'merge')) throw new Error(`Cannot approve while task is ${thread.status}.`);
-    if (thread.worktree?.integration?.stashRecoveryPending) throw new Error('Cannot approve while stash metadata recovery is pending.');
+    if (hasPendingLandingRecovery(thread)) throw new Error('Cannot approve while the landed merge transaction is pending recovery.');
 
     const nowIso = new Date().toISOString();
     let status: ApproveResult['status'] = 'COMPLETED';
@@ -684,6 +688,7 @@ export class ReworkController {
             ) {
               throw new Error(`Cannot approve task while task is ${t.status}`);
             }
+            if (hasPendingLandingRecovery(t)) throw new Error('Cannot approve while the landed merge transaction is pending recovery.');
             if (t.currentRound !== originalReviewRound && (!approvalRound || t.currentRound !== approvalRound.round)) {
               throw new Error(
                 `Cannot approve task: task round advanced concurrently (expected round ${originalReviewRound}, found ${t.currentRound})`,
@@ -773,7 +778,7 @@ export class ReworkController {
     const current = this.taskStore.getTask(threadId);
     if (current) assertDedicatedTask(current);
     if (!current || current.status !== 'reviewing' || !question?.trim()) throw new Error('An active review and a non-empty question are required.');
-    if (current.worktree?.integration?.stashRecoveryPending) throw new Error('Cannot request a merge decision while stash metadata recovery is pending.');
+    if (hasPendingLandingRecovery(current)) throw new Error('Cannot request a merge decision while the landed merge transaction is pending recovery.');
     requireV2ExecutionEligibility(current, 'request a merge decision for this task');
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; merge decision was not recorded.');
@@ -832,7 +837,7 @@ export class ReworkController {
     if (!thread || !isMergeReview(thread) || !worktree?.approvedCommit || !worktree.mergeResolutionPath || !worktree.integration?.targetOldCommit) {
       throw new Error('No approved merge resolution workspace is awaiting submission.');
     }
-    if (worktree.integration.stashRecoveryPending) throw new Error('Cannot submit a merge resolution while stash metadata recovery is pending.');
+    if (hasPendingLandingRecovery(thread)) throw new Error('Cannot submit a merge resolution while the landed merge transaction is pending recovery.');
     if ((worktree.mergeResolutionSourceCommit || worktree.integration.sourceCommit) !== worktree.approvedCommit) {
       throw new Error('The resolution workspace belongs to a different approved candidate.');
     }
@@ -858,7 +863,7 @@ export class ReworkController {
       if (fresh.execution?.version !== 2 || fresh.execution.phase !== 'review' || fresh.execution.next ||
           !run || run.id !== execution.run?.id || run.role !== 'reviewer' ||
           !['starting', 'active'].includes(run.state) || run.unconfirmed ||
-          fresh.cleanup || fresh.worktree?.integration?.stashRecoveryPending || !isMergeReview(fresh)) {
+          fresh.cleanup || hasPendingLandingRecovery(fresh) || !isMergeReview(fresh)) {
         throw new Error('The current reviewer run can no longer submit this merge resolution.');
       }
       fresh.worktree!.mergeResolutionSubmitted = true;

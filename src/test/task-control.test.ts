@@ -25,6 +25,8 @@ import { MeshFileLock } from '../bridge/merge-coordinator';
 import { inspectShutdownPreflight, loadShutdownPreflightSnapshot } from '../bridge/shutdown-preflight';
 import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
 import { getProcessBirthId } from '../bridge/platform';
+import { resolveGitRepository, createTaskWorktree } from '../bridge/git-worktree';
+import { initRepo } from './git-worktree-fixture';
 
 function makeThread(overrides: Partial<DelegationThread> = {}): DelegationThread {
   return {
@@ -247,6 +249,89 @@ describe('TaskControlService - pause/delete reasons', () => {
     assert.ok(records().some((record) => record.cleanupManifest?.stage === 'complete'), 'complete state must also be minimal');
     await control.deleteTask(threadId, 'repeat', 'user');
     for (const record of records()) for (const marker of markers) assert.equal(JSON.stringify(record).includes(marker), false);
+  });
+
+  test('a tombstone preserves an interrupted native stash publication by transaction identity', async () => {
+    const threadId = 'thread_control_stash_publication_tombstone';
+    taskStore.upsertTask(makeThread({ threadId, status: 'completed', execution: {
+      version: 2, revision: 1, operationId: 'op_stash_publication_tombstone', phase: 'merge', round: 1,
+      generation: 4, attempt: 1, autoRetriesUsed: 0,
+      budget: { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 2 },
+    } }));
+    const transactionPath = path.join(tempDir, 'merge-transactions', `${threadId}.json`);
+    fs.mkdirSync(path.dirname(transactionPath), { recursive: true });
+    fs.writeFileSync(transactionPath, JSON.stringify({
+      threadId, phase: 'stash_reflog_published', stashCleanupPending: true,
+      stashToken: 'mesh-landing-test-token', stashSha: 'a'.repeat(40), stashCleanup: { beforeLog: 'YQ==', afterLog: 'Yg==' },
+      executionIdentity: { runId: 'run_stash_publication', operationId: 'op_stash_publication_tombstone', generation: 4, round: 1 },
+    }));
+
+    const result = await new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir)
+      .deleteTask(threadId, 'remove task with interrupted stash publication', 'user', true);
+    assert.equal(result.status, 'DELETED');
+    assert.match(result.message, /stash_reflog_published.*pending for stash recovery/i);
+    const latest = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/)
+      .map((line) => JSON.parse(line)).filter((record) => record.threadId === threadId).at(-1);
+    assert.equal(latest.cleanupManifest?.stashRecoveryPending, true);
+    assert.equal(latest.cleanupManifest?.retainResources, true);
+    assert.match(latest.cleanupManifest?.stashRecoveryReason || '', /stash_reflog_published/);
+    assert.equal(fs.existsSync(transactionPath), true, 'the immutable transaction evidence remains available for recovery');
+  });
+
+  test('Windows tombstone Git cleanup retains worktree for an unresolved native receipt and proceeds only on the exact run proof', { skip: process.platform !== 'win32' }, async () => {
+    const threadId = 'thread_control_native_cleanup';
+    const repo = path.join(tempDir, 'native-cleanup-repo');
+    initRepo(repo);
+    const target = resolveGitRepository(repo, tempDir);
+    const artifactDir = path.join(tempDir, 'tasks', threadId);
+    fs.mkdirSync(path.join(artifactDir, 'worker_log'), { recursive: true });
+    const worktree = createTaskWorktree(target, threadId, tempDir, artifactDir);
+    worktree.integration = { phase: 'no_changes', updatedAt: new Date().toISOString() };
+    const thread = makeThread({ threadId, status: 'completed', artifactDir, artifactRoot: path.dirname(artifactDir), worktree, execution: {
+      version: 2, revision: 1, operationId: 'op_native_cleanup', phase: 'merge', round: 1, generation: 4,
+      attempt: 1, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 2 },
+    } });
+    const storageLock = new MeshFileLock(path.join(tempDir, 'merge.lock'));
+    const identity = { threadId, runId: 'run_native_cleanup', operationId: 'op_native_cleanup', generation: 4,
+      deliveryTarget: worktree.deliveryTarget! };
+    const release = await storageLock.acquire(undefined, undefined, 2_000, true, true, identity);
+    assert.ok(release);
+    const lease = storageLock.getNativeJobLease();
+    assert.ok(lease);
+    assert.equal(await storageLock.releaseAndConfirm(release), true);
+    const native = { mutexName: lease.mutexName, token: lease.token, statePath: lease.statePath, jobName: lease.jobName,
+      hostPid: lease.hostPid, hostBirthId: lease.hostBirthId, identity };
+    const tombstone = {
+      threadId, cleanupToken: 'delete-native-cleanup', reason: 'test native merge cleanup proof',
+      cleanupManifest: {
+        token: 'delete-native-cleanup', stage: 'pending', retainResources: true,
+        execution: { version: 2, operationId: identity.operationId, generation: identity.generation,
+          run: { id: identity.runId, state: 'stopping', step: 'executing', owner: { pid: 1_999_999_991, birthId: 'old-owner-birth' },
+            child: { pid: 1_999_999_992, birthId: 'old-child-birth' }, spawnIntentAt: new Date().toISOString(), subtrees: [],
+            mergeLockHelper: { pid: lease.hostPid, birthId: lease.hostBirthId, channelPath: lease.statePath, native } } },
+        thread,
+      },
+    };
+    taskStore.appendTombstone(tombstone);
+    const receiptPath = `${lease.statePath}`;
+    const validReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+    fs.writeFileSync(receiptPath, JSON.stringify({ ...validReceipt,
+      releaseProof: { ...validReceipt.releaseProof, run: { ...validReceipt.run, runId: 'stale-run' } } }));
+    const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir);
+    const blocked = await control.deleteTask(threadId, 'retry cleanup', 'user');
+    assert.equal(blocked.status, 'DELETED');
+    assert.equal(fs.existsSync(worktree.path), true, 'a mismatched prior release receipt retains the task worktree');
+    const blockedRecord = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+      .filter((entry: any) => entry.threadId === threadId).at(-1);
+    assert.equal(blockedRecord.cleanupManifest.retainResources, true);
+
+    fs.writeFileSync(receiptPath, JSON.stringify(validReceipt));
+    const advanced = await control.deleteTask(threadId, 'retry cleanup with matching proof', 'user');
+    assert.equal(advanced.status, 'DELETED');
+    assert.equal(fs.existsSync(worktree.path), false, `the exact host/Job/run receipt allows protected Git cleanup to proceed: ${advanced.message}`);
+    const completed = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+      .filter((entry: any) => entry.threadId === threadId).at(-1);
+    assert.equal(completed.cleanupManifest.stage, 'complete');
   });
 
   test('ledger_written transaction proves fixed-ref integration and permits exact worktree cleanup', async () => {
