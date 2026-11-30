@@ -363,12 +363,6 @@
           "default": 120,
           "description": "Maximum execution timeout in minutes for a single task round before terminating (default: 120 mins / 2 hours)."
         },
-        "agentMeshBridge.reviewStallTimeoutMinutes": {
-          "type": "number",
-          "default": 10,
-          "minimum": 1,
-          "markdownDescription": "How long a task may stay in `reviewing` with **no live reviewer process** before the bridge treats the review as stalled: it records the failure (so the task shows \"检视卡住\" and exposes **Re-Review**) and schedules an automatic re-wake. Raise this if your reviewer's test runs routinely take longer than 10 minutes. When the automatic retry budget is exhausted, or the review is parked on a dependency the bridge cannot observe, the task becomes the terminal `failed` status with review stage (which releases its queue slot) with the concrete reason shown in the task tree and detail panel."
-        },
         "agentMeshBridge.antigravityPath": {
           "type": "string",
           "default": "",

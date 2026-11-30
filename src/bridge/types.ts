@@ -836,8 +836,8 @@ export interface ReviewBlockInfo {
  * request_rework / retry / approve all re-open it.
  */
 export interface ReviewFailure {
-  /** `retries_exhausted`: the wake retry budget ran out. */
-  kind: 'retries_exhausted' | 'unresolvable_park';
+  /** `retries_exhausted`: the transient review retry budget ran out. */
+  kind: 'retries_exhausted' | 'unresolvable_park' | 'owner_exited';
   /** Human-readable cause, shown in the task tree and detail panel. */
   reason: string;
   at: string;

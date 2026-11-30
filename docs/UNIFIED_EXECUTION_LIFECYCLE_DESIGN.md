@@ -32,7 +32,7 @@
 
 - [执行登记](../src/bridge/task-execution-registry.ts)与[任务角色锁](../src/bridge/task-role-lock.ts)。
 - [开发执行器](../src/bridge/autonomous-runner.ts)与[Supervisor](../src/bridge/task-supervisor.ts)。
-- [Reviewer 唤醒](../src/bridge/callback-manager.ts)、[唤醒策略](../src/bridge/review-wake.ts)与[唤醒调度](../src/bridge/review-wake-scheduler.ts)。
+- [Reviewer 唤醒](../src/bridge/callback-manager.ts)、[唤醒策略](../src/bridge/review-wake.ts)与[执行控制器](../src/bridge/execution-controller.ts)。
 - [Reviewer 初始化](../src/bridge/reviewer-bootstrap.ts)、[合入协调](../src/bridge/merge-coordinator.ts)与[合并预算](../src/bridge/merge-recovery.ts)。
 
 收敛后，适配器保留业务能力，停止拥有独立的重试循环、静默杀进程逻辑或过期回收规则。控制器不是新的通用工作流框架，只封装现有任务的启动、观察、停止、结果提交和下一次调度。
@@ -323,7 +323,7 @@ type NextAction =
 | task-supervisor.ts 与 queue-drainer.ts | 扫描解除阻塞或到期的三个阶段候选，与即时交接共用控制器启动入口 |
 | autonomous-runner.ts | 提供单次 CLI 执行和 assessment，外层 bridge maxRetries 设为 0；取消独立 watchdog |
 | callback-manager.ts 与 reviewer-bootstrap.ts | 保留原生命令、会话识别与交接，接入 review 适配器，删除独立启动重试 |
-| review-wake.ts 与 review-wake-scheduler.ts | 配额识别并入分类器，到期唤醒并入统一队列；删除重复看门狗及预算 |
+| v2 审阅调度 | 配额、重试、崩溃退出与依赖等待由 ExecutionController 和 queue.notBefore 管理；旧 ReviewWakeScheduler 已删除，reviewWake 仅供历史读取 |
 | merge-coordinator.ts 与 merge-recovery.ts | 保留 Git 事务与全局锁，暴露有边界的单次合入；删除 fingerprint 控制预算 |
 | rework-controller.ts 与 task-control.ts | 工具入口转为控制器动作，暂停、恢复、retry 和决定共用转换契约 |
 | native-session-compactor.ts | 沿用角色、session 和预算，不产生额外未经登记的业务执行 |

@@ -1823,6 +1823,7 @@ export class AutonomousRunner {
       // scanning raw stdout killed those rounds as if the provider had refused.
       // stderr stays free-text: that is where the CLI reports its own failures.
       let rateLimitSignal: string | undefined;
+      let rateLimitErrorText: string | undefined;
       let stdoutPartialLine = '';
       let sessionPartialLine = '';
       let observedSessionId: string | undefined;
@@ -1853,6 +1854,7 @@ export class AutonomousRunner {
           if (!line.trim()) continue;
           const hit = onLine(line);
           if (hit) {
+            rateLimitErrorText = line;
             abortOnRateLimit(hit);
             break;
           }
@@ -1964,6 +1966,7 @@ export class AutonomousRunner {
         // recognised; the process is gone, so record it instead of aborting.
         if (!rateLimitSignal && stdoutPartialLine) {
           rateLimitSignal = detectStructuredRateLimitSignal(stdoutPartialLine) ?? rateLimitSignal;
+          if (rateLimitSignal) rateLimitErrorText = stdoutPartialLine;
         }
         const cancellation = takeCancellation();
         const durationMs = Date.now() - startTime;
@@ -2075,11 +2078,12 @@ export class AutonomousRunner {
             this.detector.getRateLimitTracker().clearExhaustion(options.agent);
           }
         } else if (!interruption) {
-          // 2. Only on process failure/error do we inspect for quota or rate limit exhaustion.
-          // Prioritize stderrData and error, falling back to stdoutData only on non-zero exit code.
-          const errorContext = `${stderrData}\n${error || ''}\n${stdoutData}`;
-          if (this.isRateLimitOrQuotaError(errorContext)) {
-            const errorSnippet = (stderrData.trim() || error || stdoutData.trim()).slice(0, 500);
+          // 2. Only inspect trusted provider channels: stderr/error and stdout
+          // lines already recognized as structured provider error envelopes.
+          // Assistant/tool transcript text can quote tests containing "HTTP 429".
+          const errorContext = `${stderrData}\n${error || ''}`;
+          if (this.isRateLimitOrQuotaError(errorContext) || rateLimitSignal) {
+            const errorSnippet = (stderrData.trim() || error || rateLimitErrorText || rateLimitSignal || '').slice(0, 500);
             this.detector.getRateLimitTracker().recordExhaustion(options.agent, errorSnippet);
           }
         }
