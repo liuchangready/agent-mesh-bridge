@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import type { DelegationThread } from '../bridge/types';
+import { listPendingModelApprovals, submitModelApprovalDecision, type ModelApprovalRequest } from '../bridge/model-approval';
 import { MockMcpClient, MockScenario } from './fixtures/mock-agent-protocol';
 import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
 
@@ -64,6 +65,19 @@ async function waitForEvent(root: string, kind: string, predicate: (entry: any) 
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   throw new Error(`Timed out waiting for ${kind}; evidence=${root}`);
+}
+
+async function waitForModelApprovalRequest(storage: string): Promise<ModelApprovalRequest> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const pending = listPendingModelApprovals(storage);
+    if (pending.length) {
+      assert.equal(pending.length, 1, 'Only the explicit model switch should require approval');
+      return pending[0];
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for a model approval request; storage=${storage}`);
 }
 
 async function fixture(t: TestContext, scenario: MockScenario, delayResident = false) {
@@ -189,7 +203,7 @@ async function fixture(t: TestContext, scenario: MockScenario, delayResident = f
   state.threadId = dispatch.threadId;
   assert.equal(dispatch.nextAction, 'END_TURN_AND_WAIT_FOR_CALLBACK');
   assert.equal(dispatch.status, 'QUEUED');
-  return { root, repo, base, client, resident, residentPid: resident.child.pid, residentGate, threadId: state.threadId!,
+  return { root, repo, base, storage, client, resident, residentPid: resident.child.pid, residentGate, threadId: state.threadId!,
     closeSubmitter: async () => { await client.close(); clientClosed = true; },
     finish: () => { state.passed = true; } };
 }
@@ -391,6 +405,82 @@ test('mock v2 pause/resume: same task, sessions and delivery through all four ph
   assert.equal(git(f.repo, 'status', '--porcelain'), '');
   f.finish();
 });
+
+for (const switchTool of ['retarget_task', 'resume_task'] as const) {
+  test(`mock v2 ${switchTool}: approved model switch resumes the original developer session`, { timeout: 180_000 }, async t => {
+    const f = await fixture(t, { rounds: 2, pauseAt: { develop: 2 } });
+    const gate = await waitForEvent(f.root, 'agent.pause-ready', entry =>
+      entry.threadId === f.threadId && entry.role === 'worker' && entry.round === 2);
+    const model = 'mock-worker-alternate';
+    const override = { threadId: f.threadId, model, modelRequestedByUser: true };
+
+    await assert.rejects(f.client.tool('retarget_task', override), /Pause the task first/i);
+    assert.deepEqual(listPendingModelApprovals(f.storage), []);
+    await f.client.tool('pause_task', { threadId: f.threadId, reason: 'Switch the developer model' });
+    const paused = await waitForTask(f.root, f.threadId, task => task.status === 'paused' && !task.execution?.run, 60_000);
+    assert.ok(paused.receiverSessionCaptured && paused.receiverSessionId);
+    await waitForEvent(f.root, 'process.close', entry => entry.launchId === gate.launchId);
+
+    const switchRequest = f.client.tool(switchTool, override);
+    const [result, approval] = await Promise.all([
+      switchRequest,
+      (async () => {
+        const request = await waitForModelApprovalRequest(f.storage);
+        // Stand in for the dialog using the real cross-process approval channel.
+        assert.equal(request.targetAgent, 'codex');
+        assert.equal(request.defaultModel, 'mock-worker');
+        assert.equal(request.requestedModel, model);
+        const beforeApproval = await waitForTask(f.root, f.threadId, () => true);
+        assert.equal(beforeApproval.status, 'paused');
+        assert.equal(beforeApproval.targetModel, 'mock-worker');
+        assert.equal(beforeApproval.execution?.run, undefined);
+        assert.ok(submitModelApprovalDecision({ id: request.id, status: 'approved', by: 'user', at: new Date().toISOString() }, f.storage));
+        return request;
+      })(),
+    ]);
+    assert.equal(result.threadId, f.threadId);
+    if (switchTool === 'retarget_task') {
+      assert.equal(result.status, 'RETARGETED');
+      assert.equal(result.sessionReset, false);
+      const switched = await waitForTask(f.root, f.threadId, task => task.targetModel === model, 30_000);
+      assert.equal(switched.status, 'paused');
+      assert.equal(switched.execution?.run, undefined);
+      await f.client.tool('resume_task', { threadId: f.threadId });
+    }
+
+    const completed = await waitForTask(f.root, f.threadId, task =>
+      task.status === 'completed' && task.worktree?.integration?.phase === 'merged' && !task.execution?.run, 90_000);
+    assert.equal(completed.receiverSessionId, paused.receiverSessionId);
+    assert.equal(completed.reviewerSessionId, paused.reviewerSessionId);
+    assert.equal(completed.worktree?.path, paused.worktree?.path);
+    assert.equal(completed.targetAgent, 'codex');
+    assert.equal(completed.targetModel, model);
+    assert.equal(completed.modelApproval?.id, approval.id);
+    assert.equal(completed.modelApproval?.status, 'approved');
+    assert.deepEqual(completed.retargets?.map(({ fromModel, toModel, sessionReset }) => ({ fromModel, toModel, sessionReset })), [
+      { fromModel: 'mock-worker', toModel: model, sessionReset: false },
+    ]);
+    const rounds = completed.rounds.filter(round => round.type !== 'approval');
+    assert.deepEqual(rounds.map(round => [round.round, round.executorModel]), [[1, 'mock-worker'], [2, model]]);
+
+    const agents = trace(f.root).filter(entry => entry.kind === 'agent.start' && entry.threadId === f.threadId);
+    const workers = agents.filter(entry => entry.role === 'worker');
+    assert.deepEqual(workers.map(entry => [entry.round, entry.resume, entry.model]), [
+      [1, false, 'model="mock-worker"'],
+      [2, true, 'model="mock-worker"'],
+      [2, true, `model="${model}"`],
+    ]);
+    assert.ok(workers.every(entry => entry.sessionId === paused.receiverSessionId));
+    assert.equal(workers[1].runId, gate.runId);
+    assert.notEqual(workers[2].runId, gate.runId);
+    const reviewers = agents.filter(entry => entry.role === 'reviewer');
+    assert.equal(reviewers.length, 2);
+    assert.ok(reviewers.every(entry => entry.model === 'model="mock-reviewer"'));
+    assert.equal(completed.worktree?.validation?.result, 'passed');
+    assert.equal(fs.readFileSync(path.join(f.repo, 'result.txt'), 'utf8'), 'round 2\n');
+    f.finish();
+  });
+}
 
 for (const fault of ['empty-worker', 'nonzero-worker', 'no-verdict', 'bad-bootstrap-token'] as const) {
   test(`mock agents fail closed: ${fault}`, { timeout: 180_000 }, async t => {

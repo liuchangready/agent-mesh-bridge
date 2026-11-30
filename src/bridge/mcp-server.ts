@@ -1508,20 +1508,16 @@ export class MCPServer {
       }
 
       case 'resume_task': {
-        const thread = this.taskStore.getTask(args.threadId);
-        if (thread?.execution && ExecutionController.getInstance()) {
-          const resumed = await ExecutionController.getInstance()!.resumeOperation(args.threadId);
-          return {
-            threadId: args.threadId,
-            status: resumed.status,
-            message: `Task ${args.threadId} resumed (${resumed.status}).`,
-          };
-        }
-        return this.reworkController.resumePausedTask(args.threadId, {
+        const resumed = await this.reworkController.resumeTask(args.threadId, {
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
         });
+        return {
+          threadId: args.threadId,
+          status: resumed.status,
+          message: `Task ${args.threadId} resumed (${resumed.status}).`,
+        };
       }
 
       case 'retarget_task': {

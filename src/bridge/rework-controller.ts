@@ -374,26 +374,28 @@ export class ReworkController {
     return round;
   }
   /**
-   * Resume a paused round in place. The original prompt and native session are
-   * preserved; the interruption reason stays in history, and the current
-   * interruption marker is cleared.
-   *
-   * `overrides` may resume the task on another agent/model (fresh session) — e.g.
-   * pause a task whose model is rate-limited, switch, then resume.
+   * Apply an approved executor override before resuming the existing operation.
+   * A model-only switch keeps the native session.
    */
-  public async resumePausedTask(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationRound> {
+  public async resumeTask(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationThread> {
     this.assertExecutionAdmission('resume this task');
     const thread = this.taskStore.getTask(threadId);
     requireV2ExecutionEligibility(thread, 'resume this task');
-    if (this.retargetService.hasOverride(overrides)) {
-      await this.applyExecutorOverride(threadId, overrides, 'resume_task: executor switch');
-    }
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; resume was not started.');
-    await controller.resumeOperation(threadId);
-    const updated = this.taskStore.getTask(threadId);
-    const roundNumber = updated?.execution?.round;
-    const round = updated?.rounds.find((entry) => entry.round === roundNumber && entry.type !== 'approval');
+    if (this.retargetService.hasOverride(overrides)) {
+      if (thread.status !== 'paused' && thread.status !== 'queued') {
+        throw new Error(`Cannot resume task ${threadId}: state ${thread.status} is not resumable`);
+      }
+      await this.applyExecutorOverride(threadId, overrides, 'resume_task: executor switch');
+    }
+    return controller.resumeOperation(threadId);
+  }
+
+  public async resumePausedTask(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationRound> {
+    const updated = await this.resumeTask(threadId, overrides);
+    const roundNumber = updated.execution?.round;
+    const round = updated.rounds.find((entry) => entry.round === roundNumber && entry.type !== 'approval');
     if (!round) throw new Error(`Resume was accepted but round ${roundNumber ?? 'unknown'} is missing.`);
     return round;
   }
