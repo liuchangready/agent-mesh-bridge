@@ -507,11 +507,27 @@ export async function getProcessBirthIdAsync(pid: number): Promise<string | unde
   return (await getProcessBirthIds([pid])).get(pid);
 }
 
-export type ProcessProbeProvider = (pid: number, expectedBirthId?: string) => 'alive' | 'exited' | 'unknown';
+type ProcessProbeResult = 'alive' | 'exited' | 'unknown';
+export type ProcessProbeProvider = (pid: number, expectedBirthId?: string) => ProcessProbeResult;
 let customProbeProvider: ProcessProbeProvider | undefined;
 
 export function setProcessProbeProvider(provider: ProcessProbeProvider | undefined): void {
   customProbeProvider = provider;
+}
+
+function probeProcessPresence(pid: number): ProcessProbeResult {
+  try {
+    process.kill(pid, 0);
+    return 'alive';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ESRCH' ? 'exited' : 'unknown';
+  }
+}
+
+function compareProcessBirthId(pid: number, expectedBirthId: string, actualBirthId?: string): ProcessProbeResult {
+  if (actualBirthId) return actualBirthId === expectedBirthId ? 'alive' : 'exited';
+  // The process may exit before the OS creation-time query finishes.
+  return probeProcessPresence(pid) === 'exited' ? 'exited' : 'unknown';
 }
 
 /**
@@ -522,39 +538,28 @@ export function setProcessProbeProvider(provider: ProcessProbeProvider | undefin
 export function probeProcessIdentity(
   pid: number,
   expectedBirthId?: string,
-): 'alive' | 'exited' | 'unknown' {
+): ProcessProbeResult {
   if (!pid || pid <= 0) return 'exited';
+  if (!Number.isSafeInteger(pid)) return 'unknown';
   if (customProbeProvider) {
     return customProbeProvider(pid, expectedBirthId);
   }
-  try {
-    process.kill(pid, 0);
-  } catch (err: any) {
-    if (err?.code === 'EPERM') return 'unknown';
-    return 'exited';
-  }
 
-  if (!expectedBirthId) {
-    return 'alive';
-  }
-
-  const actualBirthId = getProcessBirthId(pid);
-  if (!actualBirthId) {
-    return 'unknown';
-  }
-  return actualBirthId === expectedBirthId ? 'alive' : 'exited';
+  const presence = probeProcessPresence(pid);
+  if (!expectedBirthId || presence === 'exited' || (!IS_WINDOWS && presence === 'unknown')) return presence;
+  // Windows can allow creation-time queries when signal-zero access is denied.
+  return compareProcessBirthId(pid, expectedBirthId, getProcessBirthId(pid));
 }
 
 export async function probeProcessIdentityAsync(
   pid: number,
   expectedBirthId: string,
-): Promise<'alive' | 'exited' | 'unknown'> {
+): Promise<ProcessProbeResult> {
   if (!IS_WINDOWS || customProbeProvider || customBirthIdProvider) return probeProcessIdentity(pid, expectedBirthId);
   const observed = probeProcessIdentity(pid);
-  if (observed !== 'alive') return observed;
+  if (observed === 'exited' || !expectedBirthId) return observed;
   const actual = (await getProcessBirthIds([pid])).get(pid);
-  if (!actual) return probeProcessIdentity(pid) === 'exited' ? 'exited' : 'unknown';
-  return actual === expectedBirthId ? 'alive' : 'exited';
+  return compareProcessBirthId(pid, expectedBirthId, actual);
 }
 
 export type ConfirmProcessTreeExitProvider = (

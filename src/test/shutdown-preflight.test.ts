@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { inspectShutdownPreflight, inspectV2RuntimeActivation, loadShutdownPreflightSnapshot, prepareRuntimePreflightSnapshot } from '../bridge/shutdown-preflight';
 import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
-import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
+import { getProcessBirthId, probeProcessIdentity, setProcessBirthIdProvider } from '../bridge/platform';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 
 const mutableFs = require('node:fs') as typeof fs;
@@ -479,6 +479,48 @@ function runtimeInventory(packageRoot: string, version: string): any {
     ],
   };
 }
+
+test('Windows startup admission rechecks failed process probes without ignoring an unverified old host', { skip: process.platform !== 'win32' }, (t) => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-startup-probe-'));
+  const packageRoot = path.resolve(__dirname, '../..');
+  const inventory = runtimeInventory(packageRoot, cliPackageVersion);
+  const pid = 21920;
+  const birthId = '134399779291972241';
+  inventory.components[0].previousProcesses.push({ pid, birthId, version: cliPackageVersion, path: inventory.components[0].path });
+  fs.mkdirSync(path.join(storage, 'threads'));
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(inventory));
+  const snapshot = loadShutdownPreflightSnapshot(storage);
+  const originalKill = process.kill.bind(process);
+  let signalErrors: Array<string | undefined> = [];
+  let observedBirthId: string | undefined;
+  t.mock.method(process, 'kill', (candidate: number, signal?: NodeJS.Signals | number) => {
+    if (candidate !== pid || signal !== 0) return originalKill(candidate, signal);
+    const code = signalErrors.shift();
+    if (code) throw Object.assign(new Error(code), { code });
+    return true;
+  });
+  setProcessBirthIdProvider(candidate => candidate === pid ? observedBirthId : undefined);
+  try {
+    const cases = [
+      { name: 'exits before creation time can be read', signals: [undefined, 'ESRCH'] },
+      { name: 'PID is reused and signal access is denied', signals: ['EPERM'], observedBirthId: '134400000000000000' },
+      { name: 'same host is alive and signal access is denied', signals: ['EPERM'], observedBirthId: birthId, blocker: 'RUNTIME_OLD_PROCESS_ALIVE' },
+      { name: 'signal access and identity are both unavailable', signals: ['EPERM', 'EPERM'], blocker: 'RUNTIME_PROCESS_IDENTITY_UNVERIFIED' },
+      { name: 'PID is still present and identity cannot be read', signals: [undefined, undefined], blocker: 'RUNTIME_PROCESS_IDENTITY_UNVERIFIED' },
+    ];
+    for (const scenario of cases) {
+      signalErrors = [...scenario.signals];
+      observedBirthId = scenario.observedBirthId;
+      const report = inspectV2RuntimeActivation({ ...snapshot, storageDir: storage, components: inventory.components });
+      assert.deepEqual(report.blockers.map(item => item.code), scenario.blocker ? [scenario.blocker] : [], scenario.name);
+      assert.equal(report.ready, !scenario.blocker, scenario.name);
+    }
+  } finally {
+    setProcessBirthIdProvider(undefined);
+    fs.rmSync(storage, { recursive: true, force: true });
+  }
+});
 
 test('runtime activation admits valid v2 recovery but requires exact component path/version and exited old process evidence', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-runtime-activation-'));
