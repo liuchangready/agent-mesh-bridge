@@ -1697,16 +1697,60 @@ export class ExecutionController {
     this.wakeQueuedTasks();
   }
 
-  private async setQueuedState(threadId: string, phase: ExecutionPhase, reason: 'quota', notBefore?: string): Promise<void> {
+  private async setQueuedState(
+    threadId: string,
+    phase: ExecutionPhase,
+    reason: 'quota',
+    notBefore: string | undefined,
+    outcome: { code: string; reason: string },
+    identity: { runId: string; operationId: string; generation: number; round: number },
+  ): Promise<void> {
     await this.transitionTask(threadId, (task) => {
       const control = task.execution;
       if (control?.version !== 2) return;
+      const expectedStatus: ThreadStatus = phase === 'review' ? 'reviewing' : phase === 'develop' ? 'running' : 'merging';
+      if (task.cleanup || task.status !== expectedStatus || control.phase !== phase ||
+          control.run?.id !== identity.runId || control.run.state === 'stopping' || control.run.unconfirmed ||
+          control.operationId !== identity.operationId || control.generation !== identity.generation ||
+          control.round !== identity.round || control.next ||
+          task.decisions?.some((decision) => decision.sourceRunId === identity.runId)) {
+        throw new Error(`Stale quota queue write rejected for ${threadId}: execution identity or task state changed.`);
+      }
+      if (task.reviewBlocked) {
+        if (this.settleReviewOutcomeForDependency(task, phase, identity, outcome)) return;
+        throw new Error(`Stale quota queue write rejected for ${threadId}: the review park changed.`);
+      }
       control.next = { phase, round: control.round, purpose: control.purpose, sourceRunId: control.run?.id };
       control.phase = phase;
       control.run = undefined;
       control.queue = { reason, notBefore, enteredAt: new Date().toISOString() };
+      control.lastOutcome = { ...outcome, at: new Date().toISOString() };
       task.status = 'queued';
     });
+  }
+
+  /**
+   * The phase callback reaches this only after its process tree was confirmed
+   * exited. Under the task's short write lock, release that exact run while
+   * preserving a committed dependency park. Dependency validity is intentionally
+   * left to drainLedger: it can either resume a live dependency or fail a deleted
+   * one through failInvalidV2Dependency without an exited run masking the check.
+   */
+  private settleReviewOutcomeForDependency(
+    task: DelegationThread,
+    phase: ExecutionPhase,
+    identity: { runId: string; operationId: string; generation: number; round: number },
+    outcome: { code: string; reason: string },
+  ): boolean {
+    const control = task.execution;
+    if (phase !== 'review' || task.status !== 'reviewing' || task.cleanup || !task.reviewBlocked ||
+        control?.version !== 2 || control.phase !== 'review' || control.queue?.reason !== 'dependency' || control.next ||
+        control.run?.id !== identity.runId || control.run.state === 'stopping' || control.run.unconfirmed ||
+        control.operationId !== identity.operationId || control.generation !== identity.generation ||
+        control.round !== identity.round || task.decisions?.some((decision) => decision.sourceRunId === identity.runId)) return false;
+    control.run = undefined;
+    control.lastOutcome = { ...outcome, at: new Date().toISOString() };
+    return true;
   }
 
   private async executeDevelopAdapter(
@@ -1999,16 +2043,6 @@ export class ExecutionController {
     } : undefined;
     const wakeResult = await this.callbackManager.launchReviewer(thread, reviewRound, onChildPid, reviewerIdentity);
 
-    if (thread.reviewerSessionId) {
-      this.callbackManager.finalizeWake(thread, reviewRound, thread.reviewerSessionId, {
-        output: wakeResult.output,
-        error: wakeResult.error,
-        exitCode: wakeResult.exitCode,
-        assessment: wakeResult.assessment,
-        attemptId: reviewerIdentity?.runId,
-      });
-    }
-
     // Re-read task to observe durable verdict
     const freshThread = this.taskStore.getTask(threadId);
     if (!freshThread) return { ok: false, code: 'NOT_FOUND', reason: 'Task disappeared' };
@@ -2041,12 +2075,17 @@ export class ExecutionController {
     // Process exited with no verdict tool called -> NO_VERDICT
     return {
       ok: false,
-      code: 'NO_VERDICT',
+      code: wakeResult.assessment && !wakeResult.assessment.success
+        ? wakeResult.assessment.errorCode || 'REVIEW_FAILED'
+        : wakeResult.exitCode !== undefined && wakeResult.exitCode !== 0 ? 'NONZERO_EXIT' : 'NO_VERDICT',
       reason:
         wakeResult.error ||
         'Reviewer turn ended without calling approve_task, request_rework, or request_task_decision',
       stage: 'review',
-      transient: false,
+      quotaResetsAt: wakeResult.quotaResetsAt,
+      transient: wakeResult.assessment?.errorCode !== 'RATE_LIMITED' && wakeResult.transient === true &&
+        wakeResult.assessment?.errorCode !== 'EMPTY_OUTPUT' &&
+        wakeResult.assessment?.errorCode !== 'TIMEOUT' && wakeResult.assessment?.errorCode !== 'UNKNOWN',
     };
   }
 
@@ -2443,16 +2482,25 @@ export class ExecutionController {
       return;
     }
     const autoRetriesUsed = thread.execution.autoRetriesUsed || 0;
-    const canRetry =
-      Boolean(transient) &&
+    const hasAutomaticRestartBudget =
       autoRetriesUsed < thread.execution.budget.maxAutoRetries &&
       thread.execution.budget.spentActiveMs < thread.execution.budget.limitMs;
+    const canRetry =
+      code !== 'RATE_LIMITED' &&
+      Boolean(transient) &&
+      hasAutomaticRestartBudget;
 
-    if (quotaResetsAt) {
-      // Known quota reset time: queue until reset without consuming retry count
+    if (quotaResetsAt && hasAutomaticRestartBudget) {
+      // Known quota reset time: queue until reset without consuming retry count,
+      // but only if the controller is still allowed to automatically restart.
       const resetTime = Date.parse(quotaResetsAt);
       const notBefore = new Date(Math.max(this.wallClockNow() + 30_000, resetTime + 20_000)).toISOString();
-      await this.setQueuedState(threadId, phase, 'quota', notBefore);
+      await this.setQueuedState(threadId, phase, 'quota', notBefore, { code, reason }, {
+        runId,
+        operationId: identity?.operationId || thread.execution.operationId,
+        generation: identity?.generation ?? thread.execution.generation,
+        round: identity?.round ?? thread.execution.round,
+      });
       return;
     }
 
@@ -2460,9 +2508,28 @@ export class ExecutionController {
       const nextUsed = autoRetriesUsed + 1;
       const backoffMs = this.retryBackoffsMs[Math.min(nextUsed - 1, this.retryBackoffsMs.length - 1)];
       const notBefore = new Date(this.wallClockNow() + backoffMs).toISOString();
+      let dependencyParked = false;
 
       await this.transitionTask(threadId, (t) => {
         validateRunMatch(t);
+        if (phase === 'review') {
+          if (t.reviewBlocked) {
+            if (this.settleReviewOutcomeForDependency(t, phase, {
+              runId,
+              operationId: identity?.operationId || thread.execution!.operationId,
+              generation: identity?.generation ?? thread.execution!.generation,
+              round: identity?.round ?? thread.execution!.round,
+            }, { code, reason })) {
+              dependencyParked = true;
+              return;
+            }
+            throw new Error('Stale reviewer retry rejected: dependency park or task state changed.');
+          }
+          if (t.status !== 'reviewing' || t.execution!.next ||
+              t.decisions?.some((decision) => decision.sourceRunId === runId)) {
+            throw new Error('Stale reviewer retry rejected: a durable handoff or decision is already present.');
+          }
+        }
         t.execution!.autoRetriesUsed = nextUsed;
         if (t.execution!.version === 2) {
           t.execution!.next = { phase, round: t.execution!.round, purpose: t.execution!.purpose, sourceRunId: runId };
@@ -2472,6 +2539,10 @@ export class ExecutionController {
         t.execution!.lastOutcome = { code, reason, at: new Date().toISOString() };
         t.status = 'queued';
       });
+
+      // A dependency park wins over a late transient backoff. Leave its queue
+      // visible so the same scan can resolve the dependency or fail it clearly.
+      if (dependencyParked) return;
 
       // Schedule wake after backoff
       const timer = setTimeout(() => {
@@ -3220,6 +3291,7 @@ export class ExecutionController {
         }
         if (ownerStatus === 'exited') {
           if (await this.settleExitedDevelopment(thread)) continue;
+          if (phase === 'review' && await this.settleExitedReview(thread)) continue;
           if (phase === 'merge') scheduleQueuedV2(thread, phase);
           else await this.startExecution(thread.threadId, phase);
         }
@@ -3311,6 +3383,42 @@ export class ExecutionController {
           round.error = reason;
           round.interruption = interruption;
         }
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async settleExitedReview(thread: DelegationThread): Promise<boolean> {
+    const execution = thread.execution;
+    const run = execution?.run;
+    if (thread.status !== 'reviewing' || thread.cleanup || thread.archivedAt || execution?.version !== 2 ||
+        execution.phase !== 'review' || execution.next || execution.purpose === 'bootstrap' ||
+        run?.state !== 'active' || run.unconfirmed || run.purpose || run.mergeLockHelper) return false;
+    const { ownerStatus, childStatus, subtreeStatus } = this.inspectRunProcesses(run);
+    if (ownerStatus !== 'exited' || (run.child?.pid && (childStatus !== 'exited' || subtreeStatus !== 'exited')) ||
+        !assessRunLaunchEvidence(run).safeToClean) return false;
+
+    const expectedRun = JSON.stringify(run);
+    const reason = 'The reviewer execution host exited before a durable verdict was recorded. Re-review is available.';
+    const at = new Date(this.wallClockNow()).toISOString();
+    const interruption = { kind: 'error' as const, reason, at, by: 'execution_controller' };
+    try {
+      await this.taskStore.transitionExecution(thread.threadId, execution.revision, (current) => {
+        const control = current.execution;
+        if (current.status !== 'reviewing' || current.cleanup || current.archivedAt || control?.version !== 2 ||
+            control.phase !== 'review' || control.next || control.operationId !== execution.operationId ||
+            control.generation !== execution.generation || control.round !== execution.round ||
+            JSON.stringify(control.run) !== expectedRun || !assessRunLaunchEvidence(control.run!).safeToClean) {
+          throw new Error('The abandoned reviewer run changed before recovery was recorded.');
+        }
+        control.run = undefined;
+        control.queue = undefined;
+        control.lastOutcome = { code: 'REVIEW_OWNER_EXITED', reason, at };
+        if (current.reviewBlocked) return;
+        appendInterruption(current, interruption);
+        applyReviewFailure(current, { kind: 'owner_exited', reason, round: control.round, by: 'execution_controller' });
       });
       return true;
     } catch {

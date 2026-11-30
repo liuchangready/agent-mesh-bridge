@@ -1,5 +1,7 @@
 # 锁与队列精简设计
 
+> 2026-11-30 审阅调度接线：dedicated v2 审阅的配额、有限 transient 重试、无裁决与确认退出后的 owner 崩溃均由 `ExecutionController` 持久化到 run/next/queue；扩展不再启动 `ReviewWakeScheduler`，历史 `reviewWake` 只保留读取、展示与停机诊断。手动 Re-Review 仍进入 `wakeReviewerV2` 并沿用专用 reviewer session。此项不代表本文其他切换前提已验收。
+
 状态：实施未完成，未通过切换验收。修订日期：2026 年 11 月 22 日。本次源码对照基线：`01da18f`（1.2.36）；原设计检视基线为 `3830923`，统一执行实现来自 `940a993`。本次新增“唯一 run 替代独立原生会话锁”设计，不把已交付的 v2 基础能力误记为全部上线。本工作树已将独立 MCP 与扩展宿主派发入口接到 v2、加入历史执行禁入和只读停机预检；会话锁/角色锁仍被部分 v2 runner、reviewer 和自动维护路径使用，清理及旧锁完全退出、standalone stdio v2 全生命周期与完整故障验收仍未闭环，以下实施验收仍全部有效。
 
 本方案在[统一执行设计](UNIFIED_EXECUTION_LIFECYCLE_DESIGN.md)之上继续收敛：最终只保留全局合入锁与按任务短写锁，独立角色锁和 Bridge 原生会话锁均由唯一 run 及固定会话归属替代，所有待执行工作从同一份账本派生。开发、检视和合并共用入口；阶段交接立即启动，实际受阻才排队。
@@ -27,7 +29,7 @@
 | v2 已限制普通 upsert/updateRound 控制写入，并提供 markTaskCleanup/commitTaskCleanup；生产 v1 仍使用旧清理入口 | 复用已有保护，补齐 UI/MCP/自动归档的实际调用链与退出核对，不能只验证 TaskStore 单元入口 |
 | `NativeSessionLock` 仍由控制器、runner、callback、compactor、rework 恢复与 archive 调用 | 会话不共享并不足以立即删锁；这些路径必须统一验证 run 或清理标记，真实退出前不得重入 |
 
-主要源码：[控制器](../src/bridge/execution-controller.ts)、[任务存储](../src/bridge/task-store.ts)、[角色锁](../src/bridge/task-role-lock.ts)、[执行登记](../src/bridge/task-execution-registry.ts)、[唤醒队列](../src/bridge/caller-wake-queue.ts)、[检视调度](../src/bridge/review-wake-scheduler.ts)、[合入协调](../src/bridge/merge-coordinator.ts)。
+主要源码：[控制器](../src/bridge/execution-controller.ts)、[任务存储](../src/bridge/task-store.ts)、[角色锁](../src/bridge/task-role-lock.ts)、[执行登记](../src/bridge/task-execution-registry.ts)、[唤醒队列](../src/bridge/caller-wake-queue.ts)、[审阅失败与依赖状态](../src/bridge/review-wake.ts)、[合入协调](../src/bridge/merge-coordinator.ts)。
 
 实施要求补齐五个前提：所有控制写入受保护；会话只属于一个任务及角色；真正的非阻塞合入资源获取；持久交接与真实退出之间的恢复规则；停机切换前旧执行彻底收尾。满足这些前提后，只保留下述两类互斥，不新增调度 leader、workspace 队列或全局运行锁。
 

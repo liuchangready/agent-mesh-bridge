@@ -15,6 +15,7 @@ import { TaskRoleLock } from '../bridge/task-role-lock';
 import { NativeSessionLock } from '../bridge/native-session-lock';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { AgentDetector } from '../bridge/agent-detector';
+import { RateLimitTracker } from '../bridge/rate-limit-tracker';
 import { AutonomousRunner, RunResult } from '../bridge/autonomous-runner';
 import { CallbackManager } from '../bridge/callback-manager';
 import { getProcessBirthId } from '../bridge/platform';
@@ -211,11 +212,10 @@ export async function setupFixture(options?: SetupFixtureOptions) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-exec-test-'));
   const store = new TaskStore(dir, options?.useFastLock ? { lockFactory: (f) => new FastInMemoryLock(f) } : undefined);
   const runner = createMockRunner();
-  const detector = new AgentDetector();
+  const detector = new AgentDetector({}, new RateLimitTracker(dir));
   const callbackManager = new CallbackManager(detector, dir);
   callbackManager.setTaskStore(store);
   callbackManager.setAutonomousRunner(runner as any);
-  callbackManager.launchReviewer = (async () => ({ success: true, exitCode: 0 })) as any;
 
   const roleLock = new TaskRoleLock(dir);
   const sessionLock = new NativeSessionLock(dir);
