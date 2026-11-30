@@ -1,5 +1,4 @@
 import { assertDedicatedTask } from './types';
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as readline from 'readline';
 import * as path from 'path';
@@ -35,21 +34,18 @@ import {
 import {
   DEFAULT_RAW_LOG_BYTES,
   MAX_RAW_LOG_BYTES,
+  bridgeHomeDir,
   findExistingExecutionLog,
   findExistingOutputArchive,
   taskArtifactBase,
   readRecentTaskLogs,
   readTextFilePaged,
-  resolveExistingArtifactPath,
-  roundExecutionLogPath,
-  roundOutputArchivePath,
   taskReviewerLogDir,
   taskWorkerLogDir,
 } from './round-log';
 import {
   findExistingReviewerLog,
   listReviewerLogRounds,
-  reviewerLogPath,
 } from './reviewer-log';
 import { aggregateThreadTokenUsage } from './token-usage-collector';
 import { assertCanExecute } from './agent-capabilities';
@@ -151,37 +147,17 @@ export class MCPServer {
   }
 
   private resolveRoundOutputArchive(threadId: string, round: number): string | undefined {
-    const thread = this.taskStore.getTask(threadId);
-    const artifactDir = thread?.artifactDir;
-    if (artifactDir) {
-      return resolveExistingArtifactPath([
-        findExistingOutputArchive(threadId, round, { artifactDir }),
-        roundOutputArchivePath(threadId, round, undefined, undefined, artifactDir),
-      ]);
-    }
-    return resolveExistingArtifactPath([
-      findExistingOutputArchive(threadId, round, { root: this.storeRoot(), agent: thread?.targetAgent }),
-      roundOutputArchivePath(threadId, round, this.storeRoot(), thread?.targetAgent),
-      roundOutputArchivePath(threadId, round, this.storeRoot()),
-      roundOutputArchivePath(threadId, round),
-    ]);
+    const artifactDir = this.taskStore.getTask(threadId)?.artifactDir;
+    const root = bridgeHomeDir(this.storeRoot());
+    return findExistingOutputArchive(threadId, round, { root, artifactDir }) ??
+      (!artifactDir && root !== bridgeHomeDir() ? findExistingOutputArchive(threadId, round) : undefined);
   }
 
   private resolveRoundExecutionLog(threadId: string, round: number): string | undefined {
-    const thread = this.taskStore.getTask(threadId);
-    const artifactDir = thread?.artifactDir;
-    if (artifactDir) {
-      return resolveExistingArtifactPath([
-        findExistingExecutionLog(threadId, round, { artifactDir }),
-        roundExecutionLogPath(threadId, round, undefined, undefined, artifactDir),
-      ]);
-    }
-    return resolveExistingArtifactPath([
-      findExistingExecutionLog(threadId, round, { root: this.storeRoot(), agent: thread?.targetAgent }),
-      roundExecutionLogPath(threadId, round, this.storeRoot(), thread?.targetAgent),
-      roundExecutionLogPath(threadId, round, this.storeRoot()),
-      roundExecutionLogPath(threadId, round),
-    ]);
+    const artifactDir = this.taskStore.getTask(threadId)?.artifactDir;
+    const root = bridgeHomeDir(this.storeRoot());
+    return findExistingExecutionLog(threadId, round, { root, artifactDir }) ??
+      (!artifactDir && root !== bridgeHomeDir() ? findExistingExecutionLog(threadId, round) : undefined);
   }
 
   /**
@@ -327,10 +303,8 @@ export class MCPServer {
   /**
    * Verbatim, bounded read of the reviewer side of one round.
    *
-   * The reviewer is the caller's own process, so its stream is not part of the
-   * round ledger. `CallbackManager` tees it into
-   * `logs/<threadId>_round_<n>.reviewer.log`; this serves that artifact with
-   * the same paging contract as `get_round_raw_log`.
+   * The dedicated reviewer writes its stream to the task's reviewer_log
+   * directory. This uses the same paging contract as `get_round_raw_log`.
    */
   private readReviewerLog(args: any) {
     const threadId: string = args?.threadId;
@@ -338,12 +312,12 @@ export class MCPServer {
     if (!task) throw new Error(`Thread not found: ${threadId}`);
 
     const artifactDir = task.artifactDir;
-    const withLogs = [
-      ...new Set([
-        ...listReviewerLogRounds(threadId, this.storeRoot(), task.initiatorAgent, artifactDir),
-        ...(artifactDir ? [] : listReviewerLogRounds(threadId)),
-      ]),
-    ].sort((a, b) => b - a);
+    const root = bridgeHomeDir(this.storeRoot());
+    const checkDefaultRoot = !artifactDir && root !== bridgeHomeDir();
+    const localRounds = listReviewerLogRounds(threadId, root, artifactDir);
+    const withLogs = checkDefaultRoot
+      ? [...new Set([...localRounds, ...listReviewerLogRounds(threadId)])].sort((a, b) => b - a)
+      : localRounds;
 
     const requested = Number(args?.round);
     const round = Number.isFinite(requested) && requested >= 1 ? Math.floor(requested) : withLogs[0];
@@ -366,16 +340,8 @@ export class MCPServer {
     );
     const offsetBytes = Math.max(0, Number(args?.offsetBytes) || 0);
 
-    const thread = this.taskStore.getTask(threadId);
-    const found = resolveExistingArtifactPath([
-      findExistingReviewerLog(threadId, round, { root: this.storeRoot(), agent: task.initiatorAgent, artifactDir }),
-      ...(artifactDir
-        ? [reviewerLogPath(threadId, round, undefined, undefined, artifactDir)]
-        : [
-            reviewerLogPath(threadId, round, this.storeRoot(), task.initiatorAgent),
-            reviewerLogPath(threadId, round),
-          ]),
-    ]);
+    const found = findExistingReviewerLog(threadId, round, { root, artifactDir }) ??
+      (checkDefaultRoot ? findExistingReviewerLog(threadId, round) : undefined);
 
     if (!found) {
       return {

@@ -893,33 +893,6 @@ export class TaskStore extends EventEmitter {
   }
 
   /**
-   * Merge authoritative round evidence from disk to prevent clobbering concurrent child reports.
-   */
-  private mergeAuthoritativeRounds(target: DelegationThread, diskRounds?: DelegationRound[]): void {
-    if (!diskRounds || !diskRounds.length) return;
-    const diskMap = new Map<number, DelegationRound>();
-    for (const r of diskRounds) diskMap.set(r.round, r);
-    for (const r of target.rounds) {
-      const diskRound = diskMap.get(r.round);
-      if (diskRound) {
-        if (diskRound.output !== undefined) r.output = diskRound.output;
-        if (diskRound.error !== undefined) r.error = diskRound.error;
-        if (diskRound.durationMs && !r.durationMs) r.durationMs = diskRound.durationMs;
-        if (diskRound.assessment && !r.assessment) r.assessment = diskRound.assessment;
-        if (diskRound.touchedFiles?.length && !r.touchedFiles?.length) r.touchedFiles = diskRound.touchedFiles;
-        r.tokenUsage = preferTokenUsage(r.tokenUsage, diskRound.tokenUsage, `v2-merge-round-${r.round}`);
-        if (diskRound.executorAgent && !r.executorAgent) r.executorAgent = diskRound.executorAgent;
-        if (diskRound.executorModel && !r.executorModel) r.executorModel = diskRound.executorModel;
-        if (diskRound.nativeSessionCompactions && !r.nativeSessionCompactions) r.nativeSessionCompactions = diskRound.nativeSessionCompactions;
-        if (diskRound.rawOutputFilePath && !r.rawOutputFilePath) r.rawOutputFilePath = diskRound.rawOutputFilePath;
-        if (diskRound.isCompacted !== undefined && r.isCompacted === undefined) r.isCompacted = diskRound.isCompacted;
-        if (diskRound.compactSummary && !r.compactSummary) r.compactSummary = diskRound.compactSummary;
-        if (diskRound.outputBytes && !r.outputBytes) r.outputBytes = diskRound.outputBytes;
-      }
-    }
-  }
-
-  /**
    * Sole gateway for protected execution control, lifecycle, and decision transitions.
    * Runs inside a short OS file lock, reads fresh state from disk, validates expected revision,
    * applies change, increments revision, and atomically writes.
@@ -2477,8 +2450,6 @@ export class TaskStore extends EventEmitter {
       try { cleanupThreadNativeSessions(source!); } catch {}
       removeTaskArtifacts(threadId, this.storageDir, {
         keepArchive: true,
-        targetAgent: thread.targetAgent,
-        initiatorAgent: thread.initiatorAgent,
         artifactDir: thread.artifactDir,
       });
       this.writeAggregate();
@@ -2617,8 +2588,7 @@ export class TaskStore extends EventEmitter {
       if (!options?.preserveAssets) {
         try {
           removeTaskArtifacts(threadId, this.storageDir, {
-            keepArchive: false, targetAgent: thread?.targetAgent,
-            initiatorAgent: thread?.initiatorAgent, artifactDir: thread?.artifactDir,
+            keepArchive: false, artifactDir: thread?.artifactDir,
           });
         } catch (error) { console.warn(`[TaskStore] Bridge artifact cleanup deferred for ${threadId}: ${(error as Error).message}`); }
       }

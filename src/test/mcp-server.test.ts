@@ -42,7 +42,6 @@ import { registerRunChildV2 } from '../bridge/process-binding';
 import { meshMergeLockPath } from '../bridge/mesh-file-lock';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { roundOutputArchivePath } from '../bridge/round-log';
-import { reviewerLogPath } from '../bridge/reviewer-log';
 import {
   getBridgeHome,
   invalidateConfiguredModelCache,
@@ -114,8 +113,7 @@ describe('MCPServer Protocol Tests', () => {
     callbackManager = new CallbackManager(detector);
     callbackManager.notifyReviewer = async () => true;
     // Never spawn a real caller CLI from a protocol test.
-    const gate = new TaskExecutionRegistry(tempDir);
-    dispatcher = new AsyncDispatcher(taskStore, resolver, runner, callbackManager, detector, gate);
+    dispatcher = new AsyncDispatcher(taskStore, resolver);
     reworkController = new ReworkController(taskStore, callbackManager);
     mcpServer = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner);
   });
@@ -139,7 +137,6 @@ describe('MCPServer Protocol Tests', () => {
   });
 
   test('independent MCP host dispatches v2 through bootstrap, rework, approval, and merge after child exit', async () => {
-    (dispatcher as any).queueDrainer?.dispose();
     reworkController.dispose();
     taskStore.dispose();
     const taskLockTails = new Map<string, Promise<void>>();

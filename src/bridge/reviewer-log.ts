@@ -1,28 +1,12 @@
 /**
- * Per-thread reviewer (caller) side log.
- *
- * A delegated round only records what the RECEIVER printed: its stdio stream is
- * written to `logs/<threadId>_round_<n>.log`. The reviewer is a different
- * process — the caller's own CLI, woken in its native session by
- * `CallbackManager` — and until now its output only ever landed in the shared,
- * append-only `callbacks.log` (hundreds of megabytes, interleaved with every
- * other task). That made "what did the reviewer actually say?" unanswerable from
- * the ledger, from the detail panel and from MCP.
- *
- * This module gives one reviewer wake its own artifact:
- *
- *   logs/<threadId>_round_<n>.reviewer.log
- *
- * One file per round, appended across re-wakes of the same round (each launch
- * writes a banner), bounded so a runaway reviewer cannot fill the disk, and
- * read back through the same paged helpers as round logs.
+ * Store reviewer bootstrap and round output in the task's reviewer_log
+ * directory. Repeated wakes append to the same bounded round log.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import {
   PagedText,
-  REVIEWER_LOG_DIRNAME,
   formatBytes,
   taskArtifactBase,
   readTextFilePaged,
@@ -48,7 +32,6 @@ export function reviewerLogPath(
   threadId: string,
   round: number,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): string {
   const safeRound = Number.isFinite(round) ? Math.max(1, Math.floor(round)) : 1;
@@ -62,7 +45,6 @@ export function reviewerLogPath(
 export function reviewerBootstrapLogPath(
   threadId: string,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): string {
   const dir = taskReviewerLogDir(taskArtifactBase(threadId, root, artifactDir));
@@ -74,9 +56,9 @@ export function reviewerBootstrapLogPath(
 
 export function findExistingReviewerLog(
   threadId: string, round: number,
-  options: { root?: string; agent?: string; artifactDir?: string } = {},
+  options: { root?: string; artifactDir?: string } = {},
 ): string | undefined {
-  return resolveExistingArtifactPath([reviewerLogPath(threadId, round, options.root, undefined, options.artifactDir)]);
+  return resolveExistingArtifactPath([reviewerLogPath(threadId, round, options.root, options.artifactDir)]);
 }
 
 export interface ReviewerLogStat {
@@ -90,19 +72,14 @@ export function statReviewerLog(
   threadId: string,
   round: number,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): ReviewerLogStat {
-  const file =
-    findExistingReviewerLog(threadId, round, { root, agent, artifactDir }) ||
-    reviewerLogPath(threadId, round, root, agent, artifactDir);
+  const file = reviewerLogPath(threadId, round, root, artifactDir);
   try {
-    const stat = fs.statSync(file);
-    if (!stat.isFile()) return { path: file, exists: false, sizeBytes: 0, mtimeMs: 0 };
-    return { path: file, exists: true, sizeBytes: stat.size, mtimeMs: stat.mtimeMs };
-  } catch {
-    return { path: file, exists: false, sizeBytes: 0, mtimeMs: 0 };
-  }
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile()) return { path: file, exists: true, sizeBytes: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {}
+  return { path: file, exists: false, sizeBytes: 0, mtimeMs: 0 };
 }
 
 /**
@@ -113,24 +90,19 @@ export function statReviewerLog(
 export function listReviewerLogRounds(
   threadId: string,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): number[] {
-  const dirs = [taskReviewerLogDir(taskArtifactBase(threadId, root, artifactDir))];
-
+  const dir = taskReviewerLogDir(taskArtifactBase(threadId, root, artifactDir));
   const prefix = `${safeThreadIdPart(threadId)}_round_`;
   const rounds = new Set<number>();
 
-  for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    try {
-      for (const name of fs.readdirSync(dir)) {
-        if (!name.startsWith(prefix) || !name.endsWith(REVIEWER_LOG_SUFFIX)) continue;
-        const match = /_round_(\d+)\.reviewer\.log$/.exec(name);
-        if (match) rounds.add(Number(match[1]));
-      }
-    } catch {}
-  }
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix) || !name.endsWith(REVIEWER_LOG_SUFFIX)) continue;
+      const match = /_round_(\d+)\.reviewer\.log$/.exec(name);
+      if (match) rounds.add(Number(match[1]));
+    }
+  } catch {}
   return Array.from(rounds).sort((a, b) => b - a);
 }
 
@@ -148,13 +120,12 @@ export function resolveReviewerLogRound(
   threadId: string,
   requestedRound: number,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): { round: number; fallback: boolean } | undefined {
-  if (statReviewerLog(threadId, requestedRound, root, agent, artifactDir).exists) {
+  if (statReviewerLog(threadId, requestedRound, root, artifactDir).exists) {
     return { round: requestedRound, fallback: false };
   }
-  const latest = listReviewerLogRounds(threadId, root, agent, artifactDir)[0];
+  const latest = listReviewerLogRounds(threadId, root, artifactDir)[0];
   if (latest === undefined) return undefined;
   return { round: latest, fallback: latest !== requestedRound };
 }
@@ -168,16 +139,13 @@ export function resolveReviewerLogRound(
 export function readReviewerLogTail(
   threadId: string,
   round: number,
-  options: { maxBytes?: number; root?: string; agent?: string; artifactDir?: string } = {},
+  options: { maxBytes?: number; root?: string; artifactDir?: string } = {},
 ): PagedText | undefined {
-  const file =
-    findExistingReviewerLog(threadId, round, options) ||
-    reviewerLogPath(threadId, round, options.root, options.agent, options.artifactDir);
-  if (!fs.existsSync(file)) return undefined;
-  const totalBytes = fs.statSync(file).size;
+  const log = statReviewerLog(threadId, round, options.root, options.artifactDir);
+  if (!log.exists) return undefined;
   const maxBytes = Math.max(1, options.maxBytes ?? REVIEWER_LOG_TAIL_BYTES);
-  const startOffset = Math.max(0, totalBytes - maxBytes);
-  return readTextFilePaged(file, { offsetBytes: startOffset, maxBytes });
+  const startOffset = Math.max(0, log.sizeBytes - maxBytes);
+  return readTextFilePaged(log.path, { offsetBytes: startOffset, maxBytes });
 }
 
 export interface ReviewerLogHeader {
@@ -207,12 +175,11 @@ export class ReviewerLogWriter {
     threadId: string,
     round: number,
     header: ReviewerLogHeader,
-    options: { root?: string; maxBytes?: number; agent?: string; artifactDir?: string } = {},
+    options: { root?: string; maxBytes?: number; artifactDir?: string } = {},
   ) {
-    const agent = options.agent || header.agent;
     this.path = header.kind === 'bootstrap'
-      ? reviewerBootstrapLogPath(threadId, options.root, agent, options.artifactDir)
-      : reviewerLogPath(threadId, round, options.root, agent, options.artifactDir);
+      ? reviewerBootstrapLogPath(threadId, options.root, options.artifactDir)
+      : reviewerLogPath(threadId, round, options.root, options.artifactDir);
     this.maxBytes = Math.max(1024, options.maxBytes ?? REVIEWER_LOG_MAX_BYTES);
     try {
       fs.mkdirSync(path.dirname(this.path), { recursive: true });
@@ -299,7 +266,7 @@ export function createReviewerLogWriter(
   threadId: string,
   round: number,
   header: ReviewerLogHeader,
-  options: { root?: string; maxBytes?: number; agent?: string; artifactDir?: string } = {},
+  options: { root?: string; maxBytes?: number; artifactDir?: string } = {},
 ): ReviewerLogWriter {
   return new ReviewerLogWriter(threadId, round, header, options);
 }

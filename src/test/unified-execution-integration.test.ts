@@ -246,7 +246,7 @@ describe('Unified Execution Integration Tests', () => {
         const exitCode = await childExit;
         await options.onChildPid(undefined, child, birthId);
         runnerEvents.push('child:closed');
-        assert.equal(liveLogs.logFilePath, roundExecutionLogPath(thread.threadId, 2, fixture.dir, undefined, thread.artifactDir));
+        assert.equal(liveLogs.logFilePath, roundExecutionLogPath(thread.threadId, 2, fixture.dir, thread.artifactDir));
         assert.equal(liveLogs.isRunning, true);
         assert.equal(liveLogs.logs, 'controlled rework output\ncontrolled rework stderr');
         return {

@@ -1,50 +1,16 @@
-import { testWorkspace, confirmTestReviewer } from './workspace-fixture';
+import { testWorkspace } from './workspace-fixture';
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import * as assert from 'node:assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { spawnSync } from 'child_process';
-
-const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-concurrency-home-'));
-process.env.USERPROFILE = isolatedHome;
-process.env.HOME = isolatedHome;
-const gitExe = process.env.MESH_GIT_PATH || (process.platform === 'win32' ? 'D:\\Git\\cmd\\git.exe' : 'git');
-process.env.MESH_GIT_PATH = gitExe;
-
-function initGitRepo(root: string): void {
-  const run = (...args: string[]) => {
-    const result = spawnSync(gitExe, args, { cwd: root, encoding: 'utf8', windowsHide: true });
-    if (result.status !== 0) throw new Error(result.stderr || `git ${args.join(' ')} failed`);
-  };
-  run('init', '-b', 'test/source');
-  run('config', 'user.name', 'Mesh Test');
-  run('config', 'user.email', 'mesh-test@example.test');
-  run('commit', '--allow-empty', '-m', 'base');
-}
-
-import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import {
   DEFAULT_CONCURRENCY_POLICY,
   concurrencyPolicy,
   readBridgePolicy,
   saveBridgePolicy,
 } from '../bridge/bridge-policy';
-import { TaskStore } from '../bridge/task-store';
-import { AgentDetector } from '../bridge/agent-detector';
-import { ActiveAgentResolver } from '../bridge/active-agent-resolver';
-import { AutonomousRunner, RunOptions, RunResult } from '../bridge/autonomous-runner';
-import { CallbackManager } from '../bridge/callback-manager';
-import { AsyncDispatcher } from '../bridge/async-dispatcher';
-import { ReworkController } from '../bridge/rework-controller';
 import { DelegationThread, pendingMerges } from '../bridge/types';
-import { readRecentTaskLogs, roundExecutionLogPath } from '../bridge/round-log';
-import { createThread } from './unified-execution-fixture';
-import { getProcessBirthId } from '../bridge/platform';
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
 
 function makeThread(overrides: Partial<DelegationThread> = {}): DelegationThread {
   const now = new Date().toISOString();
@@ -72,26 +38,13 @@ function makeThread(overrides: Partial<DelegationThread> = {}): DelegationThread
 
 const temporaryDirs: string[] = [];
 function trackedTempDir(prefix: string): string {
-  const dir = makeTempDir(prefix);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   temporaryDirs.push(dir);
   return dir;
 }
 afterEach(() => {
   while (temporaryDirs.length) fs.rmSync(temporaryDirs.pop()!, { recursive: true, force: true });
 });
-
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const until = Date.now() + timeoutMs;
-  while (Date.now() < until) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.ok(predicate(), 'condition did not become true before timeout');
-}
-
-function success(title?: string): RunResult {
-  return { exitCode: 0, stdout: 'done', stderr: '', extractedOutput: 'done', durationMs: 1 };
-}
 
 describe('bridge policy - optional best-effort concurrency limits', () => {
   let root: string;

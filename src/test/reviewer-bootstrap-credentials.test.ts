@@ -17,7 +17,6 @@ import { CallbackManager } from '../bridge/callback-manager';
 import { AsyncDispatcher } from '../bridge/async-dispatcher';
 import { ReworkController } from '../bridge/rework-controller';
 import { MCPServer } from '../bridge/mcp-server';
-import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { getBridgeHome } from '../bridge/model-catalog';
 import { makeBootstrapExecution } from './unified-execution-fixture';
 import {
@@ -57,8 +56,7 @@ describe('dedicated reviewer bootstrap identity', () => {
     });
     const callbackManager = new CallbackManager(detector);
     callbackManager.notifyReviewer = async () => true;
-    const gate = new TaskExecutionRegistry(tempDir);
-    const dispatcher = new AsyncDispatcher(taskStore, resolver, runner, callbackManager, detector, gate);
+    const dispatcher = new AsyncDispatcher(taskStore, resolver);
     const reworkController = new ReworkController(taskStore, callbackManager);
     mcpServer = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner);
 

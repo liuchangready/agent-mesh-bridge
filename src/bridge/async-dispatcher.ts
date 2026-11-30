@@ -1,9 +1,8 @@
-import { resolveTaskTemplate, appendTemplateInstructions } from './task-templates';
+import { resolveTaskTemplate } from './task-templates';
 import * as crypto from 'crypto';
 import * as path from 'path';
 import {
   AgentId,
-  assertDedicatedTask,
   DelegationThread,
   DelegationRound,
   DispatchTaskParams,
@@ -16,12 +15,8 @@ import { ExecutionController } from './execution-controller';
 import { ensureTaskDataDir, removeTaskDataDir } from './task-data-dir';
 import { resolveReviewFlow, writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { TaskStore } from './task-store';
-import { AgentDetector } from './agent-detector';
 import { ActiveAgentResolver } from './active-agent-resolver';
-import { AutonomousRunner } from './autonomous-runner';
-import { CallbackManager } from './callback-manager';
 import { resolveGitRepository, resolveMainWorkspaceRoot, createTaskWorktree, removeTaskWorktree } from './git-worktree';
-import { TaskExecutionRegistry } from './task-execution-registry';
 import { resolveConfiguredModel, resolveInitiatorModel } from './model-catalog';
 import { ModelApprovalHandler, resolveDispatchModel } from './model-approval';
 import { assertCanExecute } from './agent-capabilities';
@@ -30,10 +25,6 @@ import { WorkspaceRegistry, WorkspaceResolver, physicalDirectory, findUniqueWind
 export class AsyncDispatcher {
   private taskStore: TaskStore;
   private resolver: ActiveAgentResolver;
-  private runner: AutonomousRunner;
-  private callbackManager: CallbackManager;
-  private detector?: AgentDetector;
-  private streamSyncIntervalMs: number = 30000;
   private readonly storageDir: string;
   /** Answers model-switch confirmations; the file channel unless overridden. */
   private modelApprovalHandler?: ModelApprovalHandler;
@@ -41,22 +32,11 @@ export class AsyncDispatcher {
   constructor(
     taskStore: TaskStore,
     resolver: ActiveAgentResolver,
-    runner: AutonomousRunner,
-    callbackManager: CallbackManager,
-    detector?: AgentDetector,
-    _executionRegistry?: TaskExecutionRegistry,
     private readonly v2?: { admitted: boolean },
   ) {
     this.taskStore = taskStore;
     this.resolver = resolver;
-    this.runner = runner;
-    this.callbackManager = callbackManager;
-    this.detector = detector;
     this.storageDir = path.dirname(taskStore.getStoragePath());
-  }
-
-  public setStreamSyncIntervalMs(ms: number): void {
-    this.streamSyncIntervalMs = ms;
   }
 
   /**
@@ -328,4 +308,3 @@ export class AsyncDispatcher {
     return `thread_${ymd}_${hms}_${rand}`;
   }
 }
-import { enterTaskFailure } from './types';

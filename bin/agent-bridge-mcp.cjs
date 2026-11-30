@@ -74,8 +74,7 @@ function createBridgeHost(options = {}) {
     registry,
     { ...(options.executionControllerOptions || {}), ownsRuns: false, admissionEnabled: startupAdmission.ready },
   );
-  const dispatcher = new AsyncDispatcher(taskStore, resolver, runner, callbackManager, detector, registry,
-    { admitted: startupAdmission.ready });
+  const dispatcher = new AsyncDispatcher(taskStore, resolver, { admitted: startupAdmission.ready });
   const reason = startupAdmission.ready ? undefined :
     (startupAdmission.blockers || []).slice(0, 5).map((item) => `${item.code}: ${item.evidence}`).join(' | ') ||
     'runtime component preflight has not passed.';

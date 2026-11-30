@@ -9,10 +9,7 @@ import { TaskStore } from '../bridge/task-store';
 import { TaskControlService } from '../bridge/task-control';
 import { AgentDetector } from '../bridge/agent-detector';
 import { ActiveAgentResolver } from '../bridge/active-agent-resolver';
-import { AutonomousRunner } from '../bridge/autonomous-runner';
-import { CallbackManager } from '../bridge/callback-manager';
 import { AsyncDispatcher } from '../bridge/async-dispatcher';
-import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { MeshFileLock } from '../bridge/merge-coordinator';
 import { meshMergeLockPath } from '../bridge/mesh-file-lock';
 import { DelegationThread, pendingMerges } from '../bridge/types';
@@ -65,13 +62,8 @@ test('dispatch creates a separate task branch from committed target state and ig
   fs.writeFileSync(path.join(repository, 'tracked.txt'), 'uncommitted caller edit\n');
   const store = new TaskStore(storage);
   const detector = new AgentDetector();
-  const runner = new AutonomousRunner(detector);
-  runner.execute = async () => ({ exitCode: 0, stdout: 'done', stderr: '', extractedOutput: 'done', durationMs: 1 });
-  const callback = new CallbackManager(detector, storage);
-  callback.notifyReviewer = async () => true;
-  const registry = new TaskExecutionRegistry(storage);
-  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector), runner, callback, detector, registry);
-  t.after(() => { (dispatcher as unknown as { queueDrainer?: { dispose(): void } }).queueDrainer?.dispose(); registry.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
 
   const result = await dispatcher.dispatchTask({ targetAgent: 'claude_code', title: 'Isolated task', prompt: 'inspect the committed file', workspaceRoot: repository });
   const task = store.getTask(result.threadId)!;
@@ -119,10 +111,8 @@ test('ordinary linked checkouts group with their main workspace without changing
   git(root, 'clone', repository, clone);
   git(root, 'clone', repository, clone2);
   const store = new TaskStore(storage); const detector = new AgentDetector();
-  const runner = new AutonomousRunner(detector); const callback = new CallbackManager(detector, storage);
-  const executions = new TaskExecutionRegistry(storage);
-  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector), runner, callback, detector, executions);
-  t.after(() => { (dispatcher as any).queueDrainer?.dispose(); executions.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
   const workspaces = new WorkspaceRegistry(storage);
   const mainId = workspaces.register(repository).id;
   const send = (workspaceRoot: string, targetBranch?: string) => dispatcher.dispatchTask({
@@ -171,11 +161,11 @@ test('detached source requires an explicit existing local delivery branch', (t) 
 test('new dispatch creates its worktree while final integration validation holds the mesh lock', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-dispatch-during-merge-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
-  const store = new TaskStore(storage); const detector = new AgentDetector(); const runner = new AutonomousRunner(detector);
-  runner.execute = async () => ({ exitCode: 0, stdout: 'done', stderr: '', extractedOutput: 'done', durationMs: 1 });
-  const callback = new CallbackManager(detector, storage); callback.notifyReviewer = async () => true; const registry = new TaskExecutionRegistry(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector), runner, callback, detector, registry);
+  const store = new TaskStore(storage);
+  const detector = new AgentDetector();
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector));
   const lock = new MeshFileLock(meshMergeLockPath(storage)); const release = await lock.acquire(); assert.ok(release);
-  t.after(() => { release(); (dispatcher as unknown as { queueDrainer?: { dispose(): void } }).queueDrainer?.dispose(); registry.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { release(); store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
   const result = await Promise.race([
     dispatcher.dispatchTask({ targetAgent: 'claude_code', title: 'parallel dispatch', prompt: 'start independent task', workspaceRoot: repository }),
     new Promise<never>((_, reject) => { const timer = setTimeout(() => reject(new Error('dispatch blocked on integration lock')), 3_000); timer.unref(); }),
@@ -192,11 +182,8 @@ test('non-Git source paths fail instead of dispatching in a shared directory', a
   fs.writeFileSync(path.join(root, '.git'), 'invalid git directory marker');
   const store = new TaskStore(path.join(root, 'ledger'));
   const detector = new AgentDetector();
-  const runner = new AutonomousRunner(detector);
-  const callback = new CallbackManager(detector, path.join(root, 'ledger'));
-  const registry = new TaskExecutionRegistry(path.join(root, 'ledger'));
-  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector), runner, callback, detector, registry);
-  t.after(() => { (dispatcher as unknown as { queueDrainer?: { dispose(): void } }).queueDrainer?.dispose(); registry.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
   await assert.rejects(dispatcher.dispatchTask({ targetAgent: 'claude_code', title: 'Must fail', prompt: 'do work', workspaceRoot: root }), /Git|repository|HEAD/i);
   await assert.rejects(dispatcher.dispatchTask({ targetAgent: 'claude_code', title: 'Old API', prompt: 'do work', workspacePath: root } as any), /workspacePath is not supported/);
   await assert.rejects(dispatcher.dispatchTask({ targetAgent: 'claude_code', title: 'Missing', prompt: 'do work' }), /WORKSPACE_REQUIRED/);

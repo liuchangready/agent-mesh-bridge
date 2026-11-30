@@ -113,11 +113,11 @@ test('a task directory is created with the standard layout and the worktree live
   assert.strictEqual(fs.readFileSync(path.join(worktree.path, 'readme.txt'), 'utf8').replace(/\r\n/g, '\n'), 'base\n');
   assert.strictEqual(fs.existsSync(path.join(worktree.path, '.agent-mesh-task.json')), true);
   assert.strictEqual(
-    roundExecutionLogPath(threadId, 1, undefined, 'codex', dirs.artifactDir),
+    roundExecutionLogPath(threadId, 1, undefined, dirs.artifactDir),
     path.join(dirs.workerLogDir, `${threadId}_round_1.log`),
   );
   assert.strictEqual(
-    reviewerLogPath(threadId, 1, undefined, 'codex', dirs.artifactDir),
+    reviewerLogPath(threadId, 1, undefined, dirs.artifactDir),
     path.join(dirs.reviewerLogDir, `${threadId}_round_1.reviewer.log`),
   );
 });
@@ -136,6 +136,9 @@ test('archive and cleanup stay inside the task directory and never delete the ar
   fs.writeFileSync(path.join(dirs.workerLogDir, `${threadId}_round_1.native_op.recovery.json`), '{"recovery":true}', 'utf8');
   const overlayFile = path.join(dirs.modelOverlayDir, 'deepseek-task.yml');
   fs.writeFileSync(overlayFile, 'model: task-overlay\n', 'utf8');
+  const sibling = ensureTaskDataDir('thread_sibling', storage);
+  const siblingLog = path.join(sibling.workerLogDir, 'thread_sibling_round_1.log');
+  fs.writeFileSync(siblingLog, 'keep', 'utf8');
 
   const thread = {
     reviewFlow: 'dedicated',
@@ -171,8 +174,6 @@ test('archive and cleanup stay inside the task directory and never delete the ar
 
   removeTaskArtifacts(threadId, storage, {
     keepArchive: true,
-    targetAgent: thread.targetAgent,
-    initiatorAgent: thread.initiatorAgent,
     artifactDir: dirs.artifactDir,
   });
   assert.strictEqual(fs.existsSync(path.join(dirs.workerLogDir, `${threadId}_round_1.log`)), false);
@@ -188,6 +189,7 @@ test('archive and cleanup stay inside the task directory and never delete the ar
   });
   assert.strictEqual(fs.existsSync(archived.tarGzPaths[0]), false);
   assert.strictEqual(fs.existsSync(archived.jsonPaths[0]), false);
+  assert.strictEqual(fs.readFileSync(siblingLog, 'utf8'), 'keep');
 });
 
 test('TaskStore.deleteTask tombstones first and removes only recognized Bridge artifacts', (t) => {
@@ -297,7 +299,7 @@ test('stale log settings cannot redirect task logs', (t) => {
   const logDir = path.join(storage, 'custom-logs');
   fs.writeFileSync(path.join(storage, 'bridge-policy.json'), JSON.stringify({ logDirectories: { default: logDir } }));
 
-  const legacyPath = roundExecutionLogPath(threadId, 2, storage, 'codex');
+  const legacyPath = roundExecutionLogPath(threadId, 2, storage);
   assert.strictEqual(legacyPath, path.join(storage, 'tasks', threadId, 'worker_log', `${threadId}_round_2.log`));
   assert.strictEqual(fs.existsSync(taskArtifactDir(threadId, storage)), false);
 });

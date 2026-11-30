@@ -298,7 +298,7 @@ code --install-extension "./agent-mesh-bridge-$version.vsix" --force
 
 14. **候选扫描不可退化为队头 FIFO**：
    - `TaskSupervisor` / `QueueDrainer` 扫描所有 ready 候选；某个候选因角色、bootstrap handoff 或可选限额受阻时，继续检查后续候选。
-   - `paused` / `reviewing` / blocked / bootstrap pending 只阻挡相应 thread 自身，不得挡住其他任务。   - `findQueueHead()` / `isTaskUnfinished()` 可为兼容保留，但不得作为运行时是否启动其它任务的条件。
+   - `paused` / `reviewing` / blocked / bootstrap pending 只阻挡相应 thread 自身，不得挡住其他任务。
    - `failed` 仍是终态；重试 / 重新检视后仅该 thread 重新进入候选扫描。
 
 15. **MR 收口不可绕过调用者**：

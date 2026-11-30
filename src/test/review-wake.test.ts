@@ -21,7 +21,7 @@ import {
   buildReviewWakeState,
   reopenFailedReview,
 } from '../bridge/review-wake';
-import { DelegationRound, DelegationThread, isTaskUnfinished } from '../bridge/types';
+import { DelegationRound, DelegationThread } from '../bridge/types';
 
 describe('Review wake failure policy', () => {
   const now = Date.parse('2026-10-23T12:00:00.000Z');
@@ -865,7 +865,7 @@ describe('ReviewWakeScheduler', () => {
   });
 });
 
-describe('review_failed lifecycle status', () => {
+describe('review failure lifecycle', () => {
   const baseThread = (): DelegationThread => ({
     reviewFlow: 'dedicated',
     reviewBootstrap: { phase: 'confirmed', attempts: 1 },
@@ -886,9 +886,8 @@ describe('review_failed lifecycle status', () => {
     rounds: [],
   });
 
-  test('records a non-empty cause and releases the task queue slot', () => {
+  test('records a non-empty cause and marks the task as failed', () => {
     const thread = baseThread();
-    assert.strictEqual(isTaskUnfinished(thread), true, 'reviewing still owns the slot');
 
     const changed = applyReviewFailure(thread, {
       kind: 'unresolvable_park',
@@ -904,7 +903,6 @@ describe('review_failed lifecycle status', () => {
     assert.doesNotMatch(thread.reviewFailure?.reason || '', /\n/);
     assert.strictEqual(thread.reviewFailure?.round, 3);
     assert.match(thread.summary.lastOutputSnippet, /Review failed/);
-    assert.strictEqual(isTaskUnfinished(thread), false, 'terminal tasks release the slot');
   });
 
   test('never downgrades a task that is no longer waiting for review', () => {
@@ -929,7 +927,6 @@ describe('review_failed lifecycle status', () => {
     assert.strictEqual(thread.status, 'reviewing');
     assert.strictEqual(thread.reviewWake, undefined);
     assert.strictEqual(thread.reviewFailure?.reason, '唤醒重试耗尽', 'audit history is kept');
-    assert.strictEqual(isTaskUnfinished(thread), true, 'a re-opened review owns the slot again');
     assert.strictEqual(reopenFailedReview(thread), false, 'idempotent for non-failed tasks');
   });
 });

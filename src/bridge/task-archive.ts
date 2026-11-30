@@ -78,8 +78,6 @@ export class TaskArchiveService {
           if (archivedThread) {
             removeTaskArtifacts(thread.threadId, storageRoot, {
               keepArchive: true,
-              targetAgent: thread.targetAgent,
-              initiatorAgent: thread.initiatorAgent,
               artifactDir: thread.artifactDir,
             });
           }

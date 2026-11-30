@@ -7,8 +7,7 @@ import { TaskStore } from '../bridge/task-store';
 import { ReworkController } from '../bridge/rework-controller';
 import { DelegationThread, findInFlightRound } from '../bridge/types';
 import {
-  findExistingExecutionLog,
-  findExistingOutputArchive,
+  bridgeHomeDir,
   formatBytes,
   readRecentTaskLogs,
   resolveExistingArtifactPath,
@@ -16,7 +15,6 @@ import {
   roundOutputArchivePath,
 } from '../bridge/round-log';
 import {
-  findExistingReviewerLog,
   readReviewerLogTail,
   resolveReviewerLogRound,
   reviewerLogPath,
@@ -336,19 +334,14 @@ export class TaskDetailPanel {
     const artifactDir = thread?.artifactDir;
     const file = resolveExistingArtifactPath([
       round?.rawOutputFilePath,
-      findExistingOutputArchive(this.currentThreadId, roundNumber, { root, agent: thread?.targetAgent, artifactDir }),
-      findExistingExecutionLog(this.currentThreadId, roundNumber, { root, agent: thread?.targetAgent, artifactDir }),
-      ...(artifactDir
+      roundOutputArchivePath(this.currentThreadId, roundNumber, root, artifactDir),
+      roundExecutionLogPath(this.currentThreadId, roundNumber, root, artifactDir),
+      ...(!artifactDir && root !== bridgeHomeDir()
         ? [
-            roundOutputArchivePath(this.currentThreadId, roundNumber, undefined, undefined, artifactDir),
-            roundExecutionLogPath(this.currentThreadId, roundNumber, undefined, undefined, artifactDir),
-          ]
-        : [
-            roundOutputArchivePath(this.currentThreadId, roundNumber, root, thread?.targetAgent),
             roundOutputArchivePath(this.currentThreadId, roundNumber),
-            roundExecutionLogPath(this.currentThreadId, roundNumber, root, thread?.targetAgent),
             roundExecutionLogPath(this.currentThreadId, roundNumber),
-          ]),
+          ]
+        : []),
     ]);
     if (!file) {
       vscode.window.showWarningMessage(
@@ -367,21 +360,16 @@ export class TaskDetailPanel {
   /**
    * Open the reviewer-side log of one round in the editor.
    *
-   * The reviewer (caller) never writes into the ledger, so its output lives in
-   * a dedicated artifact: `logs/<threadId>_round_<n>.reviewer.log`.
+   * The dedicated reviewer writes its output to the task's reviewer_log
+   * directory.
    */
   private async handleOpenReviewerLog(roundNumber: number): Promise<void> {
     const thread = this.taskStore.getTask(this.currentThreadId);
     const root = path.dirname(this.taskStore.getStoragePath());
     const artifactDir = thread?.artifactDir;
     const file = resolveExistingArtifactPath([
-      findExistingReviewerLog(this.currentThreadId, roundNumber, { root, agent: thread?.initiatorAgent, artifactDir }),
-      ...(artifactDir
-        ? [reviewerLogPath(this.currentThreadId, roundNumber, undefined, undefined, artifactDir)]
-        : [
-            reviewerLogPath(this.currentThreadId, roundNumber, root, thread?.initiatorAgent),
-            reviewerLogPath(this.currentThreadId, roundNumber),
-          ]),
+      reviewerLogPath(this.currentThreadId, roundNumber, root, artifactDir),
+      !artifactDir && root !== bridgeHomeDir() ? reviewerLogPath(this.currentThreadId, roundNumber) : undefined,
     ]);
     if (!file) {
       vscode.window.showWarningMessage(
@@ -438,7 +426,7 @@ export class TaskDetailPanel {
     const artifactDir = this.taskStore.getTask(this.currentThreadId)?.artifactDir;
     return (
       readReviewerLogTail(this.currentThreadId, roundNumber, { root, artifactDir }) ??
-      (artifactDir ? undefined : readReviewerLogTail(this.currentThreadId, roundNumber))
+      (!artifactDir && root !== bridgeHomeDir() ? readReviewerLogTail(this.currentThreadId, roundNumber) : undefined)
     );
   }
 
@@ -447,8 +435,8 @@ export class TaskDetailPanel {
     const root = path.dirname(this.taskStore.getStoragePath());
     const artifactDir = this.taskStore.getTask(this.currentThreadId)?.artifactDir;
     return (
-      statReviewerLog(this.currentThreadId, roundNumber, root, undefined, artifactDir).exists ||
-      (artifactDir ? false : statReviewerLog(this.currentThreadId, roundNumber).exists)
+      statReviewerLog(this.currentThreadId, roundNumber, root, artifactDir).exists ||
+      (!artifactDir && root !== bridgeHomeDir() && statReviewerLog(this.currentThreadId, roundNumber).exists)
     );
   }
 
@@ -460,8 +448,8 @@ export class TaskDetailPanel {
     const root = path.dirname(this.taskStore.getStoragePath());
     const artifactDir = this.taskStore.getTask(this.currentThreadId)?.artifactDir;
     return (
-      resolveReviewerLogRound(this.currentThreadId, roundNumber, root, undefined, artifactDir) ??
-      (artifactDir ? undefined : resolveReviewerLogRound(this.currentThreadId, roundNumber))
+      resolveReviewerLogRound(this.currentThreadId, roundNumber, root, artifactDir) ??
+      (!artifactDir && root !== bridgeHomeDir() ? resolveReviewerLogRound(this.currentThreadId, roundNumber) : undefined)
     );
   }
 

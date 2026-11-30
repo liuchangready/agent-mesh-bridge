@@ -1362,23 +1362,6 @@ export function shouldResumeNativeSession(
 }
 
 /**
- * Task-level queue occupancy.
- *
- * A task occupies the one global task slot until it reaches a terminal state:
- * `completed`, `failed` or `review_failed`. `reviewing` and `paused` are
- * still unfinished tasks and MUST block every other task, not just developer
- * rounds. `failed` and `review_failed` are terminal for queue purposes so old
- * failures cannot block the mesh forever; retrying/re-reviewing either one
- * creates an unfinished task again.
- */
-export function isTaskUnfinished(thread: DelegationThread): boolean {
-  return (
-    thread.status !== 'completed' &&
-    thread.status !== 'failed'
-  );
-}
-
-/**
  * The newest completed work round (never an `approval` bookkeeping round).
  *
  * This is the only round a reviewer should inspect or log against: approval
@@ -1414,17 +1397,6 @@ export function isReviewerBootstrapPending(thread: DelegationThread): boolean {
     isValidSessionId(thread.callerSessionId) &&
     thread.callerSessionId === thread.reviewerSessionId
   );
-}
-
-/**
- * Legacy compatibility helper. Runtime scheduling must not use a global FIFO
- * queue head: candidates are admitted independently subject to role,
- * per-thread round, bootstrap handoff, and optional concurrency limits.
- */
-export function findQueueHead(tasks: DelegationThread[]): DelegationThread | undefined {
-  return tasks
-    .filter(isTaskUnfinished)
-    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0];
 }
 
 /**

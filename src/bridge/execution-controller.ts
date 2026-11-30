@@ -1759,7 +1759,7 @@ export class ExecutionController {
     const spentActiveMs = thread.execution?.budget?.spentActiveMs ?? 0;
     const remainingMs = Math.max(1000, limitMs - spentActiveMs);
 
-    const logPath = roundExecutionLogPath(threadId, round.round, path.dirname(this.taskStore.getStoragePath()), undefined, thread.artifactDir);
+    const logPath = roundExecutionLogPath(threadId, round.round, path.dirname(this.taskStore.getStoragePath()), thread.artifactDir);
     try {
       fs.mkdirSync(path.dirname(logPath), { recursive: true });
     } catch {}

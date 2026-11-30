@@ -460,8 +460,6 @@ export function removeTaskArtifacts(
   root?: string,
   options: {
     keepArchive?: boolean;
-    targetAgent?: string;
-    initiatorAgent?: string;
     /** Unified task directory; when present, cleanup is confined to it. */
     artifactDir?: string;
   } = {},

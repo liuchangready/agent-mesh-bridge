@@ -250,12 +250,8 @@ export interface ReviewFailureInput {
 /**
  * Record that this task's review failed, and make it terminal.
  *
- * `review_failed` says: the receiver delivered, but no reviewer reached a
- * verdict and nothing automatic is still trying. It releases the global queue
- * slot exactly like `failed` (see `isTaskUnfinished`) so a dead reviewer cannot
- * stall the whole mesh, while the delivered work and its rounds stay intact for
- * a later re-review / rework / approval. The reason is what the UI shows, so it
- * must say WHY, not just that the wake stopped.
+ * Store the failure reason for the UI and preserve the delivered work and its
+ * rounds for a later re-review, rework, or approval.
  *
  * A task is only marked failed while it is actually waiting for a review. A
  * completed task is never downgraded (a late failure report must not undo an

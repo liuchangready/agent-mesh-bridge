@@ -84,13 +84,13 @@ describe('Reviewer stream capture', () => {
       startedAt: thread.createdAt, role: 'reviewer',
     };
     assert.strictEqual((await manager.launchReviewerBootstrap(thread, undefined, identity)).confirmed, false);
-    const log = reviewerBootstrapLogPath(thread.threadId, undefined, undefined, artifactDir);
+    const log = reviewerBootstrapLogPath(thread.threadId, undefined, artifactDir);
     const content = fs.readFileSync(log, 'utf8');
     assert.match(content, /tool arguments \[redacted\]/);
     assert.match(content, /warning \[redacted\]/);
     assert.match(content, /\[exit\] code=1/);
     assert.ok(!content.includes(token));
-    assert.ok(!statReviewerLog(thread.threadId, 1, undefined, undefined, artifactDir).exists);
+    assert.ok(!statReviewerLog(thread.threadId, 1, undefined, artifactDir).exists);
   });
 
 });

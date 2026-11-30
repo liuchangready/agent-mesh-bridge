@@ -1,15 +1,6 @@
 /**
- * One place that knows where a round's bytes live on disk.
- *
- * Several execution paths used to build `~/.agent-mesh-bridge/logs` paths
- * by hand. Copies drift, and the "most recent log" lookup compared file
- * names as strings, so `..._round_10.log` sorted before `..._round_9.log` and
- * `get_recent_logs` returned the wrong round for any task with 10+ rounds.
- *
- * Two distinct artifacts exist per round:
- *   - execution log: the raw stdio byte stream, written while the agent runs;
- *   - output archive: the extracted final output, captured verbatim right
- *     before the ledger copy is condensed.
+ * Resolve and read execution stdio and archived round output in a task's
+ * worker_log directory.
  */
 
 import * as fs from 'fs';
@@ -100,18 +91,16 @@ export function roundExecutionLogPath(
   threadId: string,
   round: number,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): string {
   const dir = taskWorkerLogDir(taskArtifactBase(threadId, root, artifactDir));
-  return path.join(dir, `${artifactBase(threadId, round)}.log`);
+  return path.join(dir, `${artifactBase(threadId, round)}${ROUND_EXECUTION_LOG_SUFFIX}`);
 }
 
 export function roundOutputArchivePath(
   threadId: string,
   round: number,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): string {
   const dir = taskWorkerLogDir(taskArtifactBase(threadId, root, artifactDir));
@@ -121,17 +110,17 @@ export function roundOutputArchivePath(
 export function findExistingExecutionLog(
   threadId: string,
   round: number,
-  options: { root?: string; agent?: string; artifactDir?: string } = {},
+  options: { root?: string; artifactDir?: string } = {},
 ): string | undefined {
-  return resolveExistingArtifactPath([roundExecutionLogPath(threadId, round, options.root, undefined, options.artifactDir)]);
+  return resolveExistingArtifactPath([roundExecutionLogPath(threadId, round, options.root, options.artifactDir)]);
 }
 
 export function findExistingOutputArchive(
   threadId: string,
   round: number,
-  options: { root?: string; agent?: string; artifactDir?: string } = {},
+  options: { root?: string; artifactDir?: string } = {},
 ): string | undefined {
-  return resolveExistingArtifactPath([roundOutputArchivePath(threadId, round, options.root, undefined, options.artifactDir)]);
+  return resolveExistingArtifactPath([roundOutputArchivePath(threadId, round, options.root, options.artifactDir)]);
 }
 
 export interface RoundArtifact {
@@ -147,39 +136,34 @@ export interface RoundArtifact {
 export function listRoundArtifacts(
   threadId: string,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): RoundArtifact[] {
-  const dirs = [taskWorkerLogDir(taskArtifactBase(threadId, root, artifactDir))];
-
+  const dir = taskWorkerLogDir(taskArtifactBase(threadId, root, artifactDir));
   const prefix = `${safeThreadIdPart(threadId)}_round_`;
   const map = new Map<string, RoundArtifact>();
 
-  for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    try {
-      for (const name of fs.readdirSync(dir)) {
-        if (!name.startsWith(prefix)) continue;
-        const match = /_round_(\d+)(\.log|\.output\.md)$/.exec(name);
-        if (!match) continue;
-        const round = Number(match[1]);
-        const kind: 'execution' | 'output' = match[2] === '.log' ? 'execution' : 'output';
-        const key = `${round}:${kind}`;
-        if (map.has(key)) continue;
-        const full = path.join(dir, name);
-        try {
-          const stat = fs.statSync(full);
-          map.set(key, {
-            round,
-            kind,
-            path: full,
-            sizeBytes: stat.size,
-            mtimeMs: stat.mtimeMs,
-          });
-        } catch {}
-      }
-    } catch {}
-  }
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const match = /_round_(\d+)(\.log|\.output\.md)$/.exec(name);
+      if (!match) continue;
+      const round = Number(match[1]);
+      const kind: 'execution' | 'output' = match[2] === ROUND_EXECUTION_LOG_SUFFIX ? 'execution' : 'output';
+      const key = `${round}:${kind}`;
+      if (map.has(key)) continue;
+      const full = path.join(dir, name);
+      try {
+        const stat = fs.statSync(full);
+        map.set(key, {
+          round,
+          kind,
+          path: full,
+          sizeBytes: stat.size,
+          mtimeMs: stat.mtimeMs,
+        });
+      } catch {}
+    }
+  } catch {}
   return Array.from(map.values()).sort((a, b) => a.round - b.round || a.kind.localeCompare(b.kind));
 }
 
@@ -191,10 +175,9 @@ export function listRoundArtifacts(
 export function findLatestExecutionLog(
   threadId: string,
   root?: string,
-  agent?: string,
   artifactDir?: string,
 ): RoundArtifact | undefined {
-  const logs = listRoundArtifacts(threadId, root, agent, artifactDir).filter((a) => a.kind === 'execution');
+  const logs = listRoundArtifacts(threadId, root, artifactDir).filter((a) => a.kind === 'execution');
   if (logs.length === 0) return undefined;
   return logs.reduce((a, b) => (b.round > a.round ? b : a));
 }
@@ -203,10 +186,10 @@ export function findLatestExecutionLog(
 export function resolveExistingArtifactPath(
   candidates: Array<string | undefined>,
 ): string | undefined {
-  for (const candidate of candidates) {
+  for (const candidate of new Set(candidates)) {
     if (!candidate) continue;
     try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
     } catch {}
   }
   return undefined;
@@ -268,14 +251,6 @@ export function readTextFilePaged(
   };
 }
 
-/** Whole-file read used only for small artifacts such as an output archive. */
-export function readTextFileCapped(
-  filePath: string,
-  maxBytes: number = DEFAULT_RAW_LOG_BYTES,
-): PagedText {
-  return readTextFilePaged(filePath, { offsetBytes: 0, maxBytes });
-}
-
 function readLogExcerpt(filePath: string): string {
   const maxBytes = 512 * 1024;
   try {
@@ -300,8 +275,8 @@ export function readRecentTaskLogs(store: TaskStore, threadId: string, maxLines 
   const task = store.getTask(threadId);
   const artifactDir = task?.artifactDir;
   const storeRoot = path.dirname(store.getStoragePath());
-  const localLog = findLatestExecutionLog(threadId, storeRoot, undefined, artifactDir);
-  const defaultLog = artifactDir ? undefined : findLatestExecutionLog(threadId);
+  const localLog = findLatestExecutionLog(threadId, storeRoot, artifactDir);
+  const defaultLog = !artifactDir && storeRoot !== bridgeHomeDir() ? findLatestExecutionLog(threadId) : undefined;
   const latest = defaultLog && (!localLog || defaultLog.round > localLog.round) ? defaultLog : localLog;
   const lastRound = task?.rounds.at(-1);
   const content = (latest && readLogExcerpt(latest.path)) || lastRound?.output || lastRound?.error || '';

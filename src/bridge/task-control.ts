@@ -269,8 +269,8 @@ export class TaskControlService {
   }
 
   /**
-   * Permanently delete a task. Active children are stopped first; the ledger
-   * entry is removed and a tombstone records the deletion reason.
+   * Remove a task from the ledger and record a tombstone. Physical cleanup
+   * requires process exit and asset ownership evidence.
    * Local integration, not MR metadata, decides whether unmerged task output
    * can be discarded without an explicit force.
    */
@@ -330,17 +330,8 @@ export class TaskControlService {
       } catch { return true; }
     })();
     const worktreeHasUnmergedOutput = hasUnmergedOutput(thread);
-    const isV2: boolean = Boolean((thread as any).execution?.version === 2);
     const cleanupWasInProgress = !!thread.cleanup;
-    const cleanupReservation = isV2
-      ? await this.taskStore.markTaskCleanup(threadId, 'delete', {
-          pid: process.pid,
-          birthId: getProcessBirthId(process.pid),
-        }, { force, allowExisting: true })
-      : undefined;
-    const active = isV2
-      ? !!(thread.execution?.run || thread.execution?.next || thread.execution?.queue)
-      : (
+    const active =
       thread.status === 'running' ||
       thread.status === 'queued' ||
       thread.status === 'paused' ||
@@ -348,7 +339,7 @@ export class TaskControlService {
       !!thread.execution?.run ||
       !!findInFlightRound(thread) ||
       !!new TaskRoleLock(this.storageDir).getOwner(threadId)?.childPid ||
-      this.executionRegistry.listOwners().some((owner) => owner.threadId === threadId && !!owner.childPid));
+      this.executionRegistry.listOwners().some((owner) => owner.threadId === threadId && !!owner.childPid);
 
     let legacyStopUnconfirmed = false;
     let legacyStopCleanupToken: string | undefined;
@@ -356,28 +347,18 @@ export class TaskControlService {
     if (active) {
       this.cancellationRegistry.request(threadId, 'delete', normalizedReason, by);
       this.runner?.cancelThread(threadId, 'delete', normalizedReason, by);
-      if (!isV2) {
-        this.executionRegistry.killOrphanChild(threadId, true);
-        const reviewerChild = new TaskRoleLock(this.storageDir).getOwner(threadId)?.childPid;
-        if (reviewerChild) { try { killPidTree(reviewerChild); } catch {} }
-      } else {
-        const controller = ExecutionController.getInstance();
-        // Stop is best effort after the durable cleanup reservation. The
-        // manifest keeps the exact run identity if this process cannot prove exit.
-        if (controller) {
-          try { await controller.pauseExecution(threadId, `Deleting: ${normalizedReason}`, by, cleanupReservation?.token); }
-          catch (error) { console.warn(`[TaskControlService] Stop remains unconfirmed for ${threadId}: ${(error as Error).message}`); }
-        }
-      }
+      this.executionRegistry.killOrphanChild(threadId, true);
+      const reviewerChild = new TaskRoleLock(this.storageDir).getOwner(threadId)?.childPid;
+      if (reviewerChild) { try { killPidTree(reviewerChild); } catch {} }
       thread.status = 'paused';
       thread.updatedAt = new Date().toISOString();
       appendInterruption(thread, { kind: 'deleted', reason: normalizedReason, at: thread.updatedAt, by });
       thread.summary.lastOutputSnippet = `Deleting: ${normalizedReason}`;
       try {
-        if (!cleanupReservation) this.taskStore.upsertTask(thread);
+        this.taskStore.upsertTask(thread);
       }
       catch (error) { throw new Error(`Could not persist deletion intent for ${threadId}: ${(error as Error).message}`, { cause: error }); }
-      if (!isV2) await this.waitForThreadChildren(threadId).catch((error) => {
+      await this.waitForThreadChildren(threadId).catch((error) => {
         legacyStopUnconfirmed = true;
         console.warn(`[TaskControlService] Stop remains unconfirmed for ${threadId}: ${(error as Error).message}`);
       });
@@ -388,63 +369,38 @@ export class TaskControlService {
     const stashRecoveryPending = !!(latest.worktree?.integration?.stashRecoveryPending ||
       latest.worktree?.integration?.stashRecoveryLockHeld);
     const preserveOutput = (worktreeHasUnmergedOutput && !force) || stashRecoveryPending;
-    const cleanupManifest = cleanupReservation
-      ? this.cleanupManifest(latest, cleanupReservation.token, normalizedReason, by, force,
-          preserveOutput || runUnconfirmed || cleanupWasInProgress)
-      : undefined;
-    const warnings: string[] = [];
-    if (cleanupReservation) {
-      await this.taskStore.commitTaskCleanup(threadId, cleanupReservation.token, 'delete', {
-        tombstone: { reason: normalizedReason, by, forced: force }, cleanupManifest,
-      });
-      warnings.push(...this.taskStore.getCleanupCommitWarnings(cleanupReservation.token));
-    } else {
-      if (preserveOutput || runUnconfirmed || cleanupWasInProgress) {
-        const token = `legacy-delete-${threadId}-${Date.now()}`;
-        legacyStopCleanupToken = token;
-        const manifest = this.cleanupManifest(latest, token, normalizedReason, by, force, true);
-        manifest.previousCleanup = latest.cleanup;
-        if (legacyStopUnconfirmed) {
-          const registryOwners = this.executionRegistry.listOwners().filter((owner) => owner.threadId === threadId);
-          const roleOwner = new TaskRoleLock(this.storageDir).getOwner(threadId);
-          const identities = registryOwners.flatMap((owner) => [
-            owner.birthId ? { pid: owner.pid, birthId: owner.birthId } : undefined,
-            owner.childPid && owner.childBirthId ? { pid: owner.childPid, birthId: owner.childBirthId } : undefined,
-          ].filter(Boolean));
-          manifest.legacyStopPending = true;
-          manifest.legacyStopIdentities = identities;
-          manifest.legacyStopIdentityUnknown = !identities.length || !!roleOwner ||
-            registryOwners.some((owner) => !owner.birthId || (!!owner.childPid && !owner.childBirthId));
-        }
-        legacyStopCleanupManifest = manifest;
-        this.appendTombstone(latest, normalizedReason, by, undefined, force, token, false, manifest);
-      } else this.appendTombstone(latest, normalizedReason, by, undefined, force);
-      this.taskStore.deleteTask(threadId, undefined, { preserveAssets: true });
-    }
-
-    const cleanupOwner = { pid: process.pid, birthId: getProcessBirthId(process.pid) };
-    if (cleanupReservation) {
-      let claim: 'claimed' | 'busy' | 'complete' | 'missing';
-      try { claim = await this.taskStore.claimTombstoneCleanup(threadId, cleanupReservation.token, cleanupOwner); }
-      catch (error) {
-        return { threadId, status: 'DELETED', reason: normalizedReason,
-          message: `Task ${threadId} deleted. Physical cleanup claim failed and can be retried: ${(error as Error).message}` };
+    const intentionallyRetained = preserveOutput || runUnconfirmed || cleanupWasInProgress;
+    if (intentionallyRetained) {
+      const token = `legacy-delete-${threadId}-${Date.now()}`;
+      legacyStopCleanupToken = token;
+      const manifest = this.cleanupManifest(latest, token, normalizedReason, by, force, true);
+      manifest.previousCleanup = latest.cleanup;
+      if (legacyStopUnconfirmed) {
+        const registryOwners = this.executionRegistry.listOwners().filter((owner) => owner.threadId === threadId);
+        const roleOwner = new TaskRoleLock(this.storageDir).getOwner(threadId);
+        const identities = registryOwners.flatMap((owner) => [
+          owner.birthId ? { pid: owner.pid, birthId: owner.birthId } : undefined,
+          owner.childPid && owner.childBirthId ? { pid: owner.childPid, birthId: owner.childBirthId } : undefined,
+        ].filter(Boolean));
+        manifest.legacyStopPending = true;
+        manifest.legacyStopIdentities = identities;
+        manifest.legacyStopIdentityUnknown = !identities.length || !!roleOwner ||
+          registryOwners.some((owner) => !owner.birthId || (!!owner.childPid && !owner.childBirthId));
       }
-      if (claim === 'busy') return { threadId, status: 'DELETED', reason: normalizedReason, message: `Task ${threadId} deleted. Physical cleanup is already owned by another cleaner.` };
-      if (claim === 'complete') return { threadId, status: 'DELETED', reason: normalizedReason, message: `Task ${threadId} was already deleted and its cleanup is complete.` };
-      if (claim !== 'claimed') return { threadId, status: 'DELETED', reason: normalizedReason,
-        message: `Task ${threadId} deleted. Physical cleanup evidence is incomplete; retained resources require review.` };
+      legacyStopCleanupManifest = manifest;
+      this.appendTombstone(latest, normalizedReason, by, undefined, force, token, false, manifest);
+    } else {
+      this.appendTombstone(latest, normalizedReason, by, undefined, force);
     }
+    this.taskStore.deleteTask(threadId, undefined, { preserveAssets: true });
 
+    const warnings: string[] = [];
     let nativeSessions: NativeSessionCleanupResult | undefined;
-    let cleanupIncomplete = false;
     try {
-      // Physical cleanup is single-consumer after the durable tombstone claim.
       if (preserveOutput && !stashRecoveryPending) warnings.push('Unmerged task output was retained in its worktree and branch.');
       if (runUnconfirmed) warnings.push(`Run ${latest.execution?.run?.id} has not confirmed process-tree exit; its resources and native sessions were retained.`);
       if (stashRecoveryPending) warnings.push('Stash recovery metadata remains pending.');
       if (cleanupWasInProgress) warnings.push('A prior archive or cleanup operation may still own task assets; physical cleanup was deferred.');
-      const intentionallyRetained = preserveOutput || runUnconfirmed || cleanupWasInProgress;
       let canCleanAssets = !intentionallyRetained;
       if (canCleanAssets && latest.artifactDir && !this.isSafeArtifactDir(latest)) {
         canCleanAssets = false;
@@ -477,36 +433,24 @@ export class TaskControlService {
           } finally { release(); }
         }
       }
-      if (!canCleanAssets && !intentionallyRetained) cleanupIncomplete = true;
-      if (canCleanAssets) nativeSessions = cleanupReservation
-        ? this.cleanupVerifiedV2NativeSessions(latest)
-        : this.cleanupNativeSessions(latest);
-      if (!canCleanAssets) warnings.push('Task worktree, refs, logs, and task data were retained for safe recovery.');
       if (canCleanAssets) {
+        nativeSessions = this.cleanupNativeSessions(latest);
         removeTaskArtifacts(threadId, this.storageDir, {
           keepArchive: false,
-          targetAgent: latest.targetAgent,
-          initiatorAgent: latest.initiatorAgent,
           artifactDir: latest.artifactDir,
         });
         if (latest.artifactDir) {
           if (!this.isSafeArtifactDir(latest)) warnings.push('Task data directory path could not be verified and was retained.');
           else if (!removeTaskDataDir(latest.artifactDir, true, threadId) && fs.existsSync(latest.artifactDir)) {
-            cleanupIncomplete = true;
             warnings.push('Task data directory cleanup was incomplete; unrecognized or nonempty child assets were retained.');
           }
         }
-      }
-      if (cleanupReservation) {
-        if (!await this.taskStore.finishTombstoneCleanup(threadId, cleanupReservation.token, cleanupOwner, !cleanupIncomplete, nativeSessions)) {
-          throw new Error(`Could not persist completion for deletion cleanup ${threadId}/${cleanupReservation.token}.`);
-        }
       } else {
-        this.appendTombstone(thread, normalizedReason, by, nativeSessions, force,
-          legacyStopCleanupToken, false, legacyStopCleanupManifest);
+        warnings.push('Task worktree, refs, logs, and task data were retained for safe recovery.');
       }
+      this.appendTombstone(thread, normalizedReason, by, nativeSessions, force,
+        legacyStopCleanupToken, false, legacyStopCleanupManifest);
     } catch (error) {
-      if (cleanupReservation) await this.taskStore.finishTombstoneCleanup(threadId, cleanupReservation.token, cleanupOwner, false, nativeSessions).catch(() => false);
       warnings.push(`Physical cleanup remains pending: ${(error as Error).message}`);
     }
 
@@ -1080,8 +1024,7 @@ export class TaskControlService {
     let nativeSessions: NativeSessionCleanupResult | undefined;
     try {
       nativeSessions = this.cleanupVerifiedV2NativeSessions(thread);
-      removeTaskArtifacts(threadId, this.storageDir, { keepArchive: false, targetAgent: thread.targetAgent,
-        initiatorAgent: thread.initiatorAgent, artifactDir: thread.artifactDir });
+      removeTaskArtifacts(threadId, this.storageDir, { keepArchive: false, artifactDir: thread.artifactDir });
       if (thread.artifactDir && !removeTaskDataDir(thread.artifactDir, true, threadId) && fs.existsSync(thread.artifactDir)) {
         throw new Error('Task data directory contains an unrecognized or nonempty child asset.');
       }

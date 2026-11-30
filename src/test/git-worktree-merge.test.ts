@@ -12,9 +12,7 @@ import { TaskControlService } from '../bridge/task-control';
 import { AsyncDispatcher } from '../bridge/async-dispatcher';
 import { AgentDetector } from '../bridge/agent-detector';
 import { ActiveAgentResolver } from '../bridge/active-agent-resolver';
-import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { CallbackManager } from '../bridge/callback-manager';
-import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { ReworkController } from '../bridge/rework-controller';
 import {
   git, assertSameExistingPath, initRepo, thread, waitForValidationStart,
@@ -370,10 +368,8 @@ test('two tasks edit the same file in independent worktrees and integrate serial
 
   // A is inside its real combined verification while holding the mesh mutex.
   // A third task must still be admitted and receive its own worktree.
-  const detector = new AgentDetector(); const runner = new AutonomousRunner(detector);
-  runner.execute = async () => ({ exitCode: 0, stdout: 'done', stderr: '', extractedOutput: 'done', durationMs: 1 });
-  const callback = new CallbackManager(detector, storage); const registry = new TaskExecutionRegistry(storage);
-  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector), runner, callback, detector, registry);
+  const detector = new AgentDetector();
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(detector));
   const originalCreateTaskWorktree = gitWorktree.createTaskWorktree;
   let announceWorktreeStart!: () => void;
   const worktreeStart = new Promise<void>((resolve) => { announceWorktreeStart = resolve; });
@@ -392,7 +388,6 @@ test('two tasks edit the same file in independent worktrees and integrate serial
   const admitted = store.getTask(dispatchResult.threadId)!;
   assert.notEqual(path.resolve(admitted.worktree!.path), path.resolve(a.path));
   assert.notEqual(path.resolve(admitted.worktree!.path), path.resolve(b.path));
-  registry.dispose(); (dispatcher as any).queueDrainer?.dispose();
 
   mergeB = coordinator.mergeApproved('thread_merge_B');
   await new Promise((resolve) => setTimeout(resolve, 250));

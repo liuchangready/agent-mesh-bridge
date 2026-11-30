@@ -27,10 +27,7 @@ function initGitRepo(root: string): void {
 import { TaskStore } from '../bridge/task-store';
 import { AgentDetector } from '../bridge/agent-detector';
 import { ActiveAgentResolver } from '../bridge/active-agent-resolver';
-import { AutonomousRunner } from '../bridge/autonomous-runner';
-import { CallbackManager } from '../bridge/callback-manager';
 import { AsyncDispatcher } from '../bridge/async-dispatcher';
-import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { getBridgeHome, invalidateConfiguredModelCache, saveModelDefaults } from '../bridge/model-catalog';
 import { clearReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
 import { describeModelRouting } from '../bridge/types';
@@ -47,8 +44,6 @@ describe('Dedicated reviewer dispatch', () => {
   let taskStore: TaskStore;
   let detector: AgentDetector;
   let resolver: ActiveAgentResolver;
-  let runner: AutonomousRunner;
-  let callbackManager: CallbackManager;
   let dispatcher: AsyncDispatcher;
 
   beforeEach(() => {
@@ -61,21 +56,7 @@ describe('Dedicated reviewer dispatch', () => {
     taskStore = new TaskStore(tempDir);
     detector = new AgentDetector();
     resolver = new ActiveAgentResolver(detector);
-    runner = new AutonomousRunner(detector);
-    runner.execute = async () => {
-      await new Promise((r) => setTimeout(r, 50));
-      return {
-        exitCode: 0,
-        stdout: 'Mock execution finished successfully',
-        stderr: '',
-        extractedOutput: 'Mock execution finished successfully',
-        durationMs: 100,
-      };
-    };
-    callbackManager = new CallbackManager(detector);
-    callbackManager.notifyReviewer = async () => true;
-    const gate = new TaskExecutionRegistry(tempDir);
-    dispatcher = new AsyncDispatcher(taskStore, resolver, runner, callbackManager, detector, gate);
+    dispatcher = new AsyncDispatcher(taskStore, resolver);
   });
 
   afterEach(() => {
@@ -86,11 +67,6 @@ describe('Dedicated reviewer dispatch', () => {
     } catch {}
   });
 
-  /**
-   * Wait until the mock receiver process has actually released its developer
-   * role. Role enforcement (new) intentionally blocks the next role while the
-   * previous round is still executing.
-   */
   const dispatchReady = async (params: any) => {
     const target = params.targetAgent;
     const result = await dispatcher.dispatchTask({ workspaceRoot: process.cwd(), ...params, reviewFlow: 'dedicated',
@@ -167,17 +143,6 @@ describe('Dedicated reviewer dispatch', () => {
       initiatorModels: { codex: 'gpt-6-pro' },
     });
     invalidateConfiguredModelCache();
-    let executed = 0;
-    runner.execute = async () => {
-      executed += 1;
-      return {
-        exitCode: 0,
-        stdout: 'x',
-        stderr: '',
-        extractedOutput: 'x',
-        durationMs: 1,
-      };
-    };
     try {
       const res = await dispatcher.dispatchTask({ workspaceRoot: process.cwd(),
         targetAgent: 'codex',
@@ -195,9 +160,9 @@ describe('Dedicated reviewer dispatch', () => {
       assert.strictEqual(stored.reviewBootstrap?.phase, 'pending');
       assert.strictEqual(stored.status, 'queued');
       assert.strictEqual(stored.callerSessionId, undefined, 'caller is the reviewer, not the requester');
-      // The developer must not run before the reviewer dispatches.
-      await new Promise((r) => setTimeout(r, 80));
-      assert.strictEqual(executed, 0);
+      assert.strictEqual(stored.execution?.phase, 'review');
+      assert.strictEqual(stored.execution?.purpose, 'bootstrap');
+      assert.strictEqual(stored.execution?.run, undefined);
       clearReviewerBootstrapToken(res.threadId, home);
     } finally {
       saveModelDefaults({}, home, { initiatorModels: {} });

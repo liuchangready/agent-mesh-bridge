@@ -67,7 +67,6 @@ export interface NativeSessionCleanupOptions {
   onlyPinnedNamespace?: boolean;
 }
 
-type JsonObject = Record<string, unknown>;
 
 /** Deepest `sessions/<year>/<month>/<day>/<rollout>.jsonl` layout we scan. */
 const MAX_CODEX_SESSION_DEPTH = 5;
@@ -396,96 +395,4 @@ function findCodexRollouts(dir: string, sessionId: string, depth = 0): string[] 
     }
   }
   return matches;
-}
-
-/** Delete every JSON-object line the predicate matches, leaving the rest as-is. */
-function pruneJsonLines(
-  file: string,
-  matches: (record: JsonObject) => boolean,
-  entry: NativeSessionCleanupEntry,
-): void {
-  try {
-    if (!fs.existsSync(file)) return;
-    const raw = fs.readFileSync(file, 'utf8');
-    if (!raw.trim()) return;
-
-    let changed = false;
-    const kept: string[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        kept.push(line);
-        continue;
-      }
-
-      let record: unknown;
-      try {
-        record = JSON.parse(trimmed);
-      } catch {
-        kept.push(line);
-        continue;
-      }
-
-      const object = toJsonObject(record);
-      if (object && matches(object)) {
-        changed = true;
-        continue;
-      }
-      kept.push(line);
-    }
-
-    if (!changed) return;
-    writeTextAtomically(file, kept.join('\n'));
-    entry.pruned.push(file);
-  } catch (e: any) {
-    if (!entry.error) entry.error = `${file}: ${e?.message || e}`;
-  }
-}
-
-/** Rewrite a JSON object file in place after `mutate` reports a change. */
-function pruneJsonObject(
-  file: string,
-  mutate: (data: JsonObject) => boolean,
-  entry: NativeSessionCleanupEntry,
-): void {
-  try {
-    if (!fs.existsSync(file)) return;
-    const raw = fs.readFileSync(file, 'utf8');
-    if (!raw.trim()) return;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      // An app-owned file we cannot parse is left untouched rather than repaired.
-      return;
-    }
-
-    const data = toJsonObject(parsed);
-    if (!data || !mutate(data)) return;
-
-    writeTextAtomically(file, `${JSON.stringify(data, null, 2)}\n`);
-    entry.pruned.push(file);
-  } catch (e: any) {
-    if (!entry.error) entry.error = `${file}: ${e?.message || e}`;
-  }
-}
-
-function toJsonObject(value: unknown): JsonObject | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as JsonObject)
-    : undefined;
-}
-
-function writeTextAtomically(file: string, content: string): void {
-  const temp = `${file}.agent-mesh-${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(temp, content, 'utf8');
-    fs.renameSync(temp, file);
-  } catch (e) {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch {}
-    throw e;
-  }
 }
