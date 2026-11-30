@@ -188,8 +188,8 @@ async function runBatch(batchFiles, batchConcurrency) {
     await runBatch(files, concurrency);
     return;
   }
-  // Keep the real process and lock contention within these suites. On Windows
-  // they also need predictable helper startup when Git and MCP spawn children.
+  // Keep these process-ownership suites in a separate wave. On Windows they
+  // can overlap with each other without competing with the regular Git tests.
   const ownershipSuites = new Set(['unique-run-launch.test.js']);
   if (process.platform === 'win32') {
     ownershipSuites.add('mock-agents-e2e.test.js');
@@ -198,7 +198,7 @@ async function runBatch(batchFiles, batchConcurrency) {
   const ownershipFiles = files.filter((file) => ownershipSuites.has(basename(file)));
   const concurrentFiles = files.filter((file) => !ownershipSuites.has(basename(file)));
   await runBatch(concurrentFiles, concurrency);
-  await runBatch(ownershipFiles, 1);
+  await runBatch(ownershipFiles, process.platform === 'win32' ? concurrency : 1);
 })().catch((error) => {
   console.error('[Full Suite] Test runner failed:', error);
   process.exitCode = 1;
