@@ -208,8 +208,8 @@ test('pause immediately after ref update finishes the existing landing and resto
   t.after(() => { store.dispose(); try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
   const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'merge.lock')));
   const original = (coordinator as any).loggedGit.bind(coordinator); let landed = '';
-  (coordinator as any).loggedGit = async (id: string, cwd: string, args: string[]) => {
-    const result = await original(id, cwd, args);
+  (coordinator as any).loggedGit = async (id: string, cwd: string, args: string[], ...options: any[]) => {
+    const result = await original(id, cwd, args, ...options);
     if (args[0] === 'update-ref' && args[1] === target.targetRef) {
       landed = args[2]; const paused = structuredClone(store.getTask(id)!); paused.status = 'paused'; store.upsertTask(paused);
     }
@@ -234,8 +234,8 @@ for (const existingStash of [false, true]) test(`pause after stashing but before
   t.after(() => { store.dispose(); try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
   const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'merge.lock')));
   const original = (coordinator as any).loggedGit.bind(coordinator);
-  (coordinator as any).loggedGit = async (id: string, cwd: string, args: string[]) => {
-    const result = await original(id, cwd, args);
+  (coordinator as any).loggedGit = async (id: string, cwd: string, args: string[], ...options: any[]) => {
+    const result = await original(id, cwd, args, ...options);
     if (args[0] === 'read-tree' && args.includes('-n')) { const paused = structuredClone(store.getTask(id)!); paused.status = 'paused'; store.upsertTask(paused); }
     return result;
   };
