@@ -31,7 +31,7 @@ import { AutonomousRunner } from './autonomous-runner';
 import { CallbackManager } from './callback-manager';
 import { MergeCoordinator, MergeFailureReview, recordMergeFailureReview } from './merge-coordinator';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
-import { MeshFileLock, MeshLockAcquisitionError } from './mesh-file-lock';
+import { MeshFileLock, MeshLockAcquisitionError, MeshLockHelperEvidence } from './mesh-file-lock';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
 import {
   confirmProcessTreeExit,
@@ -72,7 +72,7 @@ interface StartExecutionOptions {
 }
 
 type PhaseResult =
-  | { ok: true; verdict?: string; recoveryPending?: 'stash_metadata' }
+  | { ok: true; verdict?: string; recoveryPending?: 'stash_metadata' | 'landing_transaction' }
   | { ok: false; code: string; reason: string; stage?: FailureStage; quotaResetsAt?: string; transient?: boolean; mergeReview?: MergeFailureReview };
 
 function v2SlotAgent(task: DelegationThread): AgentId | undefined {
@@ -301,6 +301,7 @@ export class ExecutionController {
     const evidence = this.inspectRunProcesses(run);
     const helperReleased = !run.mergeLockHelper || this.mergeLock.confirmHelperExit({
       pid: run.mergeLockHelper.pid, birthId: run.mergeLockHelper.birthId, channelPath: run.mergeLockHelper.channelPath,
+      native: run.mergeLockHelper.native,
     });
     const noSpawn = !run.child?.pid && !run.spawnIntentAt && run.step === 'starting';
     return helperReleased && (noSpawn || (Boolean(run.child?.pid && run.child.birthId) &&
@@ -464,7 +465,7 @@ export class ExecutionController {
       }
       const helper = sourceRun.mergeLockHelper;
       if (!helper) return { started: false, reason: 'run_busy', run: sourceRun };
-      const confirmed = this.mergeLock.confirmHelperExit({ pid: helper.pid, birthId: helper.birthId, channelPath: helper.channelPath });
+      const confirmed = this.mergeLock.confirmHelperExit({ pid: helper.pid, birthId: helper.birthId, channelPath: helper.channelPath, native: helper.native });
       if (!confirmed) return { started: false, reason: 'merge_lock_unconfirmed', run: sourceRun };
       const sourceExecution = thread.execution;
       const sourceNext = sourceExecution.next ? structuredClone(sourceExecution.next) : undefined;
@@ -502,7 +503,7 @@ export class ExecutionController {
               JSON.stringify(run) !== JSON.stringify(sourceRun) ||
               run.mergeLockHelper?.channelPath !== helper.channelPath || run.mergeLockHelper.pid !== helper.pid ||
               run.mergeLockHelper.birthId !== helper.birthId ||
-              !this.mergeLock.confirmHelperExit({ pid: helper.pid, birthId: helper.birthId, channelPath: helper.channelPath })) {
+              !this.mergeLock.confirmHelperExit({ pid: helper.pid, birthId: helper.birthId, channelPath: helper.channelPath, native: helper.native })) {
             throw new Error('Merge helper identity changed before confirmed settlement.');
           }
           if (this.activeExecutions.has(threadId)) throw new Error('The local execution worker has not acknowledged settlement.');
@@ -944,7 +945,13 @@ export class ExecutionController {
         // A merge run may be claimed as starting while the bounded OS-lock
         // handshake runs, but it is never advertised as merging until the
         // helper has confirmed acquisition.
-        mergeRelease = await this.mergeLock.acquire(undefined, () => this.isDisposed, 2_000, true);
+        const deliveryTarget = thread.worktree?.deliveryTarget;
+        // The native host journal requires the pinned real target. Historical
+        // and unit fixtures without one stay on the legacy lock protocol; the
+        // MergeCoordinator still refuses Git writes without deliveryTarget.
+        mergeRelease = await this.mergeLock.acquire(undefined, () => this.isDisposed, 2_000, true, Boolean(deliveryTarget), deliveryTarget ? {
+          threadId, runId: finalRunId, operationId: finalOperationId, generation: finalGeneration, deliveryTarget,
+        } : undefined);
       } catch (error: any) {
         if (error instanceof MeshLockAcquisitionError && error.certainty === 'unconfirmed') {
           await this.markMergeHelperUnconfirmed(threadId, finalRunId, finalOperationId, finalGeneration, pendingNext, error.helper, error.message);
@@ -1217,7 +1224,7 @@ export class ExecutionController {
     operationId: string,
     generation: number,
     handoff: ExecutionNext | undefined,
-    helper: { pid?: number; birthId?: string; channelPath: string },
+    helper: { pid?: number; birthId?: string; channelPath: string; native?: ExecutionRun['mergeLockHelper'] extends infer H ? H extends { native?: infer N } ? N : never : never },
     reason: string,
   ): Promise<void> {
     try {
@@ -1256,7 +1263,7 @@ export class ExecutionController {
     let { mergeRelease } = params;
     let aborted = false;
     let abortReason = '';
-    let unconfirmedMergeHelper: { pid?: number; birthId?: string; channelPath: string } | undefined;
+    let unconfirmedMergeHelper: MeshLockHelperEvidence | undefined;
     type TrackedChild = ProcessIdentity & {
       process?: ChildProcess;
       descendants: ProcessIdentity[];
@@ -1298,6 +1305,12 @@ export class ExecutionController {
     stopTrackedChildren = async (): Promise<boolean> => {
       if (stopTrackedInFlight) return stopTrackedInFlight;
       const operation = (async () => {
+        if (mergeRelease && this.mergeLock.getNativeJobLease()) {
+          const stopped = await this.mergeLock.stopNativeJobSubtree(PROCESS_STOP_TIMEOUT_MS);
+          if (!stopped || registrationUnconfirmed) return false;
+          for (const tracked of trackedChildren.values()) tracked.stopConfirmed = true;
+          return true;
+        }
         let allStopped = trackedChildren.size > 0 || !registrationUnconfirmed;
         for (const tracked of trackedChildren.values()) {
           if (tracked.stopConfirmed) continue;
@@ -1593,7 +1606,7 @@ export class ExecutionController {
         try {
           const helper = this.mergeLock.getActiveHelperEvidence();
           const mergeReleased = await this.mergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
-          if (!mergeReleased) { unconfirmedStop = true; unconfirmedMergeHelper = helper; }
+          if (!mergeReleased) { unconfirmedStop = true; unconfirmedMergeHelper = this.mergeLock.getActiveHelperEvidence() || helper; }
           else mergeRelease = undefined;
         } catch {
           unconfirmedStop = true;
@@ -1618,7 +1631,7 @@ export class ExecutionController {
               if (unconfirmedMergeHelper) {
                 t.execution.run.mergeLockHelper = {
                   ...unconfirmedMergeHelper,
-                  reason: 'Merge helper release acknowledgement was not confirmed after phase execution.',
+                  reason: unconfirmedMergeHelper.reason || 'Merge helper release acknowledgement was not confirmed after phase execution.',
                   observedAt: new Date().toISOString(),
                 };
               }
@@ -2138,8 +2151,59 @@ export class ExecutionController {
         const expectedGeneration = identity?.generation ?? thread.execution?.generation;
         const expectedRound = identity?.round ?? thread.execution?.round;
         const pinnedTarget = thread.worktree?.deliveryTarget;
+        const transactionIdentity = stashRecovery.executionIdentity;
+        const transactionMatchesRun = thread.execution?.version !== 2 || Boolean(
+          transactionIdentity && transactionIdentity.runId === runId &&
+          transactionIdentity.operationId === expectedOperationId &&
+          transactionIdentity.generation === expectedGeneration &&
+          transactionIdentity.round === expectedRound,
+        );
         if (thread.execution?.version === 2 && expectedOperationId && expectedGeneration !== undefined &&
-            expectedRound !== undefined && pinnedTarget?.ref === stashRecovery.targetRef) {
+            expectedRound !== undefined && pinnedTarget?.ref === stashRecovery.targetRef && transactionMatchesRun) {
+          const hasLandingStash = Boolean(stashRecovery.stashSha);
+          const latest = this.taskStore.reloadTask(threadId);
+          const interrupted = Boolean(latest && (
+            latest.status === 'paused' || latest.cleanup || latest.execution?.run?.id !== runId ||
+            latest.execution.run.state === 'stopping' || latest.execution.run.unconfirmed
+          ));
+          if (interrupted) {
+            // A pause/delete owns the state transition now. Record the exact
+            // landed/stash recovery facts without changing its status, cleanup
+            // intent, or run identity; the matching native Job exit receipt is
+            // still required before a later resume may recover the worktree.
+            if (latest && latest.status === 'paused' && !latest.cleanup &&
+                latest.execution?.run?.id === runId && latest.execution.operationId === expectedOperationId &&
+                latest.execution.generation === expectedGeneration && latest.execution.round === expectedRound) {
+              try {
+                await this.transitionTask(threadId, (current) => {
+                  const control = current.execution;
+                  if (control?.version !== 2 || control.run?.id !== runId ||
+                      control.operationId !== expectedOperationId || control.generation !== expectedGeneration ||
+                      control.round !== expectedRound || current.status !== 'paused' || current.cleanup) {
+                    throw new Error('Pause identity changed while preserving landed stash recovery evidence.');
+                  }
+                  const pendingMessage = `Stash metadata cleanup remains pending (${stashRecovery.phase}): ${stashRecovery.error}`;
+                  current.worktree!.integration = {
+                    ...current.worktree!.integration, phase: 'blocked', sourceCommit: stashRecovery.sourceCommit,
+                    candidateCommit: stashRecovery.candidateCommit, targetOldCommit: stashRecovery.targetOldCommit,
+                    targetCommit: stashRecovery.targetCommit, targetPath: stashRecovery.checkoutPath,
+                    mergedCommit: stashRecovery.candidateCommit, stashRecoveryPending: true,
+                    stashRecoveryLockHeld: stashRecovery.stashRecoveryLockHeld,
+                    stashRestore: { status: 'stash_cleanup_uncertain', sha: stashRecovery.stashSha, error: pendingMessage },
+                    error: pendingMessage, updatedAt: new Date().toISOString(),
+                  };
+                  current.summary.lastOutputSnippet = pendingMessage;
+                });
+              } catch (recordError) {
+                return { ok: false, code: 'STASH_RECOVERY_LEDGER_PENDING',
+                  reason: `Pause intent was preserved, but landed stash recovery evidence remains only in its transaction journal: ${(recordError as Error).message}`,
+                  stage: 'merge', transient: false };
+              }
+            }
+            return { ok: false, code: 'MERGE_INTERRUPTED_STASH_RECOVERY_PENDING',
+              reason: 'The merge was interrupted by pause, deletion, or run invalidation. Its landed target and stash transaction are retained for exact-identity recovery after Job exit confirmation.',
+              stage: 'merge', transient: false };
+          }
           try {
             await this.transitionTask(threadId, (current) => {
               const control = current.execution;
@@ -2153,12 +2217,12 @@ export class ExecutionController {
                   current.worktree.deliveryTarget.ref !== stashRecovery.targetRef) {
                 throw new Error('The V2 merge identity or pinned delivery target changed before stash recovery was recorded.');
               }
-              const pendingMessage = `Stash metadata cleanup remains pending (${stashRecovery.phase}): ${stashRecovery.error}`;
+              const pendingMessage = `${hasLandingStash ? 'Stash metadata cleanup' : 'Landed merge transaction'} remains pending (${stashRecovery.phase}): ${stashRecovery.error}`;
               current.worktree.integration = {
                 ...current.worktree.integration, phase: 'blocked', sourceCommit: stashRecovery.sourceCommit,
                 candidateCommit: stashRecovery.candidateCommit, targetOldCommit: stashRecovery.targetOldCommit,
                 targetCommit: stashRecovery.targetCommit, targetPath: stashRecovery.checkoutPath,
-                mergedCommit: stashRecovery.candidateCommit, stashRecoveryPending: true,
+                mergedCommit: stashRecovery.candidateCommit, stashRecoveryPending: hasLandingStash, landingRecoveryPending: !hasLandingStash,
                 stashRecoveryLockHeld: stashRecovery.stashRecoveryLockHeld,
                 stashRestore: { status: 'stash_cleanup_uncertain', sha: stashRecovery.stashSha, error: pendingMessage },
                 error: pendingMessage, updatedAt: new Date().toISOString(),
@@ -2174,7 +2238,7 @@ export class ExecutionController {
               }
               current.summary.lastOutputSnippet = pendingMessage;
             });
-            return { ok: true, recoveryPending: 'stash_metadata' };
+            return { ok: true, recoveryPending: hasLandingStash ? 'stash_metadata' : 'landing_transaction' };
           } catch (recordError: any) {
             return {
               ok: false, code: 'STASH_RECOVERY_LEDGER_PENDING',
@@ -2189,10 +2253,27 @@ export class ExecutionController {
           stage: 'merge', transient: false,
         };
       }
-      if (await this.mergeCoordinator.hasLandedCandidate(threadId)) {
+      const currentBeforeFallback = this.taskStore.reloadTask(threadId);
+      const fallbackIdentityMatches = Boolean(currentBeforeFallback && currentBeforeFallback.execution?.version === 2 &&
+        currentBeforeFallback.execution.run?.id === runId &&
+        currentBeforeFallback.execution.operationId === (identity?.operationId || thread.execution?.operationId) &&
+        currentBeforeFallback.execution.generation === (identity?.generation ?? thread.execution?.generation) &&
+        currentBeforeFallback.execution.round === (identity?.round ?? thread.execution?.round) &&
+        currentBeforeFallback.execution.phase === 'merge' && currentBeforeFallback.status === 'merging' &&
+        currentBeforeFallback.execution.run.state !== 'stopping' && !currentBeforeFallback.execution.run.unconfirmed &&
+        !currentBeforeFallback.cleanup);
+      if (fallbackIdentityMatches && await this.mergeCoordinator.hasLandedCandidate(threadId)) {
         for (let retry = 0; retry < 3; retry++) {
           try {
             await this.transitionTask(threadId, (t) => {
+              const control = t.execution;
+              if (control?.version !== 2 || control.run?.id !== runId ||
+                  control.operationId !== (identity?.operationId || thread.execution?.operationId) ||
+                  control.generation !== (identity?.generation ?? thread.execution?.generation) ||
+                  control.round !== (identity?.round ?? thread.execution?.round) || control.phase !== 'merge' ||
+                  control.run.state === 'stopping' || control.run.unconfirmed || t.status !== 'merging' || t.cleanup) {
+                throw new Error('The merge run was interrupted or changed before landed-candidate settlement.');
+              }
               t.status = 'completed';
               if (t.worktree?.integration) {
                 t.worktree.integration.phase = 'merged';
@@ -2308,6 +2389,15 @@ export class ExecutionController {
     };
 
     if (result.ok) {
+      if (phase === 'merge' && result.recoveryPending === 'landing_transaction') {
+        await this.transitionTask(threadId, (t) => {
+          validateRunMatch(t);
+          if (!t.worktree?.integration?.landingRecoveryPending || !t.worktree.integration.mergedCommit) throw new Error('Landed transaction recovery evidence changed before the V2 run settled.');
+          t.status = 'reviewing'; t.execution!.run = undefined; t.execution!.queue = undefined; t.execution!.next = undefined;
+          t.execution!.lastOutcome = { code: 'LANDING_RECOVERY_PENDING', reason: t.worktree.integration.error || 'The landed target checkout still requires synchronization.', at: new Date().toISOString() };
+        });
+        return;
+      }
       if (phase === 'merge' && result.recoveryPending === 'stash_metadata') {
         await this.transitionTask(threadId, (t) => {
           validateRunMatch(t);
@@ -2886,6 +2976,7 @@ export class ExecutionController {
         pid: run.mergeLockHelper.pid,
         birthId: run.mergeLockHelper.birthId,
         channelPath: run.mergeLockHelper.channelPath,
+        native: run.mergeLockHelper.native,
       });
       const captured = thread.execution;
       const capturedRun = captured.run ? structuredClone(captured.run) : undefined;
