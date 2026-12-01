@@ -75,10 +75,7 @@ function createBridgeHost(options = {}) {
     { ...(options.executionControllerOptions || {}), ownsRuns: false, admissionEnabled: startupAdmission.ready },
   );
   const dispatcher = new AsyncDispatcher(taskStore, resolver, { admitted: startupAdmission.ready });
-  const reason = startupAdmission.ready ? undefined :
-    (startupAdmission.blockers || []).slice(0, 5).map((item) => `${item.code}: ${item.evidence}`).join(' | ') ||
-    'runtime component preflight has not passed.';
-  const server = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner, reason, true);
+  const server = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner, startupAdmission, true);
   return { taskStore, detector, resolver, runner, callbackManager, registry, dispatcher, reworkController, executionController, server, startupAdmission };
 }
 

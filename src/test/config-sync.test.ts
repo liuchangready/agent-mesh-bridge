@@ -76,7 +76,7 @@ describe('ConfigSyncService - single MCP registration per agent', () => {
     assert.ok(!tomlAgain.includes('cross-agent-bridge'));
   });
 
-  test('adds reviewer session forwarding to an existing Codex registration', async () => {
+  test('forwards the reviewer session and run in an existing Codex registration', async () => {
     const configPath = path.join(home, '.codex', 'config.toml');
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, [
@@ -90,7 +90,7 @@ describe('ConfigSyncService - single MCP registration per agent', () => {
     const sync = new ConfigSyncService(undefined, null, home);
     assert.strictEqual((await sync.syncAll()).success, true);
     const toml = fs.readFileSync(configPath, 'utf8');
-    assert.match(toml, /^env_vars = \["MESH_REVIEW_SESSION_ID"\]$/m);
+    assert.match(toml, /^env_vars = \["MESH_REVIEW_SESSION_ID", "MESH_REVIEW_RUN_ID"\]$/m);
     assert.match(toml, /^env = \{ MESH_CALLER_AGENT = "codex" \}$/m);
 
     assert.strictEqual((await sync.syncAll()).success, true);

@@ -269,6 +269,7 @@ export class CallbackManager extends EventEmitter {
       maxRetries: 0,
       extraEnv: {
         MESH_REVIEW_SESSION_ID: reviewerSessionId,
+        MESH_REVIEW_RUN_ID: identity.runId,
         MESH_REVIEW_THREAD_ID: thread.threadId,
         MESH_CALLER_AGENT: initiator,
       },

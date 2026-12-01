@@ -29,6 +29,22 @@ export function requireV2ExecutionEligibility(
   }
 }
 
+/** A restricted MCP connection can settle only the reviewer run that opened it. */
+export function isCurrentReviewerRun(thread: DelegationThread | undefined, runId: string | undefined): boolean {
+  const execution = thread?.execution;
+  const run = execution?.run;
+  return !!runId && thread?.reviewFlow === 'dedicated' && thread.status === 'reviewing' &&
+    thread.reviewBootstrap?.phase === 'confirmed' && thread.reviewerSessionCaptured === true &&
+    thread.callerSessionId === thread.reviewerSessionId && !thread.reviewBlocked && !thread.cleanup && !thread.archivedAt &&
+    execution?.version === 2 && execution.phase === 'review' &&
+    execution.purpose !== 'bootstrap' && !execution.next && run?.id === runId && run.role === 'reviewer' &&
+    run.state === 'active' && !run.purpose && !run.unconfirmed;
+}
+
+export function assertCurrentReviewerRun(thread: DelegationThread, runId: string): void {
+  if (!isCurrentReviewerRun(thread, runId)) throw new Error('The active reviewer run changed before its verdict could be recorded.');
+}
+
 /**
  * Validate execution eligibility under the v2 execution architecture.
  *

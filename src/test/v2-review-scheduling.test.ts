@@ -179,7 +179,7 @@ describe('v2 review scheduling through ExecutionController', () => {
       await fixture.controller.startExecution(noVerdict.threadId, 'review');
       const noVerdictFailed = await waitFor(fixture, noVerdict.threadId, current => current.status === 'failed');
       assert.equal(noVerdictFailed.failure?.stage, 'review');
-      assert.match(noVerdictFailed.failure?.reason || '', /NO_VERDICT|without calling/i);
+      assert.match(noVerdictFailed.failure?.reason || '', /without recording a review verdict/i);
     } finally { await fixture.cleanup(); }
   });
 

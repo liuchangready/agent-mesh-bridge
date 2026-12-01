@@ -26,7 +26,7 @@ function initGitRepo(root: string): void {
 }
 
 import { TaskStore } from '../bridge/task-store';
-import { makeBootstrapExecution } from './unified-execution-fixture';
+import { createThread, makeBootstrapExecution } from './unified-execution-fixture';
 import { AgentDetector } from '../bridge/agent-detector';
 import { ActiveAgentResolver } from '../bridge/active-agent-resolver';
 import { AutonomousRunner } from '../bridge/autonomous-runner';
@@ -53,6 +53,8 @@ import {
   writeReviewerBootstrapToken,
 } from '../bridge/reviewer-bootstrap';
 import { DelegationRound } from '../bridge/types';
+import type { CutoverBlocker } from '../bridge/shutdown-preflight';
+import { createTaskWorktree, gitOutput, resolveGitRepository } from '../bridge/git-worktree';
 import { WindowWorkspace, WorkspaceRegistry, physicalDirectory } from '../bridge/workspace';
 
 const { createBridgeHost } = require('../../bin/agent-bridge-mcp.cjs') as { createBridgeHost: (options?: any) => any };
@@ -420,6 +422,105 @@ describe('MCPServer Protocol Tests', () => {
     assert.strictEqual(res.id, 1);
     assert.strictEqual(res.result.serverInfo.name, 'agent-mesh-bridge');
     assert.ok(res.result.capabilities.tools);
+  });
+
+  test('a startup-blocked MCP host records verdicts only for the current reviewer of an unrelated v2 merge', async (t) => {
+    const mergeThreadId = 'thread_unconfirmed_native_merge';
+    const blockers = [
+      { code: 'NATIVE_MERGE_LEASE_UNCONFIRMED', threadId: mergeThreadId, evidence: 'Native merge release is not confirmed.' },
+      { code: 'RUNTIME_PROCESS_IDENTITY_UNVERIFIED', threadId: mergeThreadId, evidence: 'Validation child has no birth ID.' },
+      { code: 'RUNTIME_OLD_PROCESS_ALIVE', threadId: mergeThreadId, evidence: 'The native merge host is alive.' },
+    ];
+    const createBlockedHost = (extraBlockers: CutoverBlocker[] = []) => createBridgeHost({
+      taskStore, detector, resolver, runner, callbackManager,
+      v2StartupAdmission: { ready: false, blockers: [...blockers, ...extraBlockers] },
+    });
+    const host = createBlockedHost();
+    t.after(() => { host.executionController.dispose(); host.reworkController.dispose(); });
+    const savedSession = process.env.MESH_REVIEW_SESSION_ID;
+    const savedRun = process.env.MESH_REVIEW_RUN_ID;
+    t.after(() => {
+      if (savedSession === undefined) delete process.env.MESH_REVIEW_SESSION_ID;
+      else process.env.MESH_REVIEW_SESSION_ID = savedSession;
+      if (savedRun === undefined) delete process.env.MESH_REVIEW_RUN_ID;
+      else process.env.MESH_REVIEW_RUN_ID = savedRun;
+    });
+    const startReview = (threadId: string, withWorktree = false) => {
+      const thread = createThread(threadId, 'review');
+      thread.status = 'reviewing';
+      thread.rounds[0].status = 'completed';
+      const { run } = makeBootstrapExecution(threadId);
+      thread.execution!.run = run;
+      if (withWorktree) {
+        thread.artifactDir = path.join(tempDir, 'tasks', threadId);
+        thread.worktree = createTaskWorktree(resolveGitRepository(process.cwd(), tempDir), threadId, tempDir, thread.artifactDir);
+        thread.workspace = { ...testWorkspace(process.cwd()), executionPath: thread.worktree.path };
+        fs.writeFileSync(path.join(thread.worktree.path, 'reviewed.txt'), 'reviewed change');
+      }
+      taskStore.upsertTask(thread);
+      process.env.MESH_REVIEW_SESSION_ID = thread.reviewerSessionId;
+      process.env.MESH_REVIEW_RUN_ID = run!.id;
+      return taskStore.reloadTask(threadId)!;
+    };
+
+    const review = startReview('thread_review_while_merge_is_protected');
+    const rework = { threadId: review.threadId, feedback: 'Fix the concrete defect found in review.' };
+    await assert.rejects(host.server.handleToolCall('dispatch_task', {
+      title: 'new work', prompt: 'must remain blocked', targetAgent: 'claude_code', workspaceRoot: process.cwd(),
+    }), /V2_STARTUP_BLOCKED/);
+    await assert.rejects(host.server.handleToolCall('resume_task', rework), /V2_STARTUP_BLOCKED/);
+    await assert.rejects(host.server.handleToolCall('request_rework', { ...rework, targetAgent: 'antigravity' }), /V2_STARTUP_BLOCKED/);
+    process.env.MESH_REVIEW_RUN_ID = 'different-review-run';
+    await assert.rejects(host.server.handleToolCall('request_rework', rework), /V2_STARTUP_BLOCKED/);
+    process.env.MESH_REVIEW_RUN_ID = review.execution!.run!.id;
+    process.env.MESH_REVIEW_SESSION_ID = 'different-review-session';
+    await assert.rejects(host.server.handleToolCall('request_rework', rework), /MESH_REVIEW_SESSION_ID=mismatch/);
+    process.env.MESH_REVIEW_SESSION_ID = review.reviewerSessionId;
+    assert.equal(taskStore.reloadTask(review.threadId)?.execution?.next, undefined);
+
+    const result = await host.server.handleToolCall('request_rework', rework);
+    assert.equal(result.round, 2);
+    const saved = taskStore.reloadTask(review.threadId)!;
+    assert.deepEqual(saved.execution?.next, { phase: 'develop', round: 2, sourceRunId: review.execution!.run!.id });
+    assert.equal(saved.execution?.run?.id, review.execution?.run?.id);
+    assert.equal(saved.receiverSessionId, review.receiverSessionId);
+    assert.equal(saved.rounds[1].prompt, rework.feedback);
+    await assert.rejects(host.server.handleToolCall('request_rework', rework), /V2_STARTUP_BLOCKED/);
+
+    const approval = startReview('thread_approve_while_merge_is_protected', true);
+    const targetRef = approval.worktree!.deliveryTarget!.ref;
+    const targetHead = gitOutput(process.cwd(), ['rev-parse', targetRef]);
+    const approved = await host.server.handleToolCall('approve_task', { threadId: approval.threadId, remarks: 'Verified' });
+    assert.equal(approved.status, 'QUEUED');
+    const approvedTask = taskStore.reloadTask(approval.threadId)!;
+    assert.equal(approvedTask.rounds.at(-1)?.type, 'approval');
+    assert.ok(approvedTask.worktree?.approvedCommit);
+    assert.equal(approvedTask.execution?.next?.phase, 'merge');
+    assert.equal(approvedTask.execution?.next?.sourceRunId, approval.execution?.run?.id);
+    assert.equal(approvedTask.execution?.run?.id, approval.execution?.run?.id);
+    assert.equal(gitOutput(process.cwd(), ['rev-parse', targetRef]), targetHead);
+    assert.deepEqual(await host.executionController.startExecution(approval.threadId, 'merge'),
+      { started: false, reason: 'V2_STARTUP_BLOCKED' });
+
+    const decision = startReview('thread_decision_while_merge_is_protected');
+    const request = { threadId: decision.threadId, question: 'Which behavior is intended?', resumePoint: 'continue_review' };
+    await assert.rejects(host.server.handleToolCall('request_task_decision', { ...request, resumePoint: 'continue_develop' }),
+      /V2_STARTUP_BLOCKED/);
+    const asked = await host.server.handleToolCall('request_task_decision', request);
+    assert.equal(asked.status, 'wait_decision');
+    const waiting = taskStore.reloadTask(decision.threadId)!;
+    assert.equal(waiting.decision?.sourceRunId, decision.execution?.run?.id);
+    assert.equal(waiting.execution?.run?.state, 'stopping');
+
+    const protectedReview = startReview(mergeThreadId);
+    await assert.rejects(host.server.handleToolCall('request_rework', { ...rework, threadId: protectedReview.threadId }), /V2_STARTUP_BLOCKED/);
+    const unverified = createBlockedHost([
+      { code: 'RUNTIME_COMPONENT_INVENTORY_UNVERIFIED', evidence: 'Inventory missing.' },
+    ]);
+    t.after(() => { unverified.executionController.dispose(); unverified.reworkController.dispose(); });
+    const noInventory = startReview('thread_review_without_inventory');
+    await assert.rejects(unverified.server.handleToolCall('request_rework', { ...rework, threadId: noInventory.threadId }), /V2_STARTUP_BLOCKED/);
+    assert.equal(taskStore.reloadTask(noInventory.threadId)?.execution?.next, undefined);
   });
 
   test('standalone stdio reads historical history but refuses retry without changing ledger files', async () => {

@@ -6,6 +6,27 @@ import {
   enterTaskFailure,
 } from './types';
 
+export const REVIEW_VERDICT_TOOLS: ReadonlySet<string> = new Set([
+  'request_rework', 'approve_task', 'request_merge_decision', 'request_task_decision', 'submit_merge_resolution',
+]);
+
+/** Read only failed Bridge verdict calls from Codex's structured tool events. */
+export function readCodexReviewStartupBlock(output: string | undefined): string | undefined {
+  let reason: string | undefined;
+  for (const line of output?.split(/\r?\n/) || []) {
+    if (!line.includes('V2_STARTUP_BLOCKED')) continue;
+    try {
+      const { type, item } = JSON.parse(line);
+      if (type === 'item.completed' && item?.type === 'mcp_tool_call' && item.server === 'agent-mesh-bridge' &&
+          item.status === 'failed' && REVIEW_VERDICT_TOOLS.has(item.tool) && typeof item.error?.message === 'string') {
+        const block = /(?:^|Mcp error: -32000:\s+)(V2_STARTUP_BLOCKED:[^\r\n]*)/.exec(item.error.message);
+        if (block) reason = block[1].slice(0, 1_200);
+      }
+    } catch { /* Non-JSON CLI output carries no tool status. */ }
+  }
+  return reason;
+}
+
 /** Human-readable one-liner used by the task tree and the detail panel. */
 export function describeReviewWake(state: ReviewWakeState): string {
   const parts: string[] = [];

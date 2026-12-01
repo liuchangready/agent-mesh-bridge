@@ -238,8 +238,8 @@ export class ConfigSyncService {
       MESH_CALLER_AGENT: 'codex',
       ...this.agentMcpEnv,
     });
-    // Codex must inherit the session ID from each reviewer launch.
-    const mcpBlock = `\n\n[mcp_servers.agent-mesh-bridge]\ncommand = "${resolveNodeCommand().replace(/\\/g, '/')}"\nargs = ["${normalizedScriptPath}", "--caller", "codex"]\nenv = ${codexEnv}\nenv_vars = ["MESH_REVIEW_SESSION_ID"]\n`;
+    // Codex must inherit the session and run IDs from each reviewer launch.
+    const mcpBlock = `\n\n[mcp_servers.agent-mesh-bridge]\ncommand = "${resolveNodeCommand().replace(/\\/g, '/')}"\nargs = ["${normalizedScriptPath}", "--caller", "codex"]\nenv = ${codexEnv}\nenv_vars = ["MESH_REVIEW_SESSION_ID", "MESH_REVIEW_RUN_ID"]\n`;
 
     fs.writeFileSync(tomlPath, cleanToml + mcpBlock, 'utf8');
 
