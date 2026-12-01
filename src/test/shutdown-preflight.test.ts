@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { inspectShutdownPreflight, inspectV2RuntimeActivation, loadShutdownPreflightSnapshot, prepareRuntimePreflightSnapshot } from '../bridge/shutdown-preflight';
+import { createMergeRecoveryCheck, inspectShutdownPreflight, inspectV2RuntimeActivation, loadShutdownPreflightSnapshot, prepareRuntimePreflightSnapshot } from '../bridge/shutdown-preflight';
 import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
 import { getProcessBirthId, probeProcessIdentity, setProcessBirthIdProvider } from '../bridge/platform';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
@@ -621,8 +621,19 @@ test('runtime activation admits valid v2 recovery but requires exact component p
       ...loadShutdownPreflightSnapshot(storage), storageDir: storage, components,
       probe: (pid, birthId) => pid === 4242 && birthId === 'exited-native-host-birth' ? 'exited' : 'unknown',
     });
-    assert.equal(unresolvedNativeLease.ready, false, 'an active native lease remains blocking after its host PID exits');
-    assert.ok(unresolvedNativeLease.blockers.some((item) => item.code === 'NATIVE_MERGE_LEASE_UNCONFIRMED' && item.threadId === 'orphaned-native-merge'));
+    assert.equal(unresolvedNativeLease.ready, true, 'the native lease alone does not block general v2 startup');
+    assert.deepEqual(unresolvedNativeLease.blockers, []);
+    assert.ok(unresolvedNativeLease.mergeBlockers.some((item) => item.code === 'NATIVE_MERGE_LEASE_UNCONFIRMED' && item.threadId === 'orphaned-native-merge'));
+    const checkMergeRecovery = createMergeRecoveryCheck(storage, unresolvedNativeLease.mergeBlockers);
+    assert.equal(checkMergeRecovery('unrelated-task', 'review'), false);
+    assert.equal(checkMergeRecovery('unrelated-task', 'develop'), false);
+    assert.equal(checkMergeRecovery('unrelated-task', 'merge'), true, 'merge stays blocked after the native host exits without a receipt');
+    assert.equal(checkMergeRecovery('orphaned-native-merge', 'review'), true, 'protect the lease owner from conflicting work');
+    const startup = spawnSync(process.execPath, [path.join(packageRoot, 'bin', 'agent-bridge-preflight.cjs'), '--startup-admission'], {
+      encoding: 'utf8', windowsHide: true, env: { ...process.env, USERPROFILE: home, HOME: home },
+    });
+    assert.equal(startup.status, 2, 'the operator preflight continues to require all evidence');
+    assert.equal(JSON.parse(startup.stdout).startupAdmission.mergeBlockers[0].code, 'NATIVE_MERGE_LEASE_UNCONFIRMED');
     const unresolvedReceipt = JSON.parse(fs.readFileSync(`${mergeLockPath}.native-host.json`, 'utf8'));
     fs.writeFileSync(`${mergeLockPath}.native-host.json`, JSON.stringify({ ...unresolvedReceipt, state: 'released', launchers: [], releaseProof: { token: unresolvedReceipt.token } }));
     const missingReceiptProof = inspectV2RuntimeActivation({
@@ -632,6 +643,7 @@ test('runtime activation admits valid v2 recovery but requires exact component p
     assert.equal(missingReceiptProof.ready, false, 'a released label without a matching subtree proof cannot enable V2');
     assert.ok(missingReceiptProof.blockers.some((item) => item.code === 'PREFLIGHT_READ_ERROR' && item.evidence.includes('native merge release receipt')));
     fs.unlinkSync(`${mergeLockPath}.native-host.json`);
+    assert.equal(checkMergeRecovery('unrelated-task', 'merge'), true, 'a missing index is not release proof');
 
     const v2Task = { threadId: 'v2-daily-recovery', status: 'running', execution: { version: 2, run: {
       id: 'run-survives-v2-restart', owner: { pid: process.pid, birthId: getProcessBirthId(process.pid) }, state: 'active', step: 'develop',
@@ -668,6 +680,50 @@ test('runtime activation admits valid v2 recovery but requires exact component p
       pendingMergeTransactions: [], storageDir: storage, components });
     assert.equal(exited.ready, true, JSON.stringify(exited.blockers));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('runtime activation confines a v2 merge validation registration to merge and its owning task', () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-merge-registration-'));
+  const packageRoot = path.resolve(__dirname, '../..');
+  const inventory = runtimeInventory(packageRoot, cliPackageVersion);
+  const mergeOwner = {
+    threadId: 'merge-owner', status: 'paused', reviewFlow: 'dedicated',
+    execution: { version: 2, phase: 'merge' }, rounds: [], summary: {},
+  };
+  const record = path.join(storage, 'executions', 'merge-owner.json');
+  fs.mkdirSync(path.dirname(record));
+  fs.mkdirSync(path.join(storage, 'threads'));
+  fs.writeFileSync(path.join(storage, 'threads', 'merge-owner.json'), JSON.stringify(mergeOwner));
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), JSON.stringify([mergeOwner]));
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(inventory));
+  const report = () => inspectV2RuntimeActivation({
+    ...loadShutdownPreflightSnapshot(storage), storageDir: storage, components: inventory.components,
+  });
+  const registration = { threadId: mergeOwner.threadId, pid: 4141, childPid: 4242 };
+
+  try {
+    fs.writeFileSync(record, JSON.stringify({ ...registration, agent: 'merge-validation' }));
+    const current = report();
+    assert.equal(current.ready, true);
+    assert.deepEqual(current.mergeBlockers.map(item => item.code), [
+      'RUNTIME_PROCESS_IDENTITY_UNVERIFIED', 'RUNTIME_PROCESS_IDENTITY_UNVERIFIED',
+    ]);
+    const pending = createMergeRecoveryCheck(storage, current.mergeBlockers);
+    assert.equal(pending('other', 'review'), false);
+    assert.equal(pending('other', 'develop'), false);
+    assert.equal(pending('other', 'merge'), true);
+    assert.equal(pending(mergeOwner.threadId, 'review'), true);
+
+    fs.writeFileSync(record, JSON.stringify({ ...registration, agent: 'codex' }));
+    const unverified = report();
+    assert.equal(unverified.ready, false, 'unverified non-merge execution evidence still blocks startup');
+    assert.deepEqual(unverified.mergeBlockers, []);
+
+    fs.writeFileSync(record, '{}');
+    assert.equal(pending('other', 'merge'), true, 'invalid replacement cannot prove registration exit');
+    fs.unlinkSync(record);
+    assert.equal(pending('other', 'merge'), false, 'ended registration no longer blocks the next merge');
+  } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
 test('retained v2 deletion artifacts do not block ordinary recovery when run exit is settled', () => {

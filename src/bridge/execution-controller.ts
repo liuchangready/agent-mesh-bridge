@@ -106,6 +106,7 @@ function mergeQueueTime(task: DelegationThread): number {
 export interface ExecutionControllerOptions {
   storageDir?: string;
   admissionEnabled?: boolean;
+  pendingMergeRecovery?: (threadId: string, phase: ExecutionPhase) => boolean;
   ownsRuns?: boolean;
   defaultBudgetLimitMs?: number;
   streamSyncIntervalMs?: number;
@@ -126,6 +127,7 @@ export class ExecutionController {
   private readonly storageDir: string;
   private readonly defaultBudgetLimitMs: number;
   private readonly admissionEnabled: boolean;
+  private readonly pendingMergeRecovery?: ExecutionControllerOptions['pendingMergeRecovery'];
   public readonly ownsRuns: boolean;
   private readonly checkpointIntervalMs: number;
   private readonly retryBackoffsMs: number[];
@@ -156,6 +158,7 @@ export class ExecutionController {
     this.storageDir = options?.storageDir || path.dirname(taskStore.getStoragePath());
     this.defaultBudgetLimitMs = options?.defaultBudgetLimitMs ?? DEFAULT_EXECUTION_BUDGET_MS;
     this.admissionEnabled = options?.admissionEnabled !== false;
+    this.pendingMergeRecovery = options?.pendingMergeRecovery;
     this.ownsRuns = options?.ownsRuns !== false;
     this.checkpointIntervalMs = options?.streamSyncIntervalMs ?? 5_000;
     this.retryBackoffsMs = options?.retryBackoffsMs ?? AUTO_RETRY_BACKOFFS_MS;
@@ -654,6 +657,7 @@ export class ExecutionController {
     const role: 'developer' | 'reviewer' = phase === 'develop' ? 'developer' : 'reviewer';
 
     if (options?.onMergeAdmission && phase !== 'merge') return { started: false, reason: 'candidate_changed' };
+    if (this.pendingMergeRecovery?.(threadId, phase)) return { started: false, reason: 'merge_recovery_pending' };
     const blocker = this.v2StartBlocker(thread, phase);
     if (blocker) return { started: false, reason: blocker };
 
@@ -3652,7 +3656,8 @@ export class ExecutionController {
       // Skip a task that changed or was blocked on its own prerequisites.
       // Once global-lock admission was attempted, wait for a release or next scan.
       if (attempted || result.started || result.reason === 'merge_lock_busy' ||
-          result.reason === 'merge_lock_error' || result.reason === 'merge_lock_unconfirmed') break;
+          result.reason === 'merge_lock_error' || result.reason === 'merge_lock_unconfirmed' ||
+          result.reason === 'merge_recovery_pending') break;
       if (result.reason === 'run_busy') {
         const current = this.taskStore.getTask(candidate.threadId)?.execution;
         const run = current?.run;

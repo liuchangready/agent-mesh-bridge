@@ -8,6 +8,7 @@ import type { DelegationThread } from '../bridge/types';
 import { listPendingModelApprovals, submitModelApprovalDecision, type ModelApprovalRequest } from '../bridge/model-approval';
 import { MockMcpClient, MockScenario } from './fixtures/mock-agent-protocol';
 import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
+import { MeshFileLock } from '../bridge/mesh-file-lock';
 
 function git(cwd: string, ...args: string[]): string {
   const executable = process.env.MESH_GIT_PATH || (process.platform === 'win32' ? 'D:/Git/cmd/git.exe' : 'git');
@@ -80,7 +81,12 @@ async function waitForModelApprovalRequest(storage: string): Promise<ModelApprov
   throw new Error(`Timed out waiting for a model approval request; storage=${storage}`);
 }
 
-async function fixture(t: TestContext, scenario: MockScenario, delayResident = false) {
+async function fixture(
+  t: TestContext,
+  scenario: MockScenario,
+  delayResident = false,
+  beforeStart?: (storage: string, repo: string, base: string) => Promise<void>,
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'amb-e2e-'));
   const repo = path.join(root, 'repo');
   const home = path.join(root, 'home');
@@ -130,6 +136,7 @@ async function fixture(t: TestContext, scenario: MockScenario, delayResident = f
   git(repo, 'add', '.');
   git(repo, 'commit', '-m', 'isolated fixture base');
   const base = git(repo, 'rev-parse', 'HEAD');
+  await beforeStart?.(storage, repo, base);
 
   // Explicit allowlist: real provider credentials, CLI paths, homes and mesh
   // identities cannot enter a fixture from the developer's environment.
@@ -186,10 +193,13 @@ async function fixture(t: TestContext, scenario: MockScenario, delayResident = f
     "const { createBridgeHost } = require(pkg + '/bin/agent-bridge-mcp.cjs');",
     "const { WindowWorkspace } = require(pkg + '/out/bridge/workspace');",
     "const { ExecutionController } = require(pkg + '/out/bridge/execution-controller');",
+    "const { createMergeRecoveryCheck } = require(pkg + '/out/bridge/shutdown-preflight');",
     'const host = createBridgeHost();',
     "if (!host.startupAdmission.ready) throw Error(JSON.stringify(host.startupAdmission));",
     'host.executionController.dispose();',
-    'const controller = new ExecutionController(host.taskStore, host.runner, host.callbackManager, host.reworkController.getMergeCoordinator(), host.registry, { standingScanIntervalMs: gate ? 0 : 500 });',
+    'const controller = new ExecutionController(host.taskStore, host.runner, host.callbackManager, host.reworkController.getMergeCoordinator(), host.registry, {',
+    '  standingScanIntervalMs: gate ? 0 : 500, pendingMergeRecovery: createMergeRecoveryCheck(storage, host.startupAdmission.mergeBlockers),',
+    '});',
     'const window = new WindowWorkspace(storage, [process.cwd()]);',
     'window.advertiseExecutionOwner();',
     "process.on('exit', () => window.dispose());",
@@ -279,6 +289,60 @@ test('resident Bridge takes over after submitter exits and delivers three rounds
   const summary = await f.resident.tool('get_task_summary', { threadId: f.threadId });
   assert.equal(summary.status, 'completed');
   assert.ok(summary.finalSummary);
+  f.finish();
+});
+
+test('Windows native merge recovery lets an unrelated reviewer hand off rework and queue approval over stdio', {
+  skip: process.platform !== 'win32', timeout: 150_000,
+}, async t => {
+  const owner = 'thread_unrelated_merge';
+  let mergeLock: MeshFileLock;
+  let release: (() => void) | undefined;
+  const f = await fixture(t, { rounds: 2 }, false, async (storage, repo, base) => {
+    const now = new Date().toISOString();
+    const deliveryTarget = { branch: 'master', ref: 'refs/heads/master', repositoryPath: repo, checkoutPath: repo, baseCommit: base };
+    const task = {
+      threadId: owner, reviewFlow: 'dedicated', status: 'paused', currentRound: 1, createdAt: now, updatedAt: now,
+      rounds: [], summary: {}, execution: {
+        version: 2, phase: 'merge', revision: 1, generation: 1, operationId: 'active-merge-operation', round: 1,
+      },
+    };
+    fs.writeFileSync(path.join(storage, 'threads', owner + '.json'), JSON.stringify(task));
+    fs.writeFileSync(path.join(storage, 'delegation_threads.json'), JSON.stringify([task]));
+    fs.mkdirSync(path.join(storage, 'executions'));
+    fs.writeFileSync(path.join(storage, 'executions', owner + '.json'), JSON.stringify({
+      threadId: owner, agent: 'merge-validation', pid: process.pid, childPid: process.pid,
+    }));
+    mergeLock = new MeshFileLock(path.join(storage, 'merge.lock'));
+    release = await mergeLock.acquire(undefined, undefined, 5_000, true, true, {
+      threadId: owner, runId: 'active-merge-run', operationId: task.execution.operationId, generation: 1, deliveryTarget,
+    });
+    assert.ok(release, 'the unrelated task owns a real native Windows merge lease');
+    t.after(async () => { if (release) await mergeLock.releaseAndConfirm(release, 10_000); });
+  });
+
+  const approved = await waitForTask(f.root, f.threadId, task => task.status === 'queued' &&
+    !task.execution?.run && (task.execution?.next?.phase ?? task.execution?.phase) === 'merge', 60_000);
+  assert.ok(approved.worktree?.approvedCommit);
+  assert.deepEqual(trace(f.root).filter(entry => entry.kind === 'reviewer.verdict').map(entry => entry.tool),
+    ['request_rework', 'approve_task']);
+  assert.deepEqual(trace(f.root).filter(entry => entry.kind === 'agent.start' && entry.role === 'worker').map(entry => entry.round), [1, 2]);
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.base);
+  assert.equal(fs.existsSync(path.join(f.root, 'validation.jsonl')), false);
+
+  assert.ok(await mergeLock!.releaseAndConfirm(release!, 10_000));
+  release = undefined;
+
+  // The outstanding validation registration also blocks a new merge after the native lease releases.
+  const waiting = await f.resident.tool('get_thread_details', { threadId: f.threadId });
+  assert.equal(waiting.status, 'queued');
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.base);
+  fs.unlinkSync(path.join(f.storage, 'executions', owner + '.json'));
+
+  const completed = await waitForTask(f.root, f.threadId, task => task.status === 'completed' &&
+    task.worktree?.integration?.phase === 'merged' && !task.execution?.run, 60_000);
+  assert.equal(completed.worktree?.validation?.result, 'passed');
+  assert.equal(fs.readFileSync(path.join(f.repo, 'result.txt'), 'utf8'), 'round 2\n');
   f.finish();
 });
 

@@ -23,7 +23,8 @@ if (startupAdmission) {
   ];
   const report = inspectV2RuntimeActivation({ ...snapshot, storageDir, components });
   process.stdout.write(`${JSON.stringify({ storageDir, taskCount: snapshot.tasks.length, processOwnerRecords: snapshot.owners.length, startupAdmission: report }, null, 2)}\n`);
-  process.exitCode = report.ready ? 0 : 2;
+  // The operator check covers all phases, even if non-merge scheduling can start.
+  process.exitCode = report.ready && report.mergeBlockers.length === 0 ? 0 : 2;
   return;
 }
 const components = [{ component: 'standalone-mcp', version: expectedVersion, source: 'this package' }];
