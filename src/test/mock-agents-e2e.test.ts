@@ -342,12 +342,27 @@ test('mock v2 pause/resume: same task, sessions and delivery through all four ph
     assert.equal(running.threadId, f.threadId);
     assert.equal(running.worktree?.path, worktree);
 
+    const pauseStarted = performance.now();
     const pausedByMcp = await f.client.tool('pause_task', { threadId: f.threadId, reason: `E2E pause at ${phase}` });
+    const pauseResponseMs = performance.now() - pauseStarted;
     assert.ok(['PAUSED', 'STOPPING'].includes(pausedByMcp.status), JSON.stringify(pausedByMcp));
-    const paused = await waitForTask(f.root, f.threadId, task => task.status === 'paused' && !task.execution?.run);
+    const paused = await waitForTask(f.root, f.threadId, task => task.status === 'paused' && !task.execution?.run,
+      phase === 'merge' ? 30_000 : undefined);
+    t.diagnostic(`${phase} pause: MCP ${pauseResponseMs.toFixed(0)}ms, settled ${(performance.now() - pauseStarted).toFixed(0)}ms`);
     assert.equal(paused.execution?.phase, executionPhase, `pause must preserve ${phase}`);
     assert.equal(paused.execution?.round, round, 'pause must preserve the round');
     if (heldValidation) assert.equal(probeProcessIdentity(heldValidation.pid, heldValidation.birthId), 'exited', 'pause must stop the held validation child');
+    if (phase === 'merge' && process.platform === 'win32') {
+      assert.equal(running.execution.run.owner.pid, f.residentPid);
+      assert.notEqual(running.execution.run.owner.pid, f.client.child.pid);
+      const native = running.execution.run.mergeLockHelper?.native;
+      assert.ok(native, 'merge validation must run inside the resident native Job');
+      const receipt = JSON.parse(fs.readFileSync(native.statePath, 'utf8'));
+      assert.equal(receipt.state, 'released');
+      assert.equal(receipt.releaseProof?.run?.runId, oldRunId);
+      assert.equal(receipt.releaseProof?.subtreeExitConfirmed, true);
+      assert.equal(receipt.releaseProof?.activeProcesses, 0);
+    }
     if (gateEvent) {
       assert.ok(gateEvent.launchId);
       await waitForEvent(f.root, 'process.close', entry => entry.launchId === gateEvent.launchId);

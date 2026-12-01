@@ -1346,7 +1346,25 @@ export class ExecutionController {
         if (stopTrackedInFlight === operation) stopTrackedInFlight = undefined;
       }
     };
+    const nativeMerge = mergeRelease ? this.mergeLock.getNativeJobLease() : undefined;
+    const checkNativeMergePause = () => {
+      if (!nativeMerge || aborted || this.isDisposed || !trackedChildren.size) return;
+      let task: DelegationThread | undefined;
+      try { task = this.taskStore.reloadTask(threadId); } catch { return; }
+      const execution = task?.execution;
+      const run = execution?.run;
+      if (task?.status === 'paused' && task.interruption?.kind === 'paused' &&
+          execution?.version === 2 && execution.phase === 'merge' &&
+          execution.operationId === operationId && execution.generation === generation &&
+          run?.id === runId && run.state === 'stopping' &&
+          run.mergeLockHelper?.native?.token === nativeMerge.token &&
+          run.owner.pid === params.ownerIdentity.pid && run.owner.birthId === params.ownerIdentity.birthId) {
+        abortFn();
+      }
+    };
+    const pauseWatcher = nativeMerge ? this.taskStore.watchTaskFile(threadId, checkNativeMergePause) : undefined;
     const checkpointTimer = setInterval(async () => {
+      checkNativeMergePause();
       if (aborted || this.isDisposed) return;
       for (const tracked of trackedChildren.values()) await refreshDescendants(tracked);
       if (aborted || this.isDisposed) return;
@@ -1582,6 +1600,7 @@ export class ExecutionController {
         reason: (err as Error)?.message || String(err),
       };
     } finally {
+      pauseWatcher?.close();
       clearInterval(checkpointTimer);
       guard.stop();
 
@@ -3173,7 +3192,10 @@ export class ExecutionController {
         // unknown and is deliberately retained for that owner to acknowledge.
         const current = this.taskStore.reloadTask(threadId);
         const currentRun = current?.execution?.run;
-        if (currentRun?.id === capturedRun.id && currentRun.child?.pid && currentRun.child.birthId) {
+        // The resident owner stops a shared native Job through its host. A
+        // launcher stop marker cannot stop that Job.
+        if (currentRun?.id === capturedRun.id && !currentRun.mergeLockHelper?.native &&
+            currentRun.child?.pid && currentRun.child.birthId) {
           try {
             if (!await this.stopRecordedChild(threadId, currentRun, cleanupToken)) {
               return this.taskStore.reloadTask(threadId) || marked;

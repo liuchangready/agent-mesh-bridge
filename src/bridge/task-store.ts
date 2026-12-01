@@ -850,6 +850,22 @@ export class TaskStore extends EventEmitter {
     }
   }
 
+  /** Wake a run owner when this task's durable record is replaced. */
+  public watchTaskFile(threadId: string, onChange: () => void): fs.FSWatcher | undefined {
+    const name = path.basename(this.threadFilePath(threadId));
+    try {
+      // Watch the directory so atomic replacements do not orphan the watch.
+      const watcher = fs.watch(this.threadsDir, { persistent: false }, (_event, changed) => {
+        if (!changed || changed === name) onChange();
+      });
+      watcher.on('error', () => watcher.close());
+      return watcher;
+    } catch {
+      // The owner's regular checkpoint also reads the durable record.
+      return undefined;
+    }
+  }
+
   private taskLockFilePath(threadId: string): string {
     const lockDir = path.join(this.storageDir, 'execution-locks');
     fs.mkdirSync(lockDir, { recursive: true });

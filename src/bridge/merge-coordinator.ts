@@ -374,6 +374,11 @@ export class MergeCoordinator {
     child.stdout?.setEncoding('utf8'); child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
     child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+    const closeResult = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
+      let childError: Error | undefined;
+      child.once('error', (error) => { childError = error; });
+      child.once('close', (code, signal) => resolve({ code, signal, error: childError }));
+    });
     let bound = false;
     try {
       const identity = await bindWindowsMergeJob(child, lease);
@@ -381,11 +386,7 @@ export class MergeCoordinator {
       await onChildPid?.(identity.pid, child, identity.birthId);
       bound = true;
       openWindowsMergeJob(child);
-      const closed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve, reject) => {
-        let childError: Error | undefined;
-        child.once('error', (error) => { childError = error; });
-        child.once('close', (code, signal) => resolve({ code, signal, error: childError }));
-      });
+      const closed = await closeResult;
       const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop();
       if (closed.code !== 0 || !line) throw new Error(`Native merge worker failed (${closed.code ?? closed.signal ?? 'unknown'}): ${stderr.trim() || closed.error?.message || 'no result received'}`);
       const response = JSON.parse(line) as { result?: MergeResult; error?: { message?: string } };
