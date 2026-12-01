@@ -21,6 +21,7 @@ import { detectRateLimitSignal } from './autonomous-runner';
 import { createReviewerLogWriter } from './reviewer-log';
 import { assertCanExecute } from './agent-capabilities';
 import { AutonomousRunner } from './autonomous-runner';
+import type { ProcessScopeRef } from './process-scope';
 import type { NativeRunPreparationContext } from './native-session-compactor';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
 import { noteMergeFailure } from './merge-recovery';
@@ -164,6 +165,11 @@ export class CallbackManager extends EventEmitter {
         // it so v2 can clear the child binding and consume its durable handoff.
         await onChildPid?.(pid, childProc, childBirthId);
       },
+      onProcessScopeReserved: (scope: ProcessScopeRef) => {
+        const controller = ExecutionController.getInstance();
+        if (!controller) throw new Error('V2 reviewer bootstrap cannot reserve a Windows process scope without its controller.');
+        return controller.reserveProcessScope(scope, { phase: 'review', round: identity.round, purpose: 'bootstrap' });
+      },
     }).then((result) => {
       // Redact after stream assembly so a credential split across chunks is also removed.
       const redact = (text: string) => text.replaceAll(tokenRecord.token, '[redacted]');
@@ -288,6 +294,13 @@ export class CallbackManager extends EventEmitter {
           return { ok: false, reason: 'V2 reviewer run or task state changed before spawn.' };
         }
         return { ok: true };
+      },
+      onProcessScopeReserved: (scope: ProcessScopeRef) => {
+        const controller = ExecutionController.getInstance();
+        if (!controller) throw new Error('V2 reviewer cannot reserve a Windows process scope without its controller.');
+        return controller.reserveProcessScope(scope, {
+          phase: 'review', round: identity.round, purpose: thread.execution?.purpose,
+        });
       },
       onStdoutChunk: (chunk) => reviewerLog.write(chunk),
       onStderrChunk: (chunk) => reviewerLog.write(chunk),

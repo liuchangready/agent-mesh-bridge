@@ -148,7 +148,7 @@ internal static class WindowsJob
         return text.Append('\\', 2 * backslashes).Append('"').ToString();
     }
 
-    private static Child Launch(IntPtr job, string[] args, bool inheritedJob = false)
+    private static Child Launch(IntPtr job, string[] args, bool inheritedJob = false, int commandIndex = 4)
     {
         var info = new Startup { Size = (uint)Marshal.SizeOf(typeof(Startup)), Flags = 0x100 };
         IntPtr bytes = IntPtr.Zero;
@@ -183,12 +183,12 @@ internal static class WindowsJob
             if (mode == "cmd" || mode.EndsWith(":cmd", StringComparison.Ordinal))
             {
                 string shell = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
-                line = Quote(shell) + " /d /s /c \"" + string.Join(" ", args, 4, args.Length - 4) + "\"";
+                line = Quote(shell) + " /d /s /c \"" + string.Join(" ", args, commandIndex, args.Length - commandIndex) + "\"";
             }
             else
             {
-                var fragments = new string[args.Length - 4];
-                for (int i = 4; i < args.Length; i++) fragments[i - 4] = Quote(args[i]);
+                var fragments = new string[args.Length - commandIndex];
+                for (int i = commandIndex; i < args.Length; i++) fragments[i - commandIndex] = Quote(args[i]);
                 line = string.Join(" ", fragments);
             }
             Child child;
@@ -216,12 +216,30 @@ internal static class WindowsJob
         return accounting.Active;
     }
 
-    private static void Complete(string prefix)
+    private static void Complete(string prefix, Dictionary<string, object> scope, string result,
+        string notStartedPhase = null, string observedGate = null)
     {
         string temporary = prefix + ".tmp";
         using (var receipt = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
-            receipt.WriteByte(49);
+            byte[] bytes;
+            if (scope == null) bytes = Encoding.UTF8.GetBytes("1");
+            else {
+                var proof = new Dictionary<string, object>(scope);
+                proof["gate"] = "closed"; proof["activeProcesses"] = 0; proof["result"] = result;
+                proof["receiptSource"] = "windows-job-helper-v1";
+                if (result == "not_started") {
+                    proof["notStartedPhase"] = notStartedPhase ?? "unclassified";
+                    proof["observedGate"] = observedGate ?? "absent";
+                }
+                proof["completedAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                long launcherCreated, launcherExited, launcherKernel, launcherUser;
+                Check(GetProcessTimes(GetCurrentProcess(), out launcherCreated, out launcherExited, out launcherKernel, out launcherUser), "Read completed launcher identity");
+                proof["launcherPid"] = (int)GetCurrentProcessId();
+                proof["launcherBirthId"] = launcherCreated.ToString(CultureInfo.InvariantCulture);
+                bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(proof));
+            }
+            receipt.Write(bytes, 0, bytes.Length);
             receipt.Flush(true);
         }
         File.Move(temporary, prefix + ".done");
@@ -252,17 +270,38 @@ internal static class WindowsJob
         IntPtr owner = IntPtr.Zero;
         IntPtr job = IntPtr.Zero;
         Child child = new Child();
+        Dictionary<string, object> scope = null;
         try
         {
+            string mode = args[3];
+            bool sharedJob = mode.StartsWith("shared-job:", StringComparison.Ordinal);
+            bool scopedMode = mode == "scope:direct" || mode == "scope:cmd";
+            int commandIndex = 4;
+            if (scopedMode)
+            {
+                try {
+                    var candidate = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(Convert.FromBase64String(args[4])));
+                    if (candidate == null || Value(candidate, "backend") != "windows-job" ||
+                        String.IsNullOrWhiteSpace(Value(candidate, "scopeId")) ||
+                        String.IsNullOrWhiteSpace(Value(candidate, "threadId")) ||
+                        String.IsNullOrWhiteSpace(Value(candidate, "runId")) ||
+                        String.IsNullOrWhiteSpace(Value(candidate, "operationId")) ||
+                        String.IsNullOrWhiteSpace(Value(candidate, "launchId")) ||
+                        String.IsNullOrWhiteSpace(Value(candidate, "generation")))
+                        throw new InvalidOperationException("Windows process scope identity is incomplete.");
+                    scope = candidate;
+                    commandIndex = 5;
+                } catch (Exception error) {
+                    throw new InvalidOperationException("Windows process scope reference is invalid.", error);
+                }
+            }
             owner = OpenProcess(OwnerAccess, false, uint.Parse(args[1], CultureInfo.InvariantCulture));
-            if (owner == IntPtr.Zero && Marshal.GetLastWin32Error() == 87) { Complete(prefix); return 125; }
+            if (owner == IntPtr.Zero && Marshal.GetLastWin32Error() == 87) { Complete(prefix, scope, "not_started", "before_bound_failure"); return 125; }
             Check(owner != IntPtr.Zero, "Open Bridge process");
             long created, unused1, unused2, unused3;
             Check(GetProcessTimes(owner, out created, out unused1, out unused2, out unused3), "Read Bridge process identity");
-            if (created.ToString(CultureInfo.InvariantCulture) != args[2]) { Complete(prefix); return 125; }
+            if (created.ToString(CultureInfo.InvariantCulture) != args[2]) { Complete(prefix, scope, "not_started", "before_bound_failure"); return 125; }
 
-            string mode = args[3];
-            bool sharedJob = mode.StartsWith("shared-job:", StringComparison.Ordinal);
             if (sharedJob)
             {
                 string jobName = mode.Substring("shared-job:".Length);
@@ -273,7 +312,13 @@ internal static class WindowsJob
                 Check(AssignProcessToJobObject(job, GetCurrentProcess()), "Bind merge launcher to merge Job Object");
                 long launcherCreated, launcherExited, launcherKernel, launcherUser;
                 Check(GetProcessTimes(GetCurrentProcess(), out launcherCreated, out launcherExited, out launcherKernel, out launcherUser), "Read merge launcher identity");
-                PublishMarker(prefix, ".bound", GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + ":" + launcherCreated.ToString(CultureInfo.InvariantCulture));
+                string sharedBound = GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + ":" + launcherCreated.ToString(CultureInfo.InvariantCulture);
+                if (scope != null) {
+                    var proof = new Dictionary<string, object>(scope);
+                    proof["pid"] = (int)GetCurrentProcessId(); proof["birthId"] = launcherCreated.ToString(CultureInfo.InvariantCulture);
+                    sharedBound = new JavaScriptSerializer().Serialize(proof);
+                }
+                PublishMarker(prefix, ".bound", sharedBound);
                 // The launcher is now a member of the host-owned Job. Do not
                 // retain another Job handle across the admission gate: if the
                 // host dies before or during worker creation, KILL_ON_JOB_CLOSE
@@ -287,20 +332,38 @@ internal static class WindowsJob
                 Check(job != IntPtr.Zero, "Create Job Object");
                 var limits = new ExtendedLimits { Basic = new BasicLimits { Flags = KillOnClose } };
                 Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))), "Set Job Object limits");
+                if (scope != null) {
+                    long launcherCreated, launcherExited, launcherKernel, launcherUser;
+                    Check(GetProcessTimes(GetCurrentProcess(), out launcherCreated, out launcherExited, out launcherKernel, out launcherUser), "Read launcher identity");
+                    var proof = new Dictionary<string, object>(scope);
+                    proof["pid"] = (int)GetCurrentProcessId(); proof["birthId"] = launcherCreated.ToString(CultureInfo.InvariantCulture);
+                    PublishMarker(prefix, ".bound", new JavaScriptSerializer().Serialize(proof));
+                }
             }
 
             // The business process starts only after the Bridge has bound this launcher to the run.
             var admission = System.Diagnostics.Stopwatch.StartNew();
-            while (!File.Exists(prefix + ".start"))
+            string gatePath = prefix + (scope == null ? ".start" : ".gate");
+            while (!File.Exists(gatePath))
             {
                 if (File.Exists(prefix + ".stop") || Exited(owner, 20) || admission.ElapsedMilliseconds >= 120000)
                 {
-                    Complete(prefix);
+                    string gateAtEnd = null;
+                    try { if (File.Exists(gatePath)) gateAtEnd = File.ReadAllText(gatePath); } catch (Exception) { }
+                    string phase = gateAtEnd == "stop" ? "stopped_before_allow" :
+                        (gateAtEnd == "allow" ? "cancelled_after_allow" : (Exited(owner, 0) ? "owner_exit_before_gate" : "gate_wait_ended"));
+                    Complete(prefix, scope, "not_started", phase, gateAtEnd ?? "absent");
                     return 125;
                 }
             }
-            if (File.Exists(prefix + ".stop") || Exited(owner, 0)) { Complete(prefix); return 125; }
-            child = Launch(job, args, sharedJob);
+            if ((scope != null && File.ReadAllText(gatePath) != "allow") || File.Exists(prefix + ".stop") || Exited(owner, 0))
+            {
+                string gateAtEnd = scope == null ? null : File.ReadAllText(gatePath);
+                string phase = gateAtEnd == "stop" ? "stopped_before_allow" :
+                    (gateAtEnd == "allow" ? "cancelled_after_allow" : "gate_wait_ended");
+                Complete(prefix, scope, "not_started", phase, gateAtEnd ?? "absent"); return 125;
+            }
+            child = Launch(job, args, sharedJob, commandIndex);
             if (sharedJob)
             {
                 bool childInJob;
@@ -335,7 +398,7 @@ internal static class WindowsJob
             }
             uint exitCode;
             Check(GetExitCodeProcess(child.Process, out exitCode), "Read child exit code");
-            Complete(prefix);
+            Complete(prefix, scope, "exited");
             return cancelled ? 125 : unchecked((int)exitCode);
         }
         catch (Exception error)
@@ -343,7 +406,9 @@ internal static class WindowsJob
             Console.Error.WriteLine("Bridge Windows Job: " + error.Message);
             if (child.Process == IntPtr.Zero)
             {
-                try { if (job == IntPtr.Zero || ActiveProcesses(job) == 0) Complete(prefix); } catch (Exception) { }
+                try { if (job == IntPtr.Zero || ActiveProcesses(job) == 0) Complete(prefix, scope,
+                    scope == null ? "exited" : "not_started", scope == null ? null : "launch_failed_after_allow",
+                    scope == null ? null : "allow"); } catch (Exception) { }
             }
             return 125;
         }
