@@ -2396,7 +2396,7 @@ export class ExecutionController {
     }
 
     const validateRunMatch = (t: DelegationThread) => {
-      if (!t.execution?.run || t.execution.run.id !== runId) {
+      if (t.execution?.version !== 2 || t.execution.run?.id !== runId) {
         throw new Error(`Stale run write aborted for ${threadId}: expected run ${t.execution?.run?.id}, got ${runId}`);
       }
       if (t.execution.run.state === 'stopping' || t.execution.run.unconfirmed || t.failure?.code === 'LAUNCH_UNCONFIRMED') {
@@ -2422,24 +2422,26 @@ export class ExecutionController {
       if (t.execution.phase !== phase) {
         throw new Error(`Stale phase write aborted for ${threadId}: expected phase ${t.execution.phase}, got ${phase}`);
       }
+      return t.execution;
     };
 
     const recordNext = (
       t: DelegationThread,
       nextPhase: ExecutionPhase,
-      round: number,
+      round?: number,
       purpose?: 'bootstrap' | 'merge_resolution',
     ) => {
-      validateRunMatch(t);
-      t.execution!.next = { phase: nextPhase, round, purpose, sourceRunId: runId };
-      t.execution!.phase = nextPhase;
-      t.execution!.round = round;
-      t.execution!.purpose = purpose;
-      t.execution!.run = undefined;
-      t.execution!.queue = undefined;
-      t.execution!.attempt = 0;
-      t.execution!.autoRetriesUsed = 0;
-      t.execution!.budget.spentActiveMs = 0;
+      const execution = validateRunMatch(t);
+      const nextRound = round ?? execution.round;
+      execution.next = { phase: nextPhase, round: nextRound, purpose, sourceRunId: runId };
+      execution.phase = nextPhase;
+      execution.round = nextRound;
+      execution.purpose = purpose;
+      execution.run = undefined;
+      execution.queue = undefined;
+      execution.attempt = 0;
+      execution.autoRetriesUsed = 0;
+      execution.budget.spentActiveMs = 0;
       t.status = 'queued';
     };
 
@@ -2474,17 +2476,7 @@ export class ExecutionController {
       // SUCCESS in this phase: Advance immediately to next phase!
       if (phase === 'develop') {
         // Develop succeeded -> advance directly to review!
-        await this.transitionTask(threadId, (t) => {
-          if (t.execution?.version === 2) recordNext(t, 'review', t.execution.round);
-          else {
-            validateRunMatch(t);
-            t.execution!.phase = 'review';
-            t.execution!.run = undefined;
-            t.execution!.attempt = 0;
-            t.execution!.autoRetriesUsed = 0;
-            t.execution!.budget.spentActiveMs = 0;
-          }
-        });
+        await this.transitionTask(threadId, (t) => recordNext(t, 'review'));
         const reviewStartRes = await this.startExecution(threadId, 'review');
         if (!reviewStartRes.started) {
           console.error(`[ExecutionController] Failed to auto-start review phase for ${threadId}:`, reviewStartRes);
@@ -2493,46 +2485,15 @@ export class ExecutionController {
         const verdict = (result as { ok: true; verdict?: string }).verdict;
         if (verdict === 'bootstrap' || (thread.reviewBootstrap?.phase === 'confirmed' && !thread.worktree?.approvedCommit && thread.rounds.length === 1 && thread.rounds[0].status !== 'completed')) {
           // Dedicated reviewer bootstrap confirmed -> advance directly to develop!
-          await this.transitionTask(threadId, (t) => {
-            if (t.execution?.version === 2) recordNext(t, 'develop', t.execution.round);
-            else {
-              validateRunMatch(t);
-              t.execution!.phase = 'develop';
-              t.execution!.purpose = undefined;
-              t.execution!.run = undefined;
-              t.execution!.attempt = 0;
-              t.execution!.autoRetriesUsed = 0;
-              t.execution!.budget.spentActiveMs = 0;
-            }
-          });
+          await this.transitionTask(threadId, (t) => recordNext(t, 'develop'));
           void this.startExecution(threadId, 'develop');
-        } else if (verdict === 'approve' || (thread.execution.version !== 2 && thread.worktree?.approvedCommit)) {
+        } else if (verdict === 'approve') {
           // Approved -> advance directly to merge!
-          await this.transitionTask(threadId, (t) => {
-            if (t.execution?.version === 2) recordNext(t, 'merge', t.execution.round);
-            else {
-              validateRunMatch(t);
-              t.execution!.phase = 'merge';
-              t.execution!.run = undefined;
-              t.execution!.attempt = 0;
-              t.execution!.autoRetriesUsed = 0;
-              t.execution!.budget.spentActiveMs = 0;
-            }
-          });
+          await this.transitionTask(threadId, (t) => recordNext(t, 'merge'));
           void this.startExecution(threadId, 'merge');
         } else if (verdict === 'rework' || thread.status === 'running') {
           // Rework requested -> advance directly to develop!
-          await this.transitionTask(threadId, (t) => {
-            if (t.execution?.version === 2) recordNext(t, 'develop', t.currentRound || t.execution.round);
-            else {
-              validateRunMatch(t);
-              t.execution!.phase = 'develop';
-              t.execution!.run = undefined;
-              t.execution!.attempt = 0;
-              t.execution!.autoRetriesUsed = 0;
-              t.execution!.budget.spentActiveMs = 0;
-            }
-          });
+          await this.transitionTask(threadId, (t) => recordNext(t, 'develop', t.currentRound || undefined));
           void this.startExecution(threadId, 'develop');
         } else if (verdict === 'wait_decision') {
           // Stays in wait_decision
@@ -2582,7 +2543,7 @@ export class ExecutionController {
         }
         t.queuePhase = undefined;
         const purpose = mergeReview || isMergeReview(t) ? 'merge_resolution' : undefined;
-        recordNext(t, 'review', t.execution!.round, purpose);
+        recordNext(t, 'review', undefined, purpose);
       });
       await this.startExecution(threadId, 'review');
       return;
@@ -2948,8 +2909,9 @@ export class ExecutionController {
 
   /**
    * Manual retry: creates a new generation, resets autoRetriesUsed and spentActiveMs.
+   * Executor changes can wait for approval before the guarded retry transition.
    */
-  public async retryOperation(threadId: string, by = 'user'): Promise<DelegationThread> {
+  public async retryOperation(threadId: string, prepare?: () => Promise<void>): Promise<DelegationThread> {
     if (!this.admissionEnabled) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -2958,11 +2920,7 @@ export class ExecutionController {
     requireV2ExecutionEligibility(thread, 'retry this task');
 
     const captured = thread.execution;
-    const updated = await this.transitionTask(threadId, (t) => {
-      const e = t.execution;
-      if (!e || e.version !== 2 || e.generation !== captured.generation || e.operationId !== captured.operationId || e.phase !== captured.phase) {
-        throw new Error(`Cannot retry task ${threadId}: execution identity changed`);
-      }
+    const assertRetryable = (t: DelegationThread, e: ExecutionControl) => {
       if (t.cleanup || e.next) throw new Error(`Cannot retry task ${threadId}: cleanup or handoff is pending`);
       if (t.status !== 'failed' && t.status !== 'queued') throw new Error(`Cannot retry task ${threadId}: state ${t.status} is not retryable`);
       if (e.queue?.notBefore) {
@@ -2977,6 +2935,18 @@ export class ExecutionController {
           throw new Error(`Cannot retry task ${threadId}: previous run exit is not confirmed`);
         }
       }
+    };
+    if (prepare) {
+      assertRetryable(thread, captured);
+      await prepare();
+    }
+
+    const updated = await this.transitionTask(threadId, (t) => {
+      const e = t.execution;
+      if (!e || e.version !== 2 || e.generation !== captured.generation || e.operationId !== captured.operationId || e.phase !== captured.phase) {
+        throw new Error(`Cannot retry task ${threadId}: execution identity changed`);
+      }
+      assertRetryable(t, e);
       if (e.phase === 'develop') {
         const round = t.rounds.find(entry => entry.round === e.round && entry.type !== 'approval');
         if (!round) throw new Error('Cannot retry execution: current work round is missing.');

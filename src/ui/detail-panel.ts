@@ -302,9 +302,9 @@ export class TaskDetailPanel {
 
   private async handleRetryFailedRound() {
     try {
-      const retried = await this.reworkController.retryFailedRound(this.currentThreadId);
+      const retried = await this.reworkController.retryTask(this.currentThreadId);
       vscode.window.showInformationMessage(
-        `正在重新执行任务 ${this.currentThreadId} 第 ${retried.round} 轮（保留原反馈与指令）...`,
+        `正在重新执行任务 ${this.currentThreadId} 第 ${retried.execution?.round ?? retried.currentRound} 轮（保留原反馈与指令）...`,
       );
       this.update();
     } catch (err: any) {

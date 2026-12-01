@@ -36,27 +36,8 @@ import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-executi
 import { SessionOwnershipStore, nativeSessionNamespace } from './session-ownership';
 import { captureCodexUsageBaseline, extractCodexThreadId, measureCodexUsageSince } from './codex-session';
 
-/** Default silence watchdog: 10 minutes (long model reasoning is not a hang). */
+/** Default output gap warning threshold. */
 export const DEFAULT_SILENCE_TIMEOUT_MS = 10 * 60 * 1000;
-
-/**
- * Antigravity asserts its own liveness when it parks the root agent:
- *
- *   root agent idle; waiting for 2 background task(s) to finish
- *
- * A build/emulator pipeline invoked through `run_command` then runs for tens of
- * minutes with the agent deliberately emitting nothing. Treating that silence as
- * a hang killed healthy rounds mid-build (and took the child pipeline process
- * tree down with them), so the declaration is matched and given its own budget.
- */
-const BACKGROUND_WAIT_LINE = /root agent idle;\s*waiting for \d+ background task/i;
-
-/**
- * How long a declared background wait may last before silence counts as a hang
- * again. Bounded so a wedged child process cannot park a round forever; the
- * overall round timeout still applies on top.
- */
-export const BACKGROUND_WAIT_BUDGET_MS = 45 * 60 * 1000;
 
 /**
  * Per-agent silence thresholds, overriding the default.
@@ -318,7 +299,7 @@ export interface RunOptions {
   title?: string;
   cwd?: string;
   timeoutMs?: number; // Overall process timeout, default 2 hours (120 mins)
-  silenceTimeoutMs?: number; // Silence watchdog timeout, default 10 minutes
+  silenceTimeoutMs?: number; // Output gap warning threshold
   sessionLease?: NativeSessionLease;
   /** The durable v2 run that owns every native process started for this turn. */
   executionIdentity?: {
@@ -752,12 +733,9 @@ export class AutonomousRunner {
       //      first newline (cmd.exe treats it as a command separator): the
       //      agent silently receives only the first line. `-p` is a boolean
       //      flag, so the prompt travels on stdin instead.
-      //   2. `--output-format json` prints one object when the process ends, so
-      //      stdout stays empty for the entire run and the 10-minute silence
-      //      watchdog used to kill healthy long tasks before their first byte.
-      //      `stream-json` emits `system/init` immediately and keeps streaming
-      //      assistant/tool events, which keeps the watchdog fed. Print mode
-      //      requires `--verbose` for that format.
+      //   2. `stream-json` exposes `system/init` and assistant/tool events as
+      //      they occur, while `json` only emits the final object. Print mode
+      //      requires `--verbose` for streaming JSON.
       const sharedArgs = [
         '-p',
         '--output-format',
@@ -1614,10 +1592,6 @@ export class AutonomousRunner {
       let isSettled = false;
       let childBindingError: string | undefined;
       let childCleanupError: string | undefined;
-      let lastActivityMono = startMono;
-      /** When the agent last declared it is waiting on a background task. */
-      let backgroundWaitStartedMono: number | undefined;
-      let watchdogTriggered = false;
       let maxTimerTriggered = false;
 
       // Response health metrics: process error code + real/continuous stream.
@@ -1873,16 +1847,10 @@ export class AutonomousRunner {
       };
 
       child.stdout?.on('data', (data) => {
-        lastActivityMono = monotonicNowMs();
         stdoutBytes += data.length;
         noteStreamChunk(data.length);
         const str = data.toString();
         stdoutData += str;
-        // A declared background wait is liveness, not a hang: record when the
-        // agent parked so the watchdog can grant it BACKGROUND_WAIT_BUDGET_MS.
-        if (BACKGROUND_WAIT_LINE.test(str)) {
-          backgroundWaitStartedMono = monotonicNowMs();
-        }
         stdoutPartialLine = scanLines(str, stdoutPartialLine, detectStructuredRateLimitSignal);
         const sessionLines = (sessionPartialLine + str).split(/\r?\n/);
         sessionPartialLine = sessionLines.pop() || '';
@@ -1904,7 +1872,6 @@ export class AutonomousRunner {
       });
 
       child.stderr?.on('data', (data) => {
-        lastActivityMono = monotonicNowMs();
         stderrBytes += data.length;
         noteStreamChunk(data.length);
         const str = data.toString();
@@ -2014,14 +1981,6 @@ export class AutonomousRunner {
           error =
             `Task ${cancellation.action} requested` +
             `${cancellation.by ? ` by ${cancellation.by}` : ''}: ${cancellation.reason}`;
-        } else if (watchdogTriggered) {
-          error = `Process terminated by watchdog: silent for more than ${Math.round(silenceTimeoutMs / 1000)}s without output`;
-          interruption = {
-            kind: 'watchdog',
-            reason: error,
-            at: new Date().toISOString(),
-            by: 'watchdog',
-          };
         } else if (maxTimerTriggered) {
           error = `Process terminated: exceeded maximum execution timeout of ${Math.round(timeoutMs / 1000)}s`;
           interruption = {

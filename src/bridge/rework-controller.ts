@@ -362,20 +362,13 @@ export class ReworkController {
     };
   }
 
-  public async retryFailedRound(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationRound> {
+  public async retryTask(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationThread> {
     this.assertExecutionAdmission('retry this task');
-    const thread = this.taskStore.getTask(threadId);
-    requireV2ExecutionEligibility(thread, 'retry this task');
-    if (this.retargetService.hasOverride(overrides)) {
-      await this.applyExecutorOverride(threadId, overrides, 'retry_task: executor switch');
-    }
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; retry was not started.');
-    await controller.retryOperation(threadId);
-    const updated = this.taskStore.getTask(threadId);
-    const round = updated?.rounds.find((entry) => entry.round === updated.execution?.round && entry.type !== 'approval');
-    if (!round) throw new Error(`Retry was accepted but round ${updated?.execution?.round ?? 'unknown'} is missing.`);
-    return round;
+    const prepare = this.retargetService.hasOverride(overrides)
+      ? () => this.applyExecutorOverride(threadId, overrides, 'retry_task: executor switch') : undefined;
+    return controller.retryOperation(threadId, prepare);
   }
   /**
    * Apply an approved executor override before resuming the existing operation.

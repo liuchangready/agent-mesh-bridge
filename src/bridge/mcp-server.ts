@@ -1530,35 +1530,15 @@ export class MCPServer {
       }
 
       case 'retry_task': {
-        let thread = this.taskStore.getTask(args.threadId);
-        if (thread?.execution && ExecutionController.getInstance()) {
-          const retried = await ExecutionController.getInstance()!.retryOperation(args.threadId);
-          return {
-            threadId: args.threadId,
-            status: 'RETRYING',
-            message: `Task ${args.threadId} retried with new generation.`,
-          };
-        }
-        const retried = await this.reworkController.retryFailedRound(args.threadId, {
+        await this.reworkController.retryTask(args.threadId, {
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
         });
-        thread = this.taskStore.getTask(args.threadId);
-        const routed =
-          thread && (args.targetAgent || args.model)
-            ? ` Now executing on ${thread.targetAgent}${thread.targetModel ? ` (${thread.targetModel})` : ''}.`
-            : '';
         return {
           threadId: args.threadId,
           status: 'RETRYING',
-          round: retried.round,
-          targetAgent: thread?.targetAgent,
-          targetModel: thread?.targetModel,
-          message:
-            `Retrying Round ${retried.round} in place: same prompt, same native session ` +
-            `(the failed round is reused, so the ledger will not show a duplicate round).${routed} ` +
-            `Conclude your turn and await the callback.`,
+          message: `Task ${args.threadId} retried with new generation.`,
         };
       }
 

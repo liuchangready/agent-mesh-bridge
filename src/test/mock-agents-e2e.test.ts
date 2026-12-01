@@ -497,6 +497,46 @@ for (const switchTool of ['retarget_task', 'resume_task'] as const) {
   });
 }
 
+test('mock v2 retry_task: approved model switch retries the failed round in its original developer session', { timeout: 180_000 }, async t => {
+  const f = await fixture(t, { rounds: 1, fault: 'nonzero-worker' });
+  const failed = await waitForTask(f.root, f.threadId, task => task.status === 'failed' && !task.execution?.run);
+  assert.equal(failed.failure?.stage, 'execution');
+  assert.equal(failed.rounds[0].assessment?.errorCode, 'NONZERO_EXIT');
+  assert.ok(failed.receiverSessionCaptured && failed.receiverSessionId);
+  const model = 'mock-worker-alternate';
+  fs.writeFileSync(path.join(f.root, 'mock-only.json'), JSON.stringify({ rounds: 1 }));
+
+  const [result, approval] = await Promise.all([
+    f.client.tool('retry_task', { threadId: f.threadId, model, modelRequestedByUser: true }),
+    (async () => {
+      const request = await waitForModelApprovalRequest(f.storage);
+      assert.equal(request.requestedModel, model);
+      const beforeApproval = await waitForTask(f.root, f.threadId, () => true);
+      assert.equal(beforeApproval.status, 'failed');
+      assert.equal(beforeApproval.targetModel, 'mock-worker');
+      assert.equal(beforeApproval.execution?.generation, failed.execution?.generation);
+      assert.ok(submitModelApprovalDecision({ id: request.id, status: 'approved', by: 'user', at: new Date().toISOString() }, f.storage));
+      return request;
+    })(),
+  ]);
+  assert.equal(result.status, 'RETRYING');
+  const completed = await waitForTask(f.root, f.threadId, task =>
+    task.status === 'completed' && task.worktree?.integration?.phase === 'merged' && !task.execution?.run, 90_000);
+  assert.equal(completed.receiverSessionId, failed.receiverSessionId);
+  assert.equal(completed.targetModel, model);
+  assert.equal(completed.modelApproval?.id, approval.id);
+  assert.equal(completed.modelApproval?.status, 'approved');
+  assert.deepEqual(completed.rounds.filter(round => round.type !== 'approval').map(round => [round.round, round.executorModel]), [[1, model]]);
+  const workers = trace(f.root).filter(entry => entry.kind === 'agent.start' && entry.threadId === f.threadId && entry.role === 'worker');
+  assert.deepEqual(workers.map(entry => [entry.round, entry.resume, entry.model]), [
+    [1, false, 'model="mock-worker"'],
+    [1, true, `model="${model}"`],
+  ]);
+  assert.ok(workers.every(entry => entry.sessionId === failed.receiverSessionId));
+  assert.notEqual(workers[0].runId, workers[1].runId);
+  f.finish();
+});
+
 for (const fault of ['empty-worker', 'nonzero-worker', 'no-verdict', 'bad-bootstrap-token'] as const) {
   test(`mock agents fail closed: ${fault}`, { timeout: 180_000 }, async t => {
     const f = await fixture(t, { rounds: 1, fault });

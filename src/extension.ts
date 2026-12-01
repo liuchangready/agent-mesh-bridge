@@ -1161,7 +1161,7 @@ export function activate(context: vscode.ExtensionContext) {
 
           if (choice.action === 'retry') {
             try {
-              await executionController.retryOperation(threadId);
+              await reworkController.retryTask(threadId);
             } catch (e: any) {
               vscode.window.showErrorMessage(`重试失败轮次失败: ${e.message}`);
               return;
@@ -1213,7 +1213,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         try {
-          const retried = await executionController.retryOperation(threadId);
+          const retried = await reworkController.retryTask(threadId);
           vscode.window.showInformationMessage(
             `已请求重新执行任务 ${threadId} 第 ${retried.execution?.round ?? retried.currentRound} 轮。`,
           );
