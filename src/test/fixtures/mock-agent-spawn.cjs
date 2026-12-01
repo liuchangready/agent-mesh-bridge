@@ -16,11 +16,15 @@ function event(kind, details) {
     JSON.stringify({ kind, at, pid: process.pid, ...details }));
 }
 childProcess.spawn = function(command, args, options) {
-  const isJob = command.endsWith('agent-bridge-windows-job.exe') && args[4] === process.execPath;
+  // ProcessScope mode passes a scope descriptor before the command.
+  const jobCommandIndex = args?.[3]?.startsWith('scope:') ? 5 : 4;
+  const isJob = command.endsWith('agent-bridge-windows-job.exe') && args[jobCommandIndex] === process.execPath;
   if ((command === process.execPath || isJob) && args.includes('exec') && args.includes('--ask-for-approval')) {
     const launchId = crypto.randomUUID();
     const agent = path.resolve(__dirname, '../../../out/test/fixtures/mock-agent.js');
-    const wrappedArgs = isJob ? [...args.slice(0, 5), agent, ...args.slice(5)] : [agent, ...args];
+    const wrappedArgs = isJob
+      ? [...args.slice(0, jobCommandIndex + 1), agent, ...args.slice(jobCommandIndex + 1)]
+      : [agent, ...args];
     const child = originalSpawn(command, wrappedArgs, {
       ...options, env: { ...options.env, MESH_MOCK_LAUNCH_ID: launchId },
     });

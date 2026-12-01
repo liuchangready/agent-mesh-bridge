@@ -1,4 +1,5 @@
-import { windowsJobFinished, windowsJobOf } from './windows-job';
+import { inspectWindowsProcessScopeEvidence, windowsJobFinished, windowsJobOf } from './windows-job';
+import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
 import { assertDedicatedTask } from './types';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -44,6 +45,11 @@ import {
 import { ConcurrencyPolicy, concurrencyPolicy } from './bridge-policy';
 import {
   assessRunLaunchEvidence,
+  hasAuthoritativeProcessScopeExit,
+  windowsScopeEvidenceMatchesRun,
+  windowsScopeNotStartedMatchesChild,
+  windowsScopeLauncherMatchesSubtree,
+  windowsScopeReceiptMatchesSubtree,
   sampleChildDescendants,
   isUnconfirmedLaunchAfterOwnerExit,
   registerRunChildV2,
@@ -126,7 +132,7 @@ export class ExecutionController {
   private readonly monotonicNow: () => number;
   private readonly wallClockNow: () => number;
   private readonly mergeLock: MeshFileLock;
-  private readonly activeExecutions = new Map<string, { abort: () => void; activeSinceMs: number; settled?: Promise<void> }>();
+  private readonly activeExecutions = new Map<string, { abort: () => void; activeSinceMs: number; settled?: Promise<void>; processScopes?: ProcessScopeRef[]; workerRunning?: boolean }>();
   private readonly startingExecutions = new Map<string, Promise<{ started: boolean; reason?: string; run?: ExecutionRun }>>();
   private readonly backoffTimers = new Map<string, NodeJS.Timeout>();
   private readonly threadTransitionChains = new Map<string, Promise<any>>();
@@ -189,8 +195,57 @@ export class ExecutionController {
     return this.storageDir;
   }
 
+  /** Persist one launch reservation before an ordinary Windows v2 helper is created. */
+  public async reserveProcessScope(
+    scope: ProcessScopeRef,
+    expected: { phase: 'develop' | 'review'; round: number; purpose?: 'bootstrap' | 'merge_resolution' },
+  ): Promise<void> {
+    if (scope.backend !== 'windows-job' || !scope.threadId || !scope.runId || !scope.operationId ||
+        !Number.isSafeInteger(scope.generation) || !scope.launchId || !scope.scopeId || scope.scopeId !== scope.id) {
+      throw new Error('Windows process scope has an incomplete durable identity.');
+    }
+    const expectedRole = expected.phase === 'develop' ? 'developer' : 'reviewer';
+    const expectedStatus = expected.phase === 'develop' ? 'running'
+      : expected.purpose === 'bootstrap' ? 'queued' : 'reviewing';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = this.taskStore.reloadTask(scope.threadId);
+      if (!current?.execution || current.execution.version !== 2) throw new Error('Process scope requires a v2 execution run.');
+      try {
+        await this.taskStore.transitionExecution(scope.threadId, current.execution.revision, task => {
+          const control = task.execution;
+          const active = control?.run;
+          if (task.threadId !== scope.threadId || task.cleanup || task.archivedAt || task.status !== expectedStatus ||
+              control?.version !== 2 || control.phase !== expected.phase || control.round !== expected.round ||
+              control.operationId !== scope.operationId || control.generation !== scope.generation || control.purpose !== expected.purpose ||
+              !active || active.id !== scope.runId || active.threadId !== scope.threadId ||
+              active.operationId !== scope.operationId || active.generation !== scope.generation || active.role !== expectedRole ||
+              active.state === 'stopping' || active.unconfirmed) {
+            throw new Error('Process scope reservation was invalidated before launcher creation.');
+          }
+          const scopes = active.processScopes || (active.processScopes = []);
+          if (scopes.some(item => item.scopeId === scope.scopeId || item.launchId === scope.launchId)) {
+            throw new Error('Duplicate process scope reservation.');
+          }
+          scopes.push(structuredClone(scope));
+        });
+        const local = this.activeExecutions.get(scope.threadId);
+        if (local && !local.processScopes?.some(item => item.scopeId === scope.scopeId)) {
+          (local.processScopes || (local.processScopes = [])).push(structuredClone(scope));
+        }
+        return;
+      } catch (error) {
+        if (/revision mismatch/i.test(String((error as Error)?.message || error)) && attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error('Could not durably reserve the Windows process scope after bounded CAS retries.');
+  }
+
   /**
-   * Probe whether owner and child processes recorded for a run are still alive.
+   * Inspect the owner identity and the run's authoritative child-scope evidence.
    */
   public inspectRunProcesses(run?: ExecutionControl['run']): {
     ownerStatus: 'alive' | 'exited' | 'unknown' | 'none';
@@ -203,19 +258,64 @@ export class ExecutionController {
     const ownerStatus = run.owner?.pid
       ? (run.owner.birthId ? probeProcessIdentity(run.owner.pid, run.owner.birthId) : 'unknown')
       : 'none';
+    const childSubtree = run.child?.pid
+      ? run.subtrees?.find(tree => tree.root.pid === run.child!.pid && tree.root.birthId === run.child!.birthId)
+      : undefined;
+    const childScopeMatches = childSubtree?.windowsJob?.backend === 'windows-job'
+      ? (run.processScopes || []).filter(scope => scope.scopeId === childSubtree.windowsJob!.scopeId && scope.runId === run.id &&
+        scope.id === childSubtree.windowsJob!.id && scope.prefix === childSubtree.windowsJob!.prefix &&
+        scope.launchId === childSubtree.windowsJob!.launchId && scope.threadId === run.threadId &&
+        scope.operationId === run.operationId && scope.generation === run.generation)
+      : [];
+    const childScope = childScopeMatches.length === 1 ? childScopeMatches[0] : undefined;
+    const childHasScopedJob = childSubtree?.windowsJob?.backend === 'windows-job';
+    const scopeStates = (run.processScopes || []).map(scope => {
+      if (scope.backend !== 'windows-job' || scope.threadId !== run.threadId || scope.runId !== run.id ||
+          scope.operationId !== run.operationId || scope.generation !== run.generation) return 'unknown' as const;
+      const inspection = inspectWindowsProcessScopeEvidence(scope);
+      if (!windowsScopeEvidenceMatchesRun(run, scope)) return 'unknown' as const;
+      return inspection.state;
+    });
+    const childScopeIndex = childScope ? (run.processScopes || []).findIndex(scope => scope.scopeId === childScope.scopeId) : -1;
+    const childScopeState = childScopeIndex >= 0 ? scopeStates[childScopeIndex] : undefined;
+    const scopeIds = new Set((run.processScopes || []).map(scope => scope.scopeId));
+    const allScopesExited = scopeStates.length > 0 && scopeIds.size === scopeStates.length && scopeStates.every(state => state === 'exited');
+    const notStartedChildMatches = windowsScopeNotStartedMatchesChild(run);
     const childStatus = run.child?.pid
-      ? (run.child.birthId ? probeProcessIdentity(run.child.pid, run.child.birthId) : 'unknown')
-      : 'none';
+      ? notStartedChildMatches ? 'exited' : childScopeState === 'exited' ? 'exited' : childScopeState === 'active' ? 'alive'
+        : childScopeState || childHasScopedJob ? 'unknown' : (run.child.birthId ? probeProcessIdentity(run.child.pid, run.child.birthId) : 'unknown')
+      : scopeStates.length ? allScopesExited ? 'exited' : scopeStates.includes('active') ? 'alive' : 'unknown' : 'none';
     let subtreeStatus: 'alive' | 'exited' | 'unknown' | 'none' = 'none';
     if (run.child?.pid && !run.subtrees) {
       // Older v2 records never persisted descendant identities. A dead root
       // cannot prove its detached descendants exited, so retain protection.
-      subtreeStatus = 'unknown';
-    } else if (run.subtrees?.length) {
+      // A complete, matching not_started Job receipt proves no business subtree was created.
+      subtreeStatus = notStartedChildMatches ? 'exited' : 'unknown';
+    } else if (run.subtrees?.length || scopeStates.length) {
       let sawUnknown = false;
       let sawAlive = false;
-      for (const subtree of run.subtrees) {
-        if (subtree.enumerationUnconfirmed || (subtree.windowsJob && !windowsJobFinished(subtree.windowsJob))) sawUnknown = true;
+      for (const subtree of run.subtrees || []) {
+        const scopeMatches = subtree.windowsJob?.backend === 'windows-job'
+          ? (run.processScopes || []).filter(item => item.scopeId === subtree.windowsJob!.scopeId && item.runId === run.id &&
+            item.id === subtree.windowsJob!.id && item.prefix === subtree.windowsJob!.prefix &&
+            item.launchId === subtree.windowsJob!.launchId && item.threadId === run.threadId &&
+            item.operationId === run.operationId && item.generation === run.generation)
+          : [];
+        const scope = scopeMatches.length === 1 ? scopeMatches[0] : undefined;
+        if (subtree.windowsJob?.backend === 'windows-job' && !scope) {
+          sawUnknown = true;
+          continue;
+        }
+        if (subtree.windowsJob?.backend === 'windows-job' && !windowsScopeLauncherMatchesSubtree(run, subtree)) {
+          sawUnknown = true;
+          continue;
+        }
+        const scopeState = scope?.backend === 'windows-job' ? windowsJobProcessScope.inspect(scope as ProcessScopeRef) : undefined;
+        if (scopeState === 'active') sawAlive = true;
+        else if (scopeState && scopeState !== 'exited') sawUnknown = true;
+        else if (subtree.windowsJob && !scope && !windowsJobFinished(subtree.windowsJob)) sawUnknown = true;
+        if (subtree.enumerationUnconfirmed && scopeState !== 'exited') sawUnknown = true;
+        if (scopeState) continue;
         for (const identity of [subtree.root, ...subtree.descendants]) {
           if (!identity?.pid || !identity.birthId) {
             sawUnknown = true;
@@ -225,6 +325,13 @@ export class ExecutionController {
           if (state === 'alive') sawAlive = true;
           else if (state === 'unknown') sawUnknown = true;
         }
+      }
+      const representedScopes = new Set((run.subtrees || []).map(tree => tree.windowsJob?.scopeId).filter(Boolean));
+      for (const [index, scope] of (run.processScopes || []).entries()) {
+        if (representedScopes.has(scope.scopeId)) continue;
+        const state = scopeStates[index] || 'unknown';
+        if (state === 'active') sawAlive = true;
+        else if (state !== 'exited') sawUnknown = true;
       }
       subtreeStatus = sawAlive ? 'alive' : sawUnknown ? 'unknown' : 'exited';
     }
@@ -289,6 +396,7 @@ export class ExecutionController {
   public async stopDeletedRun(threadId: string, run: ExecutionRun): Promise<boolean> {
     const active = this.activeExecutions.get(threadId);
     if (!active) return false;
+    const localOwner = run.owner?.pid === process.pid && run.owner.birthId === getProcessBirthId(process.pid);
     active.abort();
     if (!active.settled) return false;
     let timer: NodeJS.Timeout | undefined;
@@ -297,15 +405,20 @@ export class ExecutionController {
       new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), PROCESS_STOP_TIMEOUT_MS); timer.unref?.(); }),
     ]);
     if (timer) clearTimeout(timer);
-    if (!settled || run.unconfirmed) return false;
+    if (!settled) return false;
     const evidence = this.inspectRunProcesses(run);
+    const scopeExit = hasAuthoritativeProcessScopeExit(run);
+    if (run.unconfirmed && !scopeExit) return false;
     const helperReleased = !run.mergeLockHelper || this.mergeLock.confirmHelperExit({
       pid: run.mergeLockHelper.pid, birthId: run.mergeLockHelper.birthId, channelPath: run.mergeLockHelper.channelPath,
       native: run.mergeLockHelper.native,
     });
     const noSpawn = !run.child?.pid && !run.spawnIntentAt && run.step === 'starting';
-    return helperReleased && (noSpawn || (Boolean(run.child?.pid && run.child.birthId) &&
-      evidence.childStatus === 'exited' && evidence.subtreeStatus === 'exited'));
+    const processTreeExited = noSpawn || (run.child?.pid
+      ? Boolean(run.child.birthId && evidence.childStatus === 'exited' && evidence.subtreeStatus === 'exited' &&
+          (!run.processScopes?.length || scopeExit))
+      : Boolean(run.processScopes?.length && scopeExit));
+    return helperReleased && processTreeExited && (localOwner || assessRunLaunchEvidence(run).safeToClean);
   }
 
   private async transitionTask(
@@ -575,14 +688,16 @@ export class ExecutionController {
         const next = thread.execution?.next;
         const { ownerStatus: staleOwnerStatus, childStatus: staleChildStatus, subtreeStatus: staleSubtreeStatus } = this.inspectRunProcesses(existingRun);
         const launchEvidence = assessRunLaunchEvidence(existingRun);
+        const scopeExitConfirmed = hasAuthoritativeProcessScopeExit(existingRun) && launchEvidence.safeToClean;
         // Registered children require an explicit exited probe; a missing child
         // is acceptable only when the launch evidence proves no child was spawned.
         const recoverableHandoff = Boolean(
           next && next.sourceRunId === existingRun.id &&
           staleOwnerStatus === 'exited' &&
-          (existingRun.child?.pid ? staleChildStatus === 'exited' : staleChildStatus === 'none') &&
-          (existingRun.child?.pid ? staleSubtreeStatus === 'exited' : staleSubtreeStatus === 'none') &&
-          launchEvidence.safeToClean && !existingRun.unconfirmed && !thread.cleanup,
+          (existingRun.child?.pid || scopeExitConfirmed
+            ? staleChildStatus === 'exited' && staleSubtreeStatus === 'exited'
+            : staleChildStatus === 'none' && staleSubtreeStatus === 'none') &&
+          launchEvidence.safeToClean && (!existingRun.unconfirmed || scopeExitConfirmed) && !thread.cleanup,
         );
         if (recoverableHandoff) recoverableRunId = existingRun.id;
 
@@ -692,12 +807,14 @@ export class ExecutionController {
             const handoff = t.execution.next;
             const { ownerStatus: ownerNow, childStatus: childNow, subtreeStatus: subtreeNow } = this.inspectRunProcesses(stale);
             const evidenceNow = assessRunLaunchEvidence(stale);
+            const scopeExitNow = hasAuthoritativeProcessScopeExit(stale) && evidenceNow.safeToClean;
             if (
               !recoverableRunId || stale.id !== recoverableRunId ||
               !handoff || handoff.sourceRunId !== stale.id ||
-              ownerNow !== 'exited' || (stale.child?.pid ? childNow !== 'exited' : childNow !== 'none') ||
-              (stale.child?.pid ? subtreeNow !== 'exited' : subtreeNow !== 'none') ||
-              !evidenceNow.safeToClean || stale.unconfirmed || t.cleanup
+              ownerNow !== 'exited' || (stale.child?.pid || scopeExitNow
+                ? childNow !== 'exited' || subtreeNow !== 'exited'
+                : childNow !== 'none' || subtreeNow !== 'none') ||
+              !evidenceNow.safeToClean || (stale.unconfirmed && !scopeExitNow) || t.cleanup
             ) {
               throw new Error(`RUN_BUSY:${stale.id}:${stale.state}`);
             }
@@ -755,6 +872,9 @@ export class ExecutionController {
             },
             run: {
               id: runId,
+              threadId,
+              operationId: finalOperationId,
+              generation: finalGeneration,
               role,
               owner: { pid: ownerPid, birthId: ownerBirthId },
               step: 'starting',
@@ -1285,7 +1405,7 @@ export class ExecutionController {
         });
       }
     };
-    this.activeExecutions.set(threadId, { abort: abortFn, activeSinceMs: this.monotonicNow(), settled });
+    this.activeExecutions.set(threadId, { abort: abortFn, activeSinceMs: this.monotonicNow(), settled, workerRunning: true });
 
     const guard = new HostSuspensionGuard({ monotonicNow: this.monotonicNow });
     guard.start();
@@ -1632,6 +1752,38 @@ export class ExecutionController {
           unconfirmedMergeHelper = this.mergeLock.getActiveHelperEvidence();
         }
       }
+      const localScopes = this.activeExecutions.get(threadId)?.processScopes || [];
+      const latest = this.taskStore.reloadTask(threadId);
+      const persistedRun = latest?.execution?.run?.id === runId ? latest.execution.run : undefined;
+      const persistedScopes = persistedRun?.processScopes || [];
+      if (localScopes.length || persistedScopes.length) {
+        const persistedAllReservations = localScopes.every(local => persistedScopes.some(scope =>
+          scope.backend === local.backend && scope.scopeId === local.scopeId && scope.id === local.id &&
+          scope.prefix === local.prefix && scope.threadId === local.threadId && scope.runId === local.runId &&
+          scope.operationId === local.operationId && scope.generation === local.generation && scope.launchId === local.launchId));
+        const localReceiptComplete = localScopes.every(scope => {
+          const evidence = inspectWindowsProcessScopeEvidence(scope);
+          if (evidence.state !== 'exited') return false;
+          if (!evidence.launcher) return evidence.result === 'not_started';
+          if (evidence.result === 'not_started') {
+            const conflicting = [...trackedChildren.values()].some(tracked => tracked.pid === evidence.launcher!.pid &&
+              tracked.birthId !== evidence.launcher!.birthId);
+            return !conflicting;
+          }
+          return [...trackedChildren.values()].some(tracked => tracked.pid === evidence.launcher!.pid &&
+            tracked.birthId === evidence.launcher!.birthId && windowsJobOf(tracked.process)?.scopeId === scope.scopeId);
+        });
+        const scopeSettlementConfirmed = persistedRun
+          ? persistedAllReservations && hasAuthoritativeProcessScopeExit(persistedRun)
+          : localReceiptComplete;
+        if (!scopeSettlementConfirmed) unconfirmedStop = true;
+        else if (unconfirmedStop && !mergeRelease && !unconfirmedMergeHelper) {
+          try {
+            this.executionRegistry.attachChildPid(undefined, registration);
+            unconfirmedStop = false;
+          } catch {}
+        }
+      }
       // V2 session exclusivity is the static binding plus the unique run and
       // its durable process subtree. Bridge NativeSessionLock is legacy-only.
 
@@ -1663,6 +1815,11 @@ export class ExecutionController {
             }
           });
         } catch {}
+        // A deleter waits on this local settlement signal, then independently
+        // validates the tombstoned run proof. The run itself remains protected.
+        const local = this.activeExecutions.get(threadId);
+        if (local?.settled === settled) local.workerRunning = false;
+        settleRun();
         return;
       }
 
@@ -1673,6 +1830,7 @@ export class ExecutionController {
       } catch {}
 
       // The run owner can attest exit even when pause or delete came from another process.
+      let scopeSettlementRejected = false;
       try {
         const cleanup = this.taskStore.reloadTask(threadId)?.cleanup;
         if (!cleanup || (cleanup.action === 'delete' && cleanup.runId === runId &&
@@ -1684,6 +1842,12 @@ export class ExecutionController {
                 control.operationId !== operationId || run.state !== 'stopping' || run.unconfirmed ||
                 run.owner.pid !== params.ownerIdentity.pid || run.owner.birthId !== params.ownerIdentity.birthId ||
                 task.cleanup?.token !== cleanup?.token) return;
+            if (run.processScopes?.length && !hasAuthoritativeProcessScopeExit(run)) {
+              run.state = 'stopping';
+              run.unconfirmed = true;
+              scopeSettlementRejected = true;
+              return;
+            }
             if (task.status === 'wait_decision' && !cleanup) {
               control.run = undefined;
               if (task.decision?.answer && control.next?.sourceRunId === runId) {
@@ -1702,6 +1866,7 @@ export class ExecutionController {
               }
             }
           }, cleanup?.token, cleanup ? { runId, operationId, generation } : undefined);
+          if (scopeSettlementRejected) phaseResult = undefined;
           if (settled.execution?.run?.id !== runId) phaseResult = undefined;
         }
       } catch {}
@@ -1871,6 +2036,9 @@ export class ExecutionController {
       onStderrChunk: appendLog,
       onChildPid: (pid, childProc, childBirthId) => {
         return onChildPid(pid, childProc, childBirthId);
+      },
+      onProcessScopeReserved: async (scope: ProcessScopeRef) => {
+        await this.reserveProcessScope(scope, { phase: 'develop', round: identity?.round ?? round.round });
       },
       preSpawnGuard: () => {
         this.taskStore.ensureUpToDate();
@@ -2929,9 +3097,14 @@ export class ExecutionController {
       }
       if (e.run) {
         const { ownerStatus, childStatus, subtreeStatus } = this.inspectRunProcesses(e.run);
-        if (e.run.state === 'starting' || e.run.state === 'active' || e.run.state === 'stopping' || e.run.unconfirmed ||
-            ownerStatus !== 'exited' || (e.run.child?.pid ? childStatus !== 'exited' : childStatus !== 'none') ||
-            (e.run.child?.pid ? subtreeStatus !== 'exited' : subtreeStatus !== 'none') || !assessRunLaunchEvidence(e.run).safeToClean) {
+        const launchEvidence = assessRunLaunchEvidence(e.run);
+        const scopeExitConfirmed = hasAuthoritativeProcessScopeExit(e.run) && launchEvidence.safeToClean;
+        const childTreeResolved = e.run.child?.pid
+          ? childStatus === 'exited' && subtreeStatus === 'exited'
+          : scopeExitConfirmed ? childStatus === 'exited' && subtreeStatus === 'exited'
+            : childStatus === 'none' && subtreeStatus === 'none';
+        if (((e.run.state === 'starting' || e.run.state === 'active' || e.run.state === 'stopping' || e.run.unconfirmed) && !scopeExitConfirmed) ||
+            ownerStatus !== 'exited' || !childTreeResolved || !launchEvidence.safeToClean) {
           throw new Error(`Cannot retry task ${threadId}: previous run exit is not confirmed`);
         }
       }
@@ -3015,9 +3188,14 @@ export class ExecutionController {
       }
       if (e.run) {
         const { ownerStatus, childStatus, subtreeStatus } = this.inspectRunProcesses(e.run);
-        if (e.run.state === 'starting' || e.run.state === 'active' || e.run.state === 'stopping' || e.run.unconfirmed ||
-            ownerStatus !== 'exited' || (e.run.child?.pid ? childStatus !== 'exited' : childStatus !== 'none') ||
-            (e.run.child?.pid ? subtreeStatus !== 'exited' : subtreeStatus !== 'none') || !assessRunLaunchEvidence(e.run).safeToClean) {
+        const launchEvidence = assessRunLaunchEvidence(e.run);
+        const scopeExitConfirmed = hasAuthoritativeProcessScopeExit(e.run) && launchEvidence.safeToClean;
+        const childTreeResolved = e.run.child?.pid
+          ? childStatus === 'exited' && subtreeStatus === 'exited'
+          : scopeExitConfirmed ? childStatus === 'exited' && subtreeStatus === 'exited'
+            : childStatus === 'none' && subtreeStatus === 'none';
+        if (((e.run.state === 'starting' || e.run.state === 'active' || e.run.state === 'stopping' || e.run.unconfirmed) && !scopeExitConfirmed) ||
+            ownerStatus !== 'exited' || !childTreeResolved || !launchEvidence.safeToClean) {
           throw new Error(`Cannot resume task ${threadId}: previous run exit is not confirmed`);
         }
       }
@@ -3096,6 +3274,11 @@ export class ExecutionController {
             JSON.stringify(execution.next) !== JSON.stringify(capturedNext)) {
           throw new Error(`Cannot pause task ${threadId}: run identity changed or cleanup is active.`);
         }
+        for (const scope of execution.run.processScopes || []) {
+          if (scope.backend !== 'windows-job' || scope.threadId !== threadId || scope.runId !== capturedRun.id ||
+              scope.operationId !== captured.operationId || scope.generation !== captured.generation) continue;
+          if (windowsJobProcessScope.inspect(scope as ProcessScopeRef) !== 'exited') windowsJobProcessScope.closeStart(scope as ProcessScopeRef);
+        }
         execution.run.state = 'stopping';
         appendInterruption(task, { kind: 'paused', reason, at: new Date().toISOString(), by });
         execution.next = undefined;
@@ -3125,16 +3308,21 @@ export class ExecutionController {
         const run = latest?.execution?.run;
         const helperReleased = helperExitConfirmed(run);
         const evidence = this.inspectRunProcesses(run);
+        // The local worker's settled signal supplies owner settlement; an exact
+        // ordinary Job receipt may therefore settle its run while the resident
+        // controller process itself remains alive.
+        const scopeExitConfirmed = Boolean(run && hasAuthoritativeProcessScopeExit(run));
         const treeExited = Boolean(run &&
           (!run.child?.pid || (evidence.childStatus === 'exited' && evidence.subtreeStatus === 'exited')) &&
-          (run.child?.pid || !run.spawnIntentAt || !run.unconfirmed));
-        if (run?.id === capturedRun.id && !run.unconfirmed && helperReleased && treeExited) {
+          (run.child?.pid || !run.spawnIntentAt || !run.unconfirmed || scopeExitConfirmed));
+        const launchEvidenceConfirmed = Boolean(run && (assessRunLaunchEvidence(run).safeToClean || scopeExitConfirmed));
+        if (run?.id === capturedRun.id && (!run.unconfirmed || scopeExitConfirmed) && helperReleased && treeExited && launchEvidenceConfirmed) {
           return this.transitionTask(threadId, (task) => {
             const execution = task.execution;
             const current = execution?.run;
             if (execution?.version !== 2 || execution.generation !== captured.generation ||
                 execution.operationId !== captured.operationId || current?.id !== capturedRun.id ||
-                current.state !== 'stopping' || current.unconfirmed || !cleanupMatches(task) ||
+                current.state !== 'stopping' || (current.unconfirmed && !hasAuthoritativeProcessScopeExit(current)) || !cleanupMatches(task) ||
                 execution.next ||
                 !helperReleased || !helperExitConfirmed(current)) {
               throw new Error(`Cannot settle pause for ${threadId}: run or resource proof changed.`);
@@ -3142,6 +3330,9 @@ export class ExecutionController {
             const freshEvidence = this.inspectRunProcesses(current);
             if (current.child?.pid && (freshEvidence.childStatus !== 'exited' || freshEvidence.subtreeStatus !== 'exited')) {
               throw new Error(`Cannot settle pause for ${threadId}: the complete child tree is not confirmed exited.`);
+            }
+            if (!assessRunLaunchEvidence(current).safeToClean && !hasAuthoritativeProcessScopeExit(current)) {
+              throw new Error(`Cannot settle pause for ${threadId}: durable process exit evidence is incomplete.`);
             }
             current.unconfirmed = false;
             execution.run = undefined;
@@ -3176,26 +3367,31 @@ export class ExecutionController {
         }
         const latest = this.taskStore.reloadTask(threadId);
         const run = latest?.execution?.run;
+        const scopeExitConfirmed = Boolean(run && hasAuthoritativeProcessScopeExit(run) && assessRunLaunchEvidence(run).safeToClean);
         if (run?.id === capturedRun.id && latest?.execution?.version === 2 &&
             latest.execution.generation === captured.generation && latest.execution.operationId === captured.operationId &&
-            !run.unconfirmed && assessRunLaunchEvidence(run).safeToClean && helperExitConfirmed(run) &&
+            (!run.unconfirmed || scopeExitConfirmed) && assessRunLaunchEvidence(run).safeToClean && helperExitConfirmed(run) &&
             this.inspectRunProcesses(run).ownerStatus === 'exited' &&
             (run.child?.pid
               ? this.inspectRunProcesses(run).childStatus === 'exited' && this.inspectRunProcesses(run).subtreeStatus === 'exited'
-              : this.inspectRunProcesses(run).childStatus === 'none' && this.inspectRunProcesses(run).subtreeStatus === 'none')) {
+              : scopeExitConfirmed
+                ? this.inspectRunProcesses(run).childStatus === 'exited' && this.inspectRunProcesses(run).subtreeStatus === 'exited'
+                : this.inspectRunProcesses(run).childStatus === 'none' && this.inspectRunProcesses(run).subtreeStatus === 'none')) {
           return this.transitionTask(threadId, (task) => {
             const execution = task.execution;
             const current = execution?.run;
             if (execution?.version !== 2 || execution.generation !== captured.generation ||
                 execution.operationId !== captured.operationId || current?.id !== capturedRun.id ||
-                current.state !== 'stopping' || current.unconfirmed || !cleanupMatches(task) ||
+                current.state !== 'stopping' || (current.unconfirmed && !hasAuthoritativeProcessScopeExit(current)) || !cleanupMatches(task) ||
                 execution.next || !helperExitConfirmed(current)) {
               throw new Error(`Cannot settle pause for ${threadId}: run or resource proof changed.`);
             }
             const fresh = this.inspectRunProcesses(current);
             if (fresh.ownerStatus !== 'exited' || (current.child?.pid
                 ? fresh.childStatus !== 'exited' || fresh.subtreeStatus !== 'exited'
-                : fresh.childStatus !== 'none' || fresh.subtreeStatus !== 'none') ||
+                : hasAuthoritativeProcessScopeExit(current)
+                  ? fresh.childStatus !== 'exited' || fresh.subtreeStatus !== 'exited'
+                  : fresh.childStatus !== 'none' || fresh.subtreeStatus !== 'none') ||
                 !assessRunLaunchEvidence(current).safeToClean) {
               throw new Error(`Cannot settle pause for ${threadId}: durable process exit evidence is incomplete.`);
             }
@@ -3461,12 +3657,12 @@ export class ExecutionController {
     const run = execution?.run;
     const child = run?.child;
     if (thread.status !== 'running' || thread.cleanup || execution?.version !== 2 || execution.phase !== 'develop' ||
-        execution.next || run?.state !== 'active' || run.unconfirmed || run.purpose || run.mergeLockHelper ||
+        execution.next || run?.state !== 'active' || (run.unconfirmed && !hasAuthoritativeProcessScopeExit(run)) || run.purpose || run.mergeLockHelper ||
         !run.registeredAt || !child?.pid || !child.birthId ||
         !run.subtrees?.some(tree => tree.root.pid === child.pid && tree.root.birthId === child.birthId)) return false;
 
     const { ownerStatus, childStatus, subtreeStatus } = this.inspectRunProcesses(run);
-    if (ownerStatus !== 'exited' || childStatus !== 'exited' || subtreeStatus !== 'exited') return false;
+    if (ownerStatus !== 'exited' || childStatus !== 'exited' || subtreeStatus !== 'exited' || !assessRunLaunchEvidence(run).safeToClean) return false;
 
     const expectedRun = JSON.stringify(run);
     const code = 'EXECUTION_OWNER_EXITED';
@@ -3479,7 +3675,7 @@ export class ExecutionController {
         // The exited identities cannot become live again. Apply that evidence only to the exact ledger snapshot.
         if (current.status !== 'running' || current.cleanup || control?.version !== 2 || control.phase !== execution.phase ||
             control.next || control.operationId !== execution.operationId || control.generation !== execution.generation ||
-            control.round !== execution.round || JSON.stringify(control.run) !== expectedRun) {
+            control.round !== execution.round || JSON.stringify(control.run) !== expectedRun || !assessRunLaunchEvidence(control.run!).safeToClean) {
           throw new Error('Development run changed before exit settlement.');
         }
         control.run = undefined;
@@ -3505,7 +3701,7 @@ export class ExecutionController {
     const run = execution?.run;
     if (thread.status !== 'reviewing' || thread.cleanup || thread.archivedAt || execution?.version !== 2 ||
         execution.phase !== 'review' || execution.next || execution.purpose === 'bootstrap' ||
-        run?.state !== 'active' || run.unconfirmed || run.purpose || run.mergeLockHelper) return false;
+        run?.state !== 'active' || (run.unconfirmed && !hasAuthoritativeProcessScopeExit(run)) || run.purpose || run.mergeLockHelper) return false;
     const { ownerStatus, childStatus, subtreeStatus } = this.inspectRunProcesses(run);
     if (ownerStatus !== 'exited' || (run.child?.pid && (childStatus !== 'exited' || subtreeStatus !== 'exited')) ||
         !assessRunLaunchEvidence(run).safeToClean) return false;
@@ -3538,7 +3734,8 @@ export class ExecutionController {
 
   public async waitForActiveExecutions(timeoutMs = 5000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    while (this.activeExecutions.size > 0 && Date.now() < deadline) {
+    const hasRunningWorker = () => [...this.activeExecutions.values()].some(active => active.workerRunning !== false);
+    while (hasRunningWorker() && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
     }
   }

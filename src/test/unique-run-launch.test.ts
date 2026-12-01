@@ -1583,8 +1583,9 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
     const runReleaseFailure = async (kind: 'session' | 'merge') => {
       const storageDir = createTempDir(`release-unconfirmed-${kind}`);
       const threadId = `thread_release_unconfirmed_${kind}`;
+      const store = new TaskStore(storageDir);
+      let controller: ExecutionController | undefined;
       try {
-        const store = new TaskStore(storageDir);
         const thread = createV2Thread(threadId, storageDir, kind === 'merge' ? 'merge' : 'develop');
         if (kind === 'merge') thread.queuePhase = 'merge';
         store.upsertTask(thread);
@@ -1617,8 +1618,9 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
             durationMs: 1,
           }),
         };
-        const fakeMergeLock: any = {
+        const fakeMergeLock = {
           acquire: async () => () => { releaseRequested = true; },
+          getNativeJobLease: () => undefined,
           getActiveHelperEvidence: () => ({ pid: process.pid, birthId: getProcessBirthId(process.pid), channelPath: path.join(storageDir, 'fake-helper-channel') }),
           attachChildPid: async () => undefined,
           dispose: () => undefined,
@@ -1627,9 +1629,10 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
             release?.();
             return false;
           },
-        };
+        } satisfies Pick<MeshFileLock, 'acquire' | 'getNativeJobLease' | 'getActiveHelperEvidence' |
+          'attachChildPid' | 'dispose' | 'releaseAndConfirm'>;
         const mergeCoordinator: any = { getLock: () => fakeMergeLock };
-        const controller = new ExecutionController(
+        controller = new ExecutionController(
           store,
           runner,
           {} as any,
@@ -1656,20 +1659,28 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
           assert.strictEqual(releaseAttempted, false, 'v2 must not release or rewrite a legacy session lease');
           assert.strictEqual(fs.readFileSync(staleSessionLease!.path, 'utf8'), staleSessionLeaseBytes);
           assert.strictEqual(roleLock.getOwner(threadId), undefined, 'v2 must not create a Bridge role lock');
-          controller.dispose();
           return;
         }
-        await unconfirmed;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const deadline = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('Timed out waiting for the unconfirmed merge release to be recorded.')), 10_000);
+          });
+          await Promise.race([unconfirmed, deadline]);
+        } finally {
+          clearTimeout(timer);
+        }
         store.ensureUpToDate();
         const stopped = store.getTask(threadId);
         assert.strictEqual(stopped?.execution?.run?.state, 'stopping');
         assert.strictEqual(stopped?.execution?.run?.unconfirmed, true);
         assert.strictEqual(outcomeCount, 0, `${kind} release failure must suppress phase outcome`);
         assert.strictEqual(releaseAttempted, true);
-        if (kind === 'merge') assert.strictEqual(releaseRequested, true);
+        assert.strictEqual(releaseRequested, true);
         assert.ok(registry.getOwner(threadId), 'execution registration remains until release is confirmed');
-        controller.dispose();
       } finally {
+        controller?.dispose();
+        store.dispose();
         cleanTempDir(storageDir);
       }
     };
