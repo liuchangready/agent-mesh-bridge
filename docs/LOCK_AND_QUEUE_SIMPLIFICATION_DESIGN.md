@@ -21,7 +21,7 @@
 | `AsyncDispatcher` 创建 v1，扩展宿主与独立 MCP 都创建 `ExecutionController` | 不再新建一个调度器；沿用 `startExecution` / `scanAndDrain` 收口。多个进程仍可能同时扫描 |
 | `ExecutionController.startExecution` 先取 role/session/merge 资源，后 CAS 创建 run | v1 仍依赖角色锁防重；v2 改为先 CAS 占用 run，再获取资源，不能先删除角色锁 |
 | `startExecutionV2` 已先 CAS 占 run，检查 starting/active/stopping，绑定 pid+birthId，并确认子树与合入锁释放 | 复用已交付能力；补齐 next、全部生产入口和维护/清理后再移除 sessionLease，而非重写启动器 |
-| `TaskStore.transitionExecution` 每次创建 `MeshFileLock`，重读任务、比较 revision 并落盘 | 短写入口已存在，但每次写入会启动 OS 锁 helper；“短”描述临界区，不表示当前获取成本低 |
+| `TaskStore.transitionExecution` 在 Windows 使用 `WindowsTaskLock`，POSIX 使用 `MeshFileLock`，重读任务、比较 revision 并落盘 | 短写入口及平台锁均保留；Windows 全局合入锁不再启动 PowerShell/CIM helper |
 | develop/review 取 `TaskRoleLock`，merge adapter 内仍取 reviewer 角色锁 | 角色文件及其心跳仍是实际准入，不是只读兼容层 |
 | `TaskExecutionRegistry` 仍登记 PID、心跳、统计 capacity，并参与 receiver 身份识别和停止进程 | 不能只删登记文件；必须先替换身份、计数、停止和恢复调用者 |
 | `CallerWakeQueue.tryAcquire` 已是兼容空壳，但 pending 文件仍读写 | active 文件不再是准入锁；新版唤醒意图改存账本，旧 pending 在切换前由旧版处理完 |

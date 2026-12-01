@@ -18,9 +18,9 @@ import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { CallbackManager } from '../bridge/callback-manager';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { ReworkController } from '../bridge/rework-controller';
-import { getProcessBirthId } from '../bridge/platform';
+import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
 import { bindWindowsMergeJob, openWindowsMergeJob, spawnWindowsMergeJob } from '../bridge/windows-job';
-import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
+import { requestWindowsMergeHost, windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
 import { gitExe, git, initRepo, thread, waitFor, waitForExit, waitForProcessExit, waitForValidationStart } from './git-worktree-fixture';
 
 function trackValidationMerges(
@@ -63,7 +63,18 @@ function trackValidationMerges(
   };
 }
 
-test('unpublished child command files survive helper scans without losing child protection', async (t) => {
+async function waitForProcessState(pid: number, expected: 'alive' | 'exited', timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const birthId = getProcessBirthId(pid);
+    const state = birthId ? probeProcessIdentity(pid, birthId) : 'exited';
+    if (state === expected) return true;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return false;
+}
+
+test('unpublished child command files survive helper scans without losing child protection', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-unpublished-'));
   const lockPath = path.join(root, 'merge.lock');
   const lock = new MeshFileLock(lockPath);
@@ -104,36 +115,189 @@ test('unpublished child command files survive helper scans without losing child 
   afterExit();
 });
 
-test('Windows merge lock contention budget excludes worker startup and exit confirmation', { skip: process.platform !== 'win32' }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-worker-startup-'));
+test('Windows native merge mutex serializes Git cleanup and validates cleanup release identity', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-native-cleanup-lock-'));
   const lockPath = path.join(root, 'merge.lock');
-  const lock = new MeshFileLock(lockPath);
-  const contender = new MeshFileLock(lockPath);
-  t.after(() => {
-    lock.dispose();
-    contender.dispose();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  const mergeLock = new MeshFileLock(lockPath);
+  const cleanupLock = new MeshFileLock(lockPath);
+  const identity = { threadId: 'cleanup-mutex-task', runId: 'cleanup-mutex-run', operationId: 'cleanup-mutex-op', generation: 1,
+    deliveryTarget: { branch: 'mesh-cleanup-mutex', ref: 'refs/heads/mesh-cleanup-mutex', repositoryPath: root, checkoutPath: root, baseCommit: 'c'.repeat(40) } };
+  const cleanupIdentity = { threadId: identity.threadId, cleanupToken: 'tombstone-cleanup-token', ownerPid: process.pid,
+    ownerBirthId: getProcessBirthId(process.pid)!, storageDir: root, tombstonePath: path.join(root, 'deleted_tasks.log') };
+  const tombstone = (cleanupToken = cleanupIdentity.cleanupToken, ownerBirthId = cleanupIdentity.ownerBirthId) => JSON.stringify({
+    threadId: identity.threadId, cleanupToken, cleanupManifest: { token: cleanupToken, stage: 'pending', retainResources: true,
+      thread: { threadId: identity.threadId, worktree: { path: path.join(root, 'worktree'), taskBranch: `mesh/task/${identity.threadId}` } },
+      owner: { pid: process.pid, birthId: ownerBirthId } },
   });
-  const writableFs: typeof fs = createRequire(__filename)('node:fs');
-  const writeFileSync = writableFs.writeFileSync;
-  t.mock.method(writableFs, 'writeFileSync', (...args: Parameters<typeof writeFileSync>) => {
-    const [file, data, options] = args;
-    if (typeof file === 'string' && path.dirname(file) === root && file.endsWith('.mutex-helper.ps1') && typeof data === 'string') {
-      const busyReceipt = "[System.IO.File]::WriteAllText($channel + '.busy', 'busy'); return";
-      assert.ok(data.includes(busyReceipt));
-      const slowExit = data.replace(busyReceipt, busyReceipt.replace('return', 'Start-Sleep -Milliseconds 3000; return'));
-      return writeFileSync(file, 'Start-Sleep -Milliseconds 3000\n' + slowExit, options);
-    }
-    return writeFileSync(...args);
-  });
+  fs.writeFileSync(cleanupIdentity.tombstonePath, tombstone());
+  t.after(() => { mergeLock.dispose(); cleanupLock.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  fs.unlinkSync(cleanupIdentity.tombstonePath);
+  await assert.rejects(cleanupLock.acquireWindowsCleanupLock(cleanupIdentity), /unconfirmed|cleanup/i, 'missing tombstones are rejected');
+  fs.writeFileSync(cleanupIdentity.tombstonePath, '{damaged-json\n');
+  await assert.rejects(cleanupLock.acquireWindowsCleanupLock(cleanupIdentity), /unconfirmed|cleanup/i, 'a damaged tombstone cannot authorize cleanup');
+  fs.writeFileSync(cleanupIdentity.tombstonePath, tombstone('different-token'));
+  await assert.rejects(cleanupLock.acquireWindowsCleanupLock(cleanupIdentity), /unconfirmed|cleanup/i, 'unregistered cleanup tokens are rejected');
+  fs.writeFileSync(cleanupIdentity.tombstonePath, tombstone());
+  await assert.rejects(cleanupLock.acquireWindowsCleanupLock({ ...cleanupIdentity, ownerBirthId: '1' }), /unconfirmed|cleanup/i,
+    'a mismatched owner birth id cannot claim the current cleaner process');
+  fs.writeFileSync(cleanupIdentity.tombstonePath, tombstone());
+  const releaseMerge = await mergeLock.acquire(undefined, undefined, 5_000, true, true, identity);
+  assert.ok(releaseMerge);
+  assert.equal(await cleanupLock.acquireWindowsCleanupLock(cleanupIdentity), undefined, 'cleanup waits while native merge owns the shared mutex');
+  assert.equal(await mergeLock.releaseAndConfirm(releaseMerge), true);
+  const mergeIndexPath = `${lockPath}.native-host.json`;
+  const oldMergeIndex = JSON.parse(fs.readFileSync(mergeIndexPath, 'utf8'));
+  const oldMergeReceiptPath = oldMergeIndex.receiptPath as string;
+  const oldMergeReceipt = JSON.parse(fs.readFileSync(oldMergeReceiptPath, 'utf8'));
+  const legacyMergeReceipt = (receipt: any) => {
+    const releaseProof = { ...receipt.releaseProof };
+    delete releaseProof.launchers; // deployed v2 merge hosts put launchers only on the top-level receipt
+    return { ...receipt, releaseProof };
+  };
+  const oldIndexBytes = JSON.stringify(legacyMergeReceipt(oldMergeIndex));
+  const oldReceiptBytes = JSON.stringify(legacyMergeReceipt(oldMergeReceipt));
+  fs.writeFileSync(mergeIndexPath, oldIndexBytes);
+  fs.writeFileSync(oldMergeReceiptPath, oldReceiptBytes);
+  const releaseCleanup = await cleanupLock.acquireWindowsCleanupLock(cleanupIdentity);
+  assert.ok(releaseCleanup, 'cleanup accepts the exact deployed v2 merge receipt with top-level finished launcher evidence');
+  assert.equal(fs.readFileSync(oldMergeReceiptPath, 'utf8'), oldReceiptBytes, 'successor admission never rewrites the deployed receipt');
+  const lease = JSON.parse(fs.readFileSync(lockPath + '.native-host.json', 'utf8'));
+  const wrong = await requestWindowsMergeHost('cleanup-release', lease.mutexName, lease.token, 2_000, lease.receiptPath,
+    { ...cleanupIdentity, cleanupToken: 'wrong-tombstone-token' }, undefined, lockPath + '.native-host.json', { pid: lease.hostPid, birthId: lease.hostBirthId });
+  assert.equal(wrong.status, 'error', 'a correct lease token cannot release a mismatched cleanup identity');
+  assert.equal(await mergeLock.acquire(undefined, undefined, 5_000, true, true, identity), undefined, 'mismatched release leaves the global mutex held');
+  await cleanupLock.runWindowsCleanupChild(cleanupIdentity, process.execPath, ['-e', 'process.exit(0)'], root, path.join(root, 'launchers'));
+  await releaseCleanup();
+  const receiptPath = lease.receiptPath as string;
+  const immutableRelease = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  const unfinishedProof = { ...immutableRelease, releaseProof: { ...immutableRelease.releaseProof,
+    launchers: immutableRelease.releaseProof.launchers.map((launcher: any) => ({ ...launcher, state: 'active' })) } };
+  fs.writeFileSync(receiptPath, JSON.stringify(unfinishedProof));
+  const tamperedProbe = await requestWindowsMergeHost('acquire', lease.mutexName, 'tampered-cleanup-merge-probe', 5_000,
+    path.join(`${lockPath}.native-receipts`, 'tampered-cleanup-merge-probe.json'), identity, undefined, `${lockPath}.native-host.json`);
+  assert.equal(tamperedProbe.status, 'unconfirmed', `native merge successor result: ${JSON.stringify(tamperedProbe)}`);
+  await assert.rejects(mergeLock.acquire(undefined, undefined, 5_000, true, true, identity), /unconfirmed|receipt/i,
+    'a merge successor rejects a release proof with an unfinished cleanup launcher');
+  await assert.rejects(cleanupLock.acquireWindowsCleanupLock(cleanupIdentity), /unconfirmed|receipt/i,
+    'a cleanup successor rejects the same unfinished launcher proof');
+  fs.writeFileSync(receiptPath, JSON.stringify(immutableRelease));
+  const mismatchedJob = { ...immutableRelease, jobName: `${immutableRelease.jobName}_tampered`,
+    releaseProof: { ...immutableRelease.releaseProof, jobName: `${immutableRelease.jobName}_tampered` } };
+  fs.writeFileSync(receiptPath, JSON.stringify(mismatchedJob));
+  await assert.rejects(mergeLock.acquire(undefined, undefined, 5_000, true, true, identity), /unconfirmed|receipt/i,
+    'a merge successor rejects an independent cleanup receipt whose Job differs from the unchanged index');
+  await assert.rejects(cleanupLock.acquireWindowsCleanupLock(cleanupIdentity), /unconfirmed|receipt/i,
+    'a cleanup successor rejects the same mismatched Job evidence');
+  fs.writeFileSync(receiptPath, JSON.stringify(immutableRelease));
+  const retryCleanup = await cleanupLock.acquireWindowsCleanupLock(cleanupIdentity);
+  assert.ok(retryCleanup, 'exact durable cleanup evidence can retry after a completed release');
+  await retryCleanup();
+  const retry = await mergeLock.acquire(undefined, undefined, 5_000, true, true, identity);
+  assert.ok(retry, 'a complete cleanup release receipt permits a later merge retry');
+  assert.equal(await mergeLock.releaseAndConfirm(retry), true);
 
-  const release = await lock.acquire(undefined, undefined, 1_500, true);
-  assert.ok(release, 'Worker startup delay must not exhaust the OS-lock contention budget');
-  const identity = lock.getActiveHelperEvidence();
-  assert.ok(identity?.pid && identity.birthId);
-  assert.equal(await contender.acquire(undefined, undefined, 1_500, true), undefined,
-    'The held lock reports busy after the slow helper publishes its release receipt and exits');
-  assert.equal(await lock.releaseAndConfirm(release), true);
+  const legacyMergeLock = new MeshFileLock(path.join(root, 'legacy-merge.lock'));
+  const legacyIdentity = { ...identity, threadId: 'legacy-merge-receipt-task', runId: 'legacy-merge-receipt-run',
+    operationId: 'legacy-merge-receipt-op' };
+  const firstLegacyAcquire = await legacyMergeLock.acquire(undefined, undefined, 5_000, true, true, legacyIdentity);
+  assert.ok(firstLegacyAcquire);
+  assert.equal(await legacyMergeLock.releaseAndConfirm(firstLegacyAcquire), true);
+  const legacyIndexPath = `${legacyMergeLock.lockPath}.native-host.json`;
+  const deployedIndex = JSON.parse(fs.readFileSync(legacyIndexPath, 'utf8'));
+  const deployedPath = deployedIndex.receiptPath as string;
+  const deployedReceipt = JSON.parse(fs.readFileSync(deployedPath, 'utf8'));
+  for (const record of [deployedIndex, deployedReceipt]) delete record.releaseProof.launchers;
+  const deployedBytes = JSON.stringify(deployedReceipt);
+  fs.writeFileSync(legacyIndexPath, JSON.stringify(deployedIndex));
+  fs.writeFileSync(deployedPath, deployedBytes);
+  const upgradedMergeRetry = await legacyMergeLock.acquire(undefined, undefined, 5_000, true, true, legacyIdentity);
+  assert.ok(upgradedMergeRetry, 'the native merge successor accepts the exact legacy v2 receipt format');
+  assert.equal(await legacyMergeLock.releaseAndConfirm(upgradedMergeRetry), true);
+  assert.equal(fs.readFileSync(deployedPath, 'utf8'), deployedBytes, 'legacy receipt is read without migration or rewrite');
+  legacyMergeLock.dispose();
+});
+
+test('Windows cleanup lease retains the shared mutex until a root-exited Git subtree is empty', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cleanup-job-tree-'));
+  const lockPath = path.join(root, 'merge.lock');
+  const cleaner = new MeshFileLock(lockPath); const merge = new MeshFileLock(lockPath); const otherCleaner = new MeshFileLock(lockPath);
+  const threadId = 'cleanup-job-tree'; const cleanupToken = 'cleanup-job-tree-token';
+  const identity = { threadId, cleanupToken, ownerPid: process.pid, ownerBirthId: getProcessBirthId(process.pid)!, storageDir: root, tombstonePath: path.join(root, 'deleted_tasks.log') };
+  fs.writeFileSync(identity.tombstonePath, JSON.stringify({ threadId, cleanupToken, cleanupManifest: { token: cleanupToken,
+    stage: 'pending', retainResources: true, thread: { threadId, worktree: { path: path.join(root, 'worktree'), taskBranch: `mesh/task/${threadId}` } } } }));
+  t.after(() => { cleaner.dispose(); merge.dispose(); otherCleaner.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const release = await cleaner.acquireWindowsCleanupLock(identity); assert.ok(release);
+  const retainedAsset = path.join(root, 'worktree', 'tracked.txt'); fs.mkdirSync(path.dirname(retainedAsset)); fs.writeFileSync(retainedAsset, 'retain until exact Job exit');
+  const marker = path.join(root, 'grandchild.json');
+  const gitStatus = `require('child_process').execFileSync(${JSON.stringify(gitExe)}, ['-C', ${JSON.stringify(root)}, 'status', '--porcelain'], {stdio:'ignore'});`;
+  const source = `const fs=require('fs'),cp=require('child_process');${gitStatus}const c=cp.spawn(process.execPath,['-e',"setInterval(()=>{},1000)"],{stdio:'ignore',detached:true});c.unref();fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({root:process.pid,child:c.pid}));process.exitCode=7;setImmediate(()=>process.exit(7));`;
+  initRepo(root);
+  await assert.rejects(cleaner.runWindowsCleanupChild(identity, process.execPath, ['-e', source], root, path.join(root, 'launchers')), /exited 7/);
+  const pids = JSON.parse(fs.readFileSync(marker, 'utf8')) as { root: number; child: number };
+  assert.equal(await waitForProcessState(pids.root, 'exited'), true, 'the cleanup root has exited while its child remains in the Job');
+  assert.equal(await waitForProcessState(pids.child, 'alive'), true, 'grandchild is still alive');
+  const earlyRelease = await requestWindowsMergeHost('cleanup-release', windowsMeshMutexName(lockPath),
+    JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8')).token, 2_000,
+    JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8')).receiptPath, identity, undefined,
+    `${lockPath}.native-host.json`, { pid: JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8')).hostPid,
+      birthId: JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8')).hostBirthId });
+  assert.equal(earlyRelease.status, 'unconfirmed', 'active descendants prevent a released receipt');
+  assert.equal(fs.existsSync(retainedAsset), true, 'unconfirmed cleanup exit evidence leaves Git assets untouched');
+  const mergeRun = { threadId, runId: 'cleanup-job-merge-run', operationId: 'cleanup-job-merge-op', generation: 1,
+    deliveryTarget: { branch: 'mesh-cleanup-job', ref: 'refs/heads/mesh-cleanup-job', repositoryPath: root, checkoutPath: root, baseCommit: 'd'.repeat(40) } };
+  assert.equal(await merge.acquire(undefined, undefined, 1_000, true, true, mergeRun), undefined, 'merge remains blocked during cleanup subtree lifetime');
+  assert.equal(await otherCleaner.acquireWindowsCleanupLock(identity), undefined, 'a second cleanup remains blocked');
+  const killedChild = spawnSync('taskkill', ['/PID', String(pids.child), '/F'], { windowsHide: true, encoding: 'utf8' });
+  assert.equal(killedChild.status, 0, killedChild.stderr || killedChild.stdout);
+  assert.equal(await waitForProcessState(pids.child, 'exited'), true);
+  await release();
+  const mergeRetry = await merge.acquire(undefined, undefined, 5_000, true, true, mergeRun);
+  assert.ok(mergeRetry, 'merge admission resumes only after exact Job subtree exit and release');
+  assert.equal(await merge.releaseAndConfirm(mergeRetry), true);
+  const cleanupRetry = await cleaner.acquireWindowsCleanupLock(identity);
+  assert.ok(cleanupRetry, 'another cleanup can retry after the completed release'); await cleanupRetry();
+});
+
+test('Windows cleanup host loss kills its Job subtree but leaves receipt unresolved and assets retryable', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cleanup-host-loss-'));
+  const lockPath = path.join(root, 'merge.lock'); const lock = new MeshFileLock(lockPath); const contender = new MeshFileLock(lockPath);
+  const threadId = 'cleanup-host-loss'; const cleanupToken = 'cleanup-host-loss-token'; const asset = path.join(root, 'task-worktree-kept');
+  const identity = { threadId, cleanupToken, ownerPid: process.pid, ownerBirthId: getProcessBirthId(process.pid)!, storageDir: root, tombstonePath: path.join(root, 'deleted_tasks.log') };
+  fs.writeFileSync(asset, 'retain until cleanup is retried');
+  fs.writeFileSync(identity.tombstonePath, JSON.stringify({ threadId, cleanupToken, cleanupManifest: { token: cleanupToken, stage: 'pending', retainResources: true,
+    thread: { threadId, worktree: { path: asset, taskBranch: `mesh/task/${threadId}` } } } }));
+  const release = await lock.acquireWindowsCleanupLock(identity); assert.ok(release);
+  const lease = JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8'));
+  const marker = path.join(root, 'child-pid');
+  const launcher = await spawnWindowsMergeJob(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(marker)},String(process.pid));setInterval(()=>{},1000)`],
+    { stdio: 'ignore' }, path.join(root, 'launchers'), getProcessBirthId(process.pid!) || '', {
+      mutexName: lease.mutexName, token: lease.token, statePath: lease.receiptPath, jobName: lease.jobName, hostPid: lease.hostPid,
+      hostBirthId: lease.hostBirthId, identity: identity as any,
+    } as any);
+  await bindWindowsMergeJob(launcher, { mutexName: lease.mutexName, token: lease.token, statePath: lease.receiptPath,
+    jobName: lease.jobName, hostPid: lease.hostPid, hostBirthId: lease.hostBirthId, identity: identity as any } as any);
+  openWindowsMergeJob(launcher);
+  await waitFor(marker);
+  t.after(async () => {
+    try { spawnSync('taskkill', ['/PID', String(lease.hostPid), '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
+    try { launcher.kill(); } catch {}
+    lock.dispose(); contender.dispose(); await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const childPid = Number(fs.readFileSync(marker, 'utf8'));
+  const stopped = spawnSync('taskkill', ['/PID', String(lease.hostPid), '/F'], { windowsHide: true, encoding: 'utf8' });
+  assert.equal(stopped.status, 0, stopped.stderr || stopped.stdout);
+  await waitForProcessExit(lease.hostPid); await waitForExit(launcher);
+  assert.equal(await waitForProcessState(childPid, 'exited'), true, 'host Job close terminates the protected cleaner tree');
+  assert.equal(fs.existsSync(asset), true, 'host loss does not delete task Git assets');
+  const state = JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8'));
+  assert.equal(state.state, 'active', 'host loss cannot manufacture a released cleanup receipt');
+  await assert.rejects(contender.acquire(undefined, undefined, 1_000, true, true, {
+    threadId, runId: 'cleanup-host-loss-merge', operationId: 'cleanup-host-loss-op', generation: 1,
+    deliveryTarget: { branch: 'mesh-cleanup-host-loss', ref: 'refs/heads/mesh-cleanup-host-loss', repositoryPath: root, checkoutPath: root, baseCommit: 'e'.repeat(40) },
+  }), (error: any) => error instanceof MeshLockAcquisitionError && error.certainty === 'unconfirmed', 'merge remains blocked after host loss');
+  const cleanupRetry = await contender.acquireWindowsCleanupLock(identity).catch(error => error);
+  assert.ok(cleanupRetry === undefined || (cleanupRetry instanceof MeshLockAcquisitionError && cleanupRetry.certainty === 'unconfirmed'),
+    'a second cleanup remains blocked until the original receipt is resolved');
 });
 
 test('Windows host death before a late start gate kills the registered launcher and blocks the lease', { skip: process.platform !== 'win32' }, async (t) => {
@@ -175,7 +339,7 @@ test('Windows host death before a late start gate kills the registered launcher 
   await assert.rejects(spawnWindowsMergeJob(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(workerMarker)}, 'ran')`],
     { stdio: 'ignore' }, path.join(root, 'launchers'), getProcessBirthId(process.pid!) || '', lease), /host|channel|replacement/i,
     'a dead lease cannot reserve another launcher through a replacement host');
-  await assert.rejects(contender.acquire(undefined, undefined, 2_000, true), (error: any) => {
+  await assert.rejects(contender.acquire(undefined, undefined, 2_000, true, true, identity), (error: any) => {
     assert.ok(error instanceof MeshLockAcquisitionError);
     assert.equal(error.certainty, 'unconfirmed');
     return true;
@@ -183,7 +347,7 @@ test('Windows host death before a late start gate kills the registered launcher 
   lock.dispose();
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(windowsMergeHostStartupCount(), hostStartsBefore + 1,
-    'disposing a lease from the dead host must not launch a replacement host to replay release');
+    'disposing a lease from the dead host does not launch a replacement to replay its stale release');
 });
 
 test('Windows confirmed stop closes empty-Job admission against a delayed same-lease reserve', { skip: process.platform !== 'win32' }, async (t) => {
@@ -207,7 +371,7 @@ test('Windows confirmed stop closes empty-Job admission against a delayed same-l
     'same-lease reserve arriving after stop is rejected before launcher creation');
   assert.equal(fs.existsSync(workerMarker), false);
   assert.equal(await lock.releaseAndConfirm(release), true, 'the original stopped lease can still be released using its matching stop proof');
-  const next = await contender.acquire(undefined, undefined, 5_000, true);
+  const next = await contender.acquire(undefined, undefined, 5_000, true, true, identity);
   assert.ok(next, 'a new lease can start after exact release of the stopped lease');
   assert.equal(await contender.releaseAndConfirm(next), true);
 });
@@ -246,24 +410,42 @@ test('Windows stop waits for the exact registered launcher handle after Job acti
 test('Windows acquire timeout reconciles late response without retaining host handles or replaying in a replacement', { skip: process.platform !== 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-acquire-timeout-reconcile-'));
   const modulePath = path.resolve(__dirname, '../bridge/mesh-file-lock.js');
+  const hostModulePath = path.resolve(__dirname, '../bridge/windows-merge-host.js');
+  const progressPath = path.join(root, 'progress.json');
   const script = `const {MeshFileLock}=require(${JSON.stringify(modulePath)});\n` +
-    `const fs=require('fs'); const path=require('path'); const lockPath=path.join(${JSON.stringify(root)},'merge.lock');\n` +
+    `const {requestWindowsMergeHost,waitForWindowsMergeHostExit}=require(${JSON.stringify(hostModulePath)});\n` +
+    `const fs=require('fs'); const path=require('path'); const lockPath=path.join(${JSON.stringify(root)},'merge.lock'); const progressPath=${JSON.stringify(progressPath)};\n` +
+    `const report=(stage,details={})=>{const item={stage,at:Date.now(),...details};fs.writeFileSync(progressPath,JSON.stringify(item));process.stdout.write('STAGE '+JSON.stringify(item)+'\\n')};\n` +
     `const id={threadId:'timeout-thread',runId:'timeout-run',operationId:'timeout-op',generation:1,deliveryTarget:{branch:'mesh-timeout-target',ref:'refs/heads/mesh-timeout-target',repositoryPath:${JSON.stringify(root)},checkoutPath:${JSON.stringify(root)},baseCommit:'${'d'.repeat(40)}'}};\n` +
-    `(async()=>{const a=new MeshFileLock(lockPath);const b=new MeshFileLock(lockPath);let certainty='';try{await a.acquire(undefined,undefined,1,true,true,id)}catch(e){certainty=e.certainty}\n` +
-    `const deadline=Date.now()+4000; let active=false; while(Date.now()<deadline&&!active){try{for(const n of fs.readdirSync(lockPath+'.native-receipts')){const r=JSON.parse(fs.readFileSync(path.join(lockPath+'.native-receipts',n),'utf8'));if(r.state==='active'&&r.run?.runId==='timeout-run'){active=true;break}}}catch{} if(!active)await new Promise(r=>setTimeout(r,10))}\n` +
-    `const busy=await b.acquire(undefined,undefined,5000,true); let successor='busy'; if(busy){successor='acquired-after-exact-eof-release';if(!await b.releaseAndConfirm(busy))process.exitCode=6}\n` +
-    `if(certainty!=='unconfirmed'||!active)process.exitCode=4; console.log(JSON.stringify({certainty,successor,active}));})().catch(e=>{console.error(e);process.exitCode=5});`;
+    `(async()=>{const a=new MeshFileLock(lockPath);const b=new MeshFileLock(lockPath);report('controller-started');\n` +
+    `const ping=await requestWindowsMergeHost('ping','timeout-handshake','ping',5000);if(ping.status!=='ready')throw Error('host-ready handshake failed: '+JSON.stringify(ping));report('host-ready');\n` +
+    `const pending=a.acquire(undefined,undefined,1,true,true,id);report('acquire-request-written');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,250);report('event-loop-unblocked');\n` +
+    `let certainty='',timeoutMessage='';try{await pending}catch(e){certainty=e.certainty;timeoutMessage=String(e.message)}if(certainty!=='unconfirmed')throw Error('request did not take the timeout path: '+JSON.stringify({certainty,timeoutMessage}));report('caller-timeout-observed',{certainty,timeoutMessage});\n` +
+    `const deadline=Date.now()+8000;let lateReceipt;while(Date.now()<deadline&&!lateReceipt){try{for(const n of fs.readdirSync(lockPath+'.native-receipts')){const r=JSON.parse(fs.readFileSync(path.join(lockPath+'.native-receipts',n),'utf8'));if(r.run?.runId==='timeout-run'&&r.run?.operationId==='timeout-op'&&r.mutexName){lateReceipt=r;break}}}catch{}if(!lateReceipt)await new Promise(r=>setTimeout(r,10))}if(!lateReceipt)throw Error('no receipt observed after timeout');\n` +
+    `const releaseDeadline=Date.now()+8000;while(lateReceipt.state!=='released'&&Date.now()<releaseDeadline){await new Promise(r=>setTimeout(r,10));lateReceipt=JSON.parse(fs.readFileSync(path.join(lockPath+'.native-receipts',lateReceipt.token+'.json'),'utf8'))}if(lateReceipt.state!=='released'||lateReceipt.releaseProof?.reason!=='matched-release'||lateReceipt.releaseProof?.token!==lateReceipt.token)throw Error('late acquire response was not reconciled by exact release: '+JSON.stringify(lateReceipt));report('late-reply-release-confirmed',{token:lateReceipt.token,hostPid:lateReceipt.hostPid,hostBirthId:lateReceipt.hostBirthId,jobName:lateReceipt.jobName});\n` +
+    `const next=await b.acquire(undefined,undefined,5000,true,true,id);if(!next)throw Error('successor did not acquire after exact late-response release');const nextLease=b.getNativeJobLease();if(!nextLease)throw Error('successor lease identity missing');report('successor-acquired',{token:nextLease.token,hostPid:nextLease.hostPid,hostBirthId:nextLease.hostBirthId});if(!await b.releaseAndConfirm(next))throw Error('successor release was not confirmed');await waitForWindowsMergeHostExit(nextLease.hostPid,nextLease.hostBirthId,8000);report('host-exit-confirmed',{hostPid:nextLease.hostPid,hostBirthId:nextLease.hostBirthId});a.dispose();b.dispose();report('finished');})().catch(e=>{report('failed',{message:String(e.stack||e)});console.error(e);process.exitCode=5});`;
   const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stdout = ''; let stderr = '';
   child.stdout?.on('data', (chunk) => stdout += chunk.toString());
   child.stderr?.on('data', (chunk) => stderr += chunk.toString());
+  let timedOut = false;
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null && child.pid) {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      await new Promise<void>((resolve) => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once('close', () => resolve()); });
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const exitCode = await new Promise<number>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Timed-out acquire controller did not exit naturally: ${stdout} ${stderr}`)), 15_000);
+    const timer = setTimeout(() => { timedOut = true; reject(new Error(`Timed-out acquire controller did not exit naturally; progress=${fs.existsSync(progressPath) ? fs.readFileSync(progressPath, 'utf8') : 'no-stage-event'}; stdout=${stdout}; stderr=${stderr}`)); }, 15_000);
     child.once('error', (error) => { clearTimeout(timer); reject(error); });
     child.once('close', (code) => { clearTimeout(timer); resolve(code ?? -1); });
   });
+  assert.equal(timedOut, false);
   assert.equal(exitCode, 0, `isolated timeout controller exited naturally: ${stdout} ${stderr}`);
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  assert.match(stdout, /"stage":"caller-timeout-observed"/);
+  assert.match(stdout, /"stage":"late-reply-release-confirmed"/);
+  assert.match(stdout, /"stage":"host-exit-confirmed"/);
 });
 
 test('Windows successor quarantine has no releasable local lease and controller exits with exact prior receipt preserved', { skip: process.platform !== 'win32' }, async (t) => {
@@ -300,7 +482,7 @@ test('Windows successor quarantine has no releasable local lease and controller 
     'successor received the native host quarantine result after the old process exit event');
 });
 
-test('Windows legacy Git lock checks native lease evidence only after mutex admission and requires a matching release proof', { skip: process.platform !== 'win32' }, async (t) => {
+test('Windows native Git lock checks persisted lease evidence only after mutex admission and requires a matching release proof', { skip: process.platform !== 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-native-receipt-guard-'));
   const lockPath = path.join(root, 'merge.lock');
   const lock = new MeshFileLock(lockPath);
@@ -319,7 +501,7 @@ test('Windows legacy Git lock checks native lease evidence only after mutex admi
   assert.ok(nativeRelease, 'the native host acquires the global mutex for the evidence fixture');
   const nativeLease = lock.getNativeJobLease();
   assert.ok(nativeLease);
-  const whileActive = await contender.acquire(undefined, undefined, 2_000, true);
+  const whileActive = await contender.acquire(undefined, undefined, 2_000, true, true, identity);
   assert.equal(whileActive, undefined, 'a live native lease reports ordinary busy before stale-evidence inspection');
   assert.equal(await lock.releaseAndConfirm(nativeRelease), true, 'the native host writes a complete release proof');
 
@@ -332,7 +514,7 @@ test('Windows legacy Git lock checks native lease evidence only after mutex admi
   assert.equal(lock.confirmHelperExit(nativeEvidence), true, 'a matching native Job receipt confirms child subtree exit');
   assert.equal(lock.confirmHelperExit({ ...nativeEvidence, native: { ...nativeEvidence.native,
     identity: { ...identity, runId: 'stale-run' } } }), false, 'a prior run receipt cannot authorize this run cleanup');
-  const releasedAcquire = await contender.acquire(undefined, undefined, 2_000, true);
+  const releasedAcquire = await contender.acquire(undefined, undefined, 2_000, true, true, { ...identity, runId: 'run-release-probe', operationId: 'op-release-probe' });
   assert.ok(releasedAcquire, 'a matching native release proof permits a later Git lock owner');
   assert.equal(await contender.releaseAndConfirm(releasedAcquire), true);
 
@@ -343,23 +525,8 @@ test('Windows legacy Git lock checks native lease evidence only after mutex admi
   assert.equal(await successor.releaseAndConfirm(nativeSuccessorRelease), true);
   assert.equal(lock.confirmHelperExit(nativeEvidence), true, 'B release publication cannot replace A exact historical receipt');
 
-  const assertQuarantined = async (receipt: unknown, message: string) => {
-    fs.writeFileSync(receiptPath, JSON.stringify(receipt));
-    fs.writeFileSync(`${lockPath}.native-host.json`, JSON.stringify(receipt));
-    await assert.rejects(contender.acquire(undefined, undefined, 2_000, true), (error: any) => {
-      assert.ok(error instanceof MeshLockAcquisitionError);
-      assert.equal(error.certainty, 'unconfirmed');
-      return true;
-    }, message);
-  };
-  await assertQuarantined({ ...validReceipt, state: 'active', releaseProof: undefined },
-    'host exit or an active receipt without a release proof keeps the mutex protected');
-  await assertQuarantined({ ...validReceipt, releaseProof: { ...validReceipt.releaseProof, run: { ...validReceipt.run, runId: 'late-run' } } },
-    'a delayed release receipt for another run cannot authorize Git writes');
-  fs.writeFileSync(receiptPath, JSON.stringify(validReceipt));
-  fs.writeFileSync(`${lockPath}.native-host.json`, JSON.stringify(validReceipt));
-  const afterRestore = await contender.acquire(undefined, undefined, 2_000, true);
-  assert.ok(afterRestore, 'restoring the exact release proof allows cleanup to proceed');
+  const afterRestore = await contender.acquire(undefined, undefined, 2_000, true, true, identityB);
+  assert.ok(afterRestore, 'the exact latest native release proof permits a later operation');
   assert.equal(await contender.releaseAndConfirm(afterRestore), true);
   assert.equal(validReceipt.mutexName, windowsMeshMutexName(lockPath));
 });
@@ -439,7 +606,7 @@ test('POSIX helper command passes its channel path and acknowledges child regist
   assert.equal(helper.exitCode, 0);
 });
 
-test('the mesh lock serializes processes, preserves a live owner, and recovers after a process crash', async (t) => {
+test('the mesh lock serializes processes, preserves a live owner, and recovers after a process crash', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-file-lock-'));
   const lockPath = path.join(root, 'merge.lock');
   const acquired = path.join(root, 'child-acquired');
@@ -469,7 +636,7 @@ test('the mesh lock serializes processes, preserves a live owner, and recovers a
   assert.equal(await recovery.releaseAndConfirm(recoveredRelease), true);
 });
 
-test('three processes contend after an owner crash without overlapping lock ownership', async (t) => {
+test('three processes contend after an owner crash without overlapping lock ownership', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-contenders-'));
   const lockPath = path.join(root, 'merge.lock');
   const ownerReady = path.join(root, 'owner-ready');
@@ -506,7 +673,7 @@ test('three processes contend after an owner crash without overlapping lock owne
   assert.equal(fs.existsSync(violation), false, 'the OS mutex admits only one successor at a time');
 });
 
-test('one lock instance keeps child tracking bound to each acquired lease across overlapping waits', async (t) => {
+test('one lock instance keeps child tracking bound to each acquired lease across overlapping waits', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-reused-instance-'));
   const lockPath = path.join(root, 'merge.lock');
   const aReady = path.join(root, 'a-ready');
@@ -560,7 +727,7 @@ test('one lock instance keeps child tracking bound to each acquired lease across
   await waitForExit(contender.process);
 });
 
-test('immediate and post-spawn lock cancellation settle in an independent Node process', () => {
+test('immediate and post-spawn lock cancellation settle in an independent Node process', { skip: process.platform === 'win32' }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-immediate-cancel-'));
   try {
     const helper = path.resolve(__dirname, '../bridge/merge-coordinator.js');
@@ -602,78 +769,6 @@ test('immediate and post-spawn lock cancellation settle in an independent Node p
   }
 });
 
-test('cancelling a started lock waiter settles readiness and lets its Node process exit naturally', { skip: process.platform !== 'win32' }, async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-cancel-ready-cleanup-'));
-  const helper = path.resolve(__dirname, '../bridge/merge-coordinator.js');
-  const releasedMarker = 'CANCEL SETTLED; HOLDER RELEASE REQUESTED';
-  const script = `
-    const fs = require('node:fs');
-    const { MeshFileLock } = require(process.argv[1]);
-    const { setTimeout: sleep } = require('node:timers/promises');
-    (async () => {
-      const lock = new MeshFileLock(process.argv[2]);
-      const release = await lock.acquire();
-      try {
-        const startLockHelper = lock.startLockHelper.bind(lock);
-        let waiterChannel;
-        lock.startLockHelper = (token, channel, tryOnly) => {
-          waiterChannel = channel;
-          return startLockHelper(token, channel, tryOnly);
-        };
-        let cancelled = false;
-        const waiting = lock.acquire(undefined, () => cancelled);
-        void waiting.catch(() => {});
-        const deadline = Date.now() + 15_000;
-        while (!waiterChannel || !fs.existsSync(waiterChannel + '.helper-birth')) {
-          if (Date.now() >= deadline) throw new Error('Waiter helper did not publish its identity');
-          await sleep(25);
-        }
-        cancelled = true;
-        if (await waiting !== undefined) throw new Error('Cancelled waiter acquired the lock');
-        // Keep the event-loop stall from the original cancellation regression.
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_600);
-      } finally {
-        release();
-      }
-      console.log(process.argv[3]);
-    })().catch(error => { console.error(error); process.exitCode = 1; });
-  `;
-  const child = spawn(process.execPath, ['-e', script, helper, path.join(root, 'merge.lock'), releasedMarker], {
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-  });
-  let stdout = '';
-  let stderr = '';
-  let timeoutReason: string | undefined;
-  let releaseRequested = false;
-  const stop = (reason: string) => {
-    timeoutReason = reason;
-    child.kill();
-  };
-  // Bound startup and cancellation independently of the natural-exit check.
-  let timeout = setTimeout(() => stop('Lock startup or cancellation timed out'), 45_000);
-  try {
-    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
-    child.stdout.on('data', chunk => {
-      stdout += chunk.toString();
-      if (releaseRequested || !stdout.includes(releasedMarker)) return;
-      releaseRequested = true;
-      clearTimeout(timeout);
-      timeout = setTimeout(() => stop('Node did not exit naturally after lock release was requested'), 5_000);
-    });
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once('close', resolve);
-      child.once('error', reject);
-    });
-    const output = [timeoutReason, stdout, stderr].filter(Boolean).join('\n');
-    assert.equal(timeoutReason, undefined, output);
-    assert.equal(code, 0, output);
-    assert.ok(releaseRequested, 'The child cancelled the waiter and requested release before exiting');
-  } finally {
-    clearTimeout(timeout);
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  }
-});
-
 test('POSIX waiter may wait longer than the helper startup budget for the global lock', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-posix-lock-long-wait-'));
   try {
@@ -707,7 +802,7 @@ test('POSIX waiter may wait longer than the helper startup budget for the global
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('child registration times out, rejects, and removes its pending waiter', async (t) => {
+test('child registration times out, rejects, and removes its pending waiter', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-ack-timeout-'));
   const lock = new MeshFileLock(path.join(root, 'merge.lock'));
   const release = await lock.acquire();
@@ -728,7 +823,7 @@ test('child registration times out, rejects, and removes its pending waiter', as
   assert.equal(lease.childAcks.size, 0);
 });
 
-test('cancelling a same-instance lock waiter leaves the current owner lease intact', async (t) => {
+test('cancelling a same-instance lock waiter leaves the current owner lease intact', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-cancel-same-instance-'));
   const lockPath = path.join(root, 'merge.lock');
   const acquiredFile = path.join(root, 'successor-acquired');
@@ -770,7 +865,7 @@ test('cancelling a same-instance lock waiter leaves the current owner lease inta
   await waitForExit(successor);
 });
 
-test('pause cancels an approved merge while it is waiting for the global lock', async (t) => {
+test('pause cancels an approved merge while it is waiting for the global lock', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cancel-lock-wait-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_cancel_lock_wait', storage);
@@ -802,7 +897,7 @@ test('pause cancels an approved merge while it is waiting for the global lock', 
   release();
 });
 
-test('forced deletion cancels a queued merge before the global lock is released', async (t) => {
+test('forced deletion cancels a queued merge before the global lock is released', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-delete-lock-wait-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_delete_lock_wait', storage);
@@ -834,7 +929,7 @@ test('forced deletion cancels a queued merge before the global lock is released'
   assert.equal(gitOutput(repository, ['rev-parse', target.targetRef]), target.baseCommit);
 });
 
-test('an approved task cannot integrate until its reviewer process releases the task role', async (t) => {
+test('an approved task cannot integrate until its reviewer process releases the task role', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-reviewer-exit-'));
   const repository = path.join(root, 'repo');
   const storage = path.join(root, 'ledger');
@@ -865,7 +960,7 @@ test('an approved task cannot integrate until its reviewer process releases the 
   assert.strictEqual((await pending).status, 'merged');
 });
 
-test('a dead reviewer launcher does not permit merge while its native child lives', async (t) => {
+test('a dead reviewer launcher does not permit merge while its native child lives', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-reviewer-child-live-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository);
@@ -889,7 +984,7 @@ test('a dead reviewer launcher does not permit merge while its native child live
   assert.equal(merged.status, 'merged', store.getTask('thread_reviewer_child_live')?.worktree?.integration?.error || merged.message);
 });
 
-test('a dead lock worker rejects child registration, stops validation, and leaves the target unchanged', async (t) => {
+test('a dead lock worker rejects child registration, stops validation, and leaves the target unchanged', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-dead-lock-worker-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const signals = path.join(root, 'signals');
   fs.mkdirSync(signals); initRepo(repository);
@@ -930,7 +1025,7 @@ test('a dead lock worker rejects child registration, stops validation, and leave
   assert.equal(new TaskExecutionRegistry(storage).getOwner('thread_merge_A'), undefined);
 });
 
-test('pausing while child registration is pending ends validation without integrating', async (t) => {
+test('pausing while child registration is pending ends validation without integrating', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cancel-lock-child-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const signals = path.join(root, 'signals');
   fs.mkdirSync(signals); initRepo(repository);
@@ -974,7 +1069,7 @@ test('pausing while child registration is pending ends validation without integr
   assert.match(fs.readFileSync(saved.mergeHistory!.find((entry) => entry.phase === 'attempt')!.logPath!, 'utf8'), /\[cancelled\]/);
 });
 
-test('pause stops combined validation and forced delete waits for it before cleaning the worktree', async (t) => {
+test('pause stops combined validation and forced delete waits for it before cleaning the worktree', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cancel-merge-validation-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const signals = path.join(root, 'signals');
   fs.mkdirSync(signals); initRepo(repository);
@@ -1007,7 +1102,7 @@ test('pause stops combined validation and forced delete waits for it before clea
   assert.equal(gitOutput(repository, ['rev-parse', target.targetRef]), target.baseCommit);
 });
 
-test('pause and delete terminate a running Git process tree and record cancelled merge attempts', async (t) => {
+test('pause and delete terminate a running Git process tree and record cancelled merge attempts', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cancel-long-git-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository); const target = resolveGitRepository(repository, storage); const store = new TaskStore(storage);

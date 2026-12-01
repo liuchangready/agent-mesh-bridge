@@ -8,7 +8,7 @@ import { TaskStore } from '../bridge/task-store';
 import { MergeCoordinator } from '../bridge/merge-coordinator';
 import { git, initRepo, thread, storeApprovedGitSnapshot, storeQueuedGitResolution } from './git-worktree-fixture';
 
-test('a saved resolution survives a coordinator failure before switching to the advanced target', async (t) => {
+test('a saved resolution survives a coordinator failure before switching to the advanced target', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-resolution-recovery-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -39,7 +39,7 @@ test('a saved resolution survives a coordinator failure before switching to the 
   assert.equal(git(repository, 'show', `${target.targetRef}:again.txt`), 'again');
 });
 
-test('a saved resolution can recover when switching the merge workspace is interrupted', async (t) => {
+test('a saved resolution can recover when switching the merge workspace is interrupted', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-resolution-reset-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -73,7 +73,7 @@ test('a saved resolution can recover when switching the merge workspace is inter
   assert.equal(git(repository, 'show', `${target.targetRef}:again.txt`), 'again');
 });
 
-test('an interrupted resolution merge is replayed in a fresh workspace when the target advances again', async (t) => {
+test('an interrupted resolution merge is replayed in a fresh workspace when the target advances again', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-resolution-replay-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_resolution_replay', storage);

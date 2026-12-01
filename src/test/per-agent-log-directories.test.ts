@@ -17,7 +17,8 @@ function fixture(t: any) {
 
 test('recorded task roots stay pinned after a global root change', t => {
   const {root, threadId} = fixture(t);
-  const dirs = ensureTaskDataDir(threadId, root, 'pinned');
+  const dirs = ensureTaskDataDir(threadId, root, path.join(root, 'pinned'));
+  assert.ok(path.resolve(dirs.artifactDir).startsWith(`${path.resolve(root)}${path.sep}`), 'test artifacts stay under the temporary fixture');
   const execution = roundExecutionLogPath(threadId, 12, root, dirs.artifactDir);
   const output = roundOutputArchivePath(threadId, 12, root, dirs.artifactDir);
   fs.writeFileSync(execution, 'execution'); fs.writeFileSync(output, 'answer');
