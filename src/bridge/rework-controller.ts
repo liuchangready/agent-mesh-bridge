@@ -30,7 +30,7 @@ import { MergeCoordinator, MergeResult } from './merge-coordinator';
 import { assertCanExecute } from './agent-capabilities';
 import { createMergeLog, noteMergeFailure, resetMergeBudget } from './merge-recovery';
 import { ExecutionController } from './execution-controller';
-import { requireV2ExecutionEligibility } from './execution-gate';
+import { assertCurrentReviewerRun, requireV2ExecutionEligibility } from './execution-gate';
 import { reviewDependencyIssue } from './review-wake';
 
 function hasPendingLandingRecovery(thread?: DelegationThread): boolean {
@@ -68,6 +68,11 @@ export class ReworkController {
 
   private assertExecutionAdmission(action: string): void {
     if (!this.executionAdmission) throw new Error(`V2_STARTUP_BLOCKED: runtime component preflight has not passed; cannot ${action}.`);
+  }
+
+  private assertReviewAdmission(action: string, thread: DelegationThread | undefined, reviewerRunId?: string): void {
+    if (thread && reviewerRunId) assertCurrentReviewerRun(thread, reviewerRunId);
+    else this.assertExecutionAdmission(action);
   }
 
   /** Answer model-switch confirmations raised by an executor switch. */
@@ -109,9 +114,9 @@ export class ReworkController {
    * moves the task to another agent/model, in which case the session cannot
    * follow (see `TaskRetargetService`).
    */
-  public async requestRework(params: RequestReworkParams): Promise<RequestReworkResult> {
-    this.assertExecutionAdmission('request rework');
+  public async requestRework(params: RequestReworkParams, reviewerRunId?: string): Promise<RequestReworkResult> {
     let thread = this.taskStore.getTask(params.threadId);
+    this.assertReviewAdmission('request rework', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
     if (!thread) {
       throw new Error(`Task thread not found: ${params.threadId}`);
@@ -255,6 +260,7 @@ export class ReworkController {
           await this.taskStore.transitionExecution(thread.threadId, currentRev, (t) => {
             assertDedicatedTask(t);
             requireV2ExecutionEligibility(t, 'commit this rework');
+            if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
             if (expectedOperationId && t.execution.operationId !== expectedOperationId) {
               throw new Error(
                 `Cannot request rework: execution operation changed concurrently (expected ${expectedOperationId}, found ${t.execution.operationId})`,
@@ -446,9 +452,9 @@ export class ReworkController {
     reason?: string;
     waitingForThreadId?: string;
     by?: string;
-  }): Promise<{ threadId: string; status: ThreadStatus; waitingForThreadId?: string; message: string }> {
-    this.assertExecutionAdmission('change review state');
+  }, reviewerRunId?: string): Promise<{ threadId: string; status: ThreadStatus; waitingForThreadId?: string; message: string }> {
     const thread = this.taskStore.getTask(params.threadId);
+    this.assertReviewAdmission('change review state', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
     if (!thread) {
       throw new Error(`Task thread not found: ${params.threadId}`);
@@ -480,6 +486,7 @@ export class ReworkController {
     };
 
     await this.taskStore.transitionExecution(thread.threadId, thread.execution.revision, fresh => {
+      if (reviewerRunId) assertCurrentReviewerRun(fresh, reviewerRunId);
       const execution = fresh.execution;
       if (execution?.version !== 2 || execution.phase !== 'review' || execution.next || fresh.cleanup ||
           execution.run?.state === 'stopping' || execution.run?.unconfirmed || fresh.status !== 'reviewing') {
@@ -514,9 +521,9 @@ export class ReworkController {
    * marked completed — that leaves the thread "completed" while the agent keeps
    * working, burning tokens on an orphaned round.
    */
-  public async approveTask(params: ApproveTaskParams): Promise<ApproveResult> {
-    this.assertExecutionAdmission('approve this task');
+  public async approveTask(params: ApproveTaskParams, reviewerRunId?: string): Promise<ApproveResult> {
     const thread = this.taskStore.getTask(params.threadId);
+    this.assertReviewAdmission('approve this task', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
     if (!thread) {
       throw new Error(`Task thread not found: ${params.threadId}`);
@@ -571,6 +578,7 @@ export class ReworkController {
         const updated = await this.taskStore.transitionExecution(thread.threadId, thread.execution.revision, (fresh) => {
           assertDedicatedTask(fresh);
           requireV2ExecutionEligibility(fresh, 'record this snapshot failure');
+          if (reviewerRunId) assertCurrentReviewerRun(fresh, reviewerRunId);
           const current = fresh.worktree;
           if (!current || fresh.execution.operationId !== thread.execution.operationId ||
               fresh.execution.generation !== thread.execution.generation ||
@@ -651,6 +659,7 @@ export class ReworkController {
           return await this.taskStore.transitionExecution(thread.threadId, currentRev, (t) => {
             assertDedicatedTask(t);
             requireV2ExecutionEligibility(t, 'commit this approval');
+            if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
             if (expectedOperationId && t.execution.operationId !== expectedOperationId) {
               throw new Error(
                 `Cannot approve task: execution operation changed concurrently (expected ${expectedOperationId}, found ${t.execution.operationId})`,
@@ -768,9 +777,9 @@ export class ReworkController {
     });
   }
 
-  public async requestMergeDecision(threadId: string, question: string, background: string, suggestion: string, conflictFiles: string[] = [], logPath?: string): Promise<{ threadId: string; status: 'wait_decision'; decisionId: string; nextAction: string; message: string }> {
-    this.assertExecutionAdmission('request a merge decision');
+  public async requestMergeDecision(threadId: string, question: string, background: string, suggestion: string, conflictFiles: string[] = [], logPath?: string, reviewerRunId?: string): Promise<{ threadId: string; status: 'wait_decision'; decisionId: string; nextAction: string; message: string }> {
     const current = this.taskStore.getTask(threadId);
+    this.assertReviewAdmission('request a merge decision', current, reviewerRunId);
     if (current) assertDedicatedTask(current);
     if (!current || current.status !== 'reviewing' || !question?.trim()) throw new Error('An active review and a non-empty question are required.');
     if (hasPendingLandingRecovery(current)) throw new Error('Cannot request a merge decision while the landed merge transaction is pending recovery.');
@@ -784,7 +793,7 @@ export class ReworkController {
       resumePoint: isMergeReview(current) ? 'retry_merge' : 'continue_review',
       conflictFiles,
       logPath,
-    });
+    }, reviewerRunId);
     return {
       threadId,
       status: 'wait_decision',
@@ -823,9 +832,9 @@ export class ReworkController {
     return { threadId, status: 'queued' as const, retryGeneration: updated.execution!.generation };
   }
 
-  public async submitMergeResolution(threadId: string): Promise<{ threadId: string; status: 'QUEUED'; message: string }> {
-    this.assertExecutionAdmission('submit merge resolution');
+  public async submitMergeResolution(threadId: string, reviewerRunId?: string): Promise<{ threadId: string; status: 'QUEUED'; message: string }> {
     const thread = this.taskStore.getTask(threadId);
+    this.assertReviewAdmission('submit merge resolution', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
     requireV2ExecutionEligibility(thread, 'submit a merge resolution for this task');
     const worktree = thread?.worktree;
@@ -854,6 +863,7 @@ export class ReworkController {
     const execution = thread.execution;
     await this.taskStore.transitionExecution(threadId, execution.revision, fresh => {
       assertDedicatedTask(fresh);
+      if (reviewerRunId) assertCurrentReviewerRun(fresh, reviewerRunId);
       const run = fresh.execution?.run;
       if (fresh.execution?.version !== 2 || fresh.execution.phase !== 'review' || fresh.execution.next ||
           !run || run.id !== execution.run?.id || run.role !== 'reviewer' ||

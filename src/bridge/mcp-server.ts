@@ -11,7 +11,7 @@ import { ActiveAgentResolver } from './active-agent-resolver';
 import { AutonomousRunner } from './autonomous-runner';
 import { TaskControlService } from './task-control';
 import { ExecutionController } from './execution-controller';
-import { requireV2ExecutionEligibility } from './execution-gate';
+import { isCurrentReviewerRun, requireV2ExecutionEligibility } from './execution-gate';
 import { CallerPollGuard, progressSignature } from './caller-poll-guard';
 import { TaskExecutionRegistry } from './task-execution-registry';
 import {
@@ -26,6 +26,7 @@ import { findReviewerBootstrapByHostPid, findSolePendingBootstrap, confirmReview
 import {
   AgentId,
   DelegationRound,
+  DelegationThread,
   MESH_TASK_THREAD_ENV,
   MESH_TASK_ROUND_ENV,
   getModelRouting,
@@ -53,6 +54,8 @@ import { WorkspaceRegistry, WorkspaceResolver, readWindow, matchingWindows, phys
 import { listTaskTemplates } from './task-templates';
 import { resolveTemplateWorkspaceRoot } from './git-worktree';
 import { getProcessBirthIds, getWindowsProcessAncestorPids, IS_WINDOWS } from './platform';
+import type { RuntimeActivationReport } from './shutdown-preflight';
+import { REVIEW_VERDICT_TOOLS } from './review-wake';
 
 /** Older non-compacted rounds are excerpted to this many characters. */
 const DETAIL_HISTORY_OUTPUT_MAX_CHARS = 4_000;
@@ -95,7 +98,6 @@ const V2_EXECUTION_TOOLS = new Set([
   'submit_task_decision', 'retry_merge', 'submit_merge_resolution',
 ]);
 
-
 export class MCPServer {
   private dispatcher: AsyncDispatcher;
   private reworkController: ReworkController;
@@ -103,7 +105,6 @@ export class MCPServer {
   private detector: AgentDetector;
   private resolver: ActiveAgentResolver;
   private runner: AutonomousRunner;
-  private readonly v2StartupBlockReason?: string;
   private taskControl: TaskControlService;
   private modelCatalog: ModelCatalog;
   /** Starves polling loops on tasks this process dispatched itself. */
@@ -123,7 +124,7 @@ export class MCPServer {
     detector: AgentDetector,
     resolver: ActiveAgentResolver,
     runner: AutonomousRunner,
-    v2StartupBlockReason?: string,
+    private readonly startupAdmission?: Pick<RuntimeActivationReport, 'ready' | 'blockers'>,
     private readonly submitOnly = false,
   ) {
     this.dispatcher = dispatcher;
@@ -132,7 +133,6 @@ export class MCPServer {
     this.detector = detector;
     this.resolver = resolver;
     this.runner = runner;
-    this.v2StartupBlockReason = v2StartupBlockReason;
     this.taskControl = new TaskControlService(taskStore, runner);
     this.modelCatalog = new ModelCatalog(detector);
   }
@@ -1145,8 +1145,7 @@ export class MCPServer {
    * This blocks a stale reviewer process (one that already handed off) from
    * approving or reopening the task later.
    */
-  private assertActiveReviewerRole(threadId: string): void {
-    const thread = this.taskStore.getTask(threadId);
+  private assertActiveReviewerRole(threadId: string, thread = this.taskStore.getTask(threadId)): void {
     if (thread) {
       assertDedicatedTask(thread);
       assertCanExecute(thread.initiatorAgent, 'review or approve tasks', 'initiator');
@@ -1165,6 +1164,25 @@ export class MCPServer {
         `MESH_REVIEW_SESSION_ID=${sessionEnv}`,
       );
     }
+  }
+
+  private reviewerRunDuringBlockedStartup(name: string, args: any, thread: DelegationThread | undefined): string | undefined {
+    if (!REVIEW_VERDICT_TOOLS.has(name) || isTaskReceiverProcess()) return undefined;
+    if (name === 'request_rework' && (args?.targetAgent || args?.model)) return undefined;
+    if (name === 'request_task_decision' &&
+        ![undefined, 'continue_review', 'retry_merge', 'continue_merge_resolution'].includes(args?.resumePoint)) return undefined;
+
+    const runId = process.env.MESH_REVIEW_RUN_ID;
+    if (!thread || !isCurrentReviewerRun(thread, runId)) return undefined;
+    const blockers = this.startupAdmission?.blockers || [];
+    const mergeOwners = new Set(blockers.filter(item => item.code === 'NATIVE_MERGE_LEASE_UNCONFIRMED').map(item => item.threadId));
+    // A different task's unresolved native merge can block new starts without
+    // preventing the already-admitted reviewer from recording its verdict.
+    if (!blockers.length || !blockers.every(item => item.threadId && item.threadId !== thread.threadId &&
+        mergeOwners.has(item.threadId) && ['NATIVE_MERGE_LEASE_UNCONFIRMED', 'RUNTIME_PROCESS_IDENTITY_UNVERIFIED',
+          'RUNTIME_OLD_PROCESS_ALIVE'].includes(item.code))) return undefined;
+    this.assertActiveReviewerRole(thread.threadId, thread);
+    return runId;
   }
 
   /**
@@ -1295,8 +1313,13 @@ export class MCPServer {
       assertDedicatedTask(controlledTask);
       requireV2ExecutionEligibility(controlledTask, `perform ${name}`);
     }
-    if (this.v2StartupBlockReason && (name === 'dispatch_task' || name.startsWith('invoke_') || V2_EXECUTION_TOOLS.has(name))) {
-      throw new Error(`V2_STARTUP_BLOCKED: ${this.v2StartupBlockReason}`);
+    let reviewerRunId: string | undefined;
+    if (this.startupAdmission?.ready === false && (name === 'dispatch_task' || name.startsWith('invoke_') || V2_EXECUTION_TOOLS.has(name))) {
+      reviewerRunId = this.reviewerRunDuringBlockedStartup(name, args, controlledTask);
+      if (!reviewerRunId) {
+        const reason = this.startupAdmission.blockers.slice(0, 5).map(item => `${item.code}: ${item.evidence}`).join(' | ');
+        throw new Error(`V2_STARTUP_BLOCKED: ${reason || 'runtime component preflight has not passed.'}`);
+      }
     }
     if (controlledTask?.status === 'failed' && controlledTask.failure?.stage === 'merge' && name !== 'retry_merge' && name !== 'delete_task' && name !== 'pause_task' &&
         (CONTROL_TOOLS.has(name) || name === 'request_rework' || name === 'approve_task')) {
@@ -1384,7 +1407,7 @@ export class MCPServer {
                 ? args.waitingForThreadId.trim()
                 : undefined,
             by: 'caller',
-          });
+          }, reviewerRunId);
           this.pollGuard.forget(args.threadId);
           return parked;
         }
@@ -1395,13 +1418,13 @@ export class MCPServer {
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
-        });
+        }, reviewerRunId);
         return result;
       }
 
       case 'request_merge_decision': {
         this.assertActiveReviewerRole(args.threadId);
-        return await this.reworkController.requestMergeDecision(args.threadId, args.question, args.background, args.suggestion, args.conflictFiles, args.logPath);
+        return await this.reworkController.requestMergeDecision(args.threadId, args.question, args.background, args.suggestion, args.conflictFiles, args.logPath, reviewerRunId);
       }
 
       case 'submit_merge_decision':
@@ -1432,7 +1455,7 @@ export class MCPServer {
           resumePoint,
           conflictFiles: args.conflictFiles,
           logPath: args.logPath,
-        });
+        }, reviewerRunId);
         return {
           threadId: args.threadId,
           status: 'wait_decision',
@@ -1489,7 +1512,7 @@ export class MCPServer {
 
       case 'submit_merge_resolution': {
         this.assertActiveReviewerRole(args.threadId);
-        return this.reworkController.submitMergeResolution(args.threadId);
+        return this.reworkController.submitMergeResolution(args.threadId, reviewerRunId);
       }
 
       case 'approve_task': {
@@ -1497,7 +1520,7 @@ export class MCPServer {
         const result = await this.reworkController.approveTask({
           threadId: args.threadId,
           remarks: args.remarks,
-        });
+        }, reviewerRunId);
         // The reviewer decision is recorded. A code task may still be waiting for local integration.
         this.pollGuard.forget(args.threadId);
         return result;

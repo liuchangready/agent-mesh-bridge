@@ -27,7 +27,7 @@ import {
   shouldResumeNativeSession,
 } from './types';
 import { TaskStore } from './task-store';
-import { applyReviewFailure, reopenFailedReview, reviewBlockDependencyId, reviewDependencyIssue } from './review-wake';
+import { applyReviewFailure, readCodexReviewStartupBlock, reopenFailedReview, reviewBlockDependencyId, reviewDependencyIssue } from './review-wake';
 import { AutonomousRunner } from './autonomous-runner';
 import { CallbackManager } from './callback-manager';
 import { MergeCoordinator, MergeFailureReview, recordMergeFailureReview } from './merge-coordinator';
@@ -58,7 +58,7 @@ import {
   verifyCapturedSubtreeOwnership,
   RunIdentity,
 } from './process-binding';
-import { requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
+import { assertCurrentReviewerRun, requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
 import { writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { CancellationRegistry } from './cancellation-registry';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
@@ -2269,7 +2269,11 @@ export class ExecutionController {
       };
     }
 
-    // Process exited with no verdict tool called -> NO_VERDICT
+    // A rejected MCP call can leave no durable verdict even after a clean CLI exit.
+    if (thread.initiatorAgent === 'codex' && wakeResult.exitCode === 0 && wakeResult.assessment?.success !== false) {
+      const startupBlock = readCodexReviewStartupBlock(wakeResult.output);
+      if (startupBlock) return { ok: false, code: 'V2_STARTUP_BLOCKED', reason: startupBlock, stage: 'review' };
+    }
     return {
       ok: false,
       code: wakeResult.assessment && !wakeResult.assessment.success
@@ -2277,7 +2281,7 @@ export class ExecutionController {
         : wakeResult.exitCode !== undefined && wakeResult.exitCode !== 0 ? 'NONZERO_EXIT' : 'NO_VERDICT',
       reason:
         wakeResult.error ||
-        'Reviewer turn ended without calling approve_task, request_rework, or request_task_decision',
+        'Reviewer turn ended without recording a review verdict',
       stage: 'review',
       quotaResetsAt: wakeResult.quotaResetsAt,
       transient: wakeResult.assessment?.errorCode !== 'RATE_LIMITED' && wakeResult.transient === true &&
@@ -2840,6 +2844,7 @@ export class ExecutionController {
       conflictFiles?: string[];
       logPath?: string;
     },
+    reviewerRunId?: string,
   ): Promise<TaskDecisionRecord> {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -2847,6 +2852,7 @@ export class ExecutionController {
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
 
     requireV2ExecutionEligibility(thread, 'request a decision for this task');
+    if (reviewerRunId) assertCurrentReviewerRun(thread, reviewerRunId);
 
     const decisionId = crypto.randomUUID();
     const phase: ExecutionPhase = thread.execution?.phase || 'develop';
@@ -2874,6 +2880,7 @@ export class ExecutionController {
 
     // CAS FIRST: Persist decision and wait_decision before stopping any process
     await this.transitionTask(threadId, (t) => {
+      if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
       if (capturedV2) {
         if (t.cleanup || t.execution?.version !== 2 || t.execution.operationId !== capturedV2.operationId ||
             t.execution.generation !== capturedV2.generation || t.execution.phase !== capturedV2.phase ||
@@ -2897,6 +2904,9 @@ export class ExecutionController {
       }
     });
 
+    // A reviewer recording a verdict through a restricted MCP host ends its
+    // turn normally. The resident run owner acknowledges and releases the run.
+    if (reviewerRunId) return decision;
     if (capturedV2?.runId) {
       const run = thread.execution?.run;
       if (!run || run.id !== capturedV2.runId) return decision;

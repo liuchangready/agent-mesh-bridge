@@ -43,6 +43,8 @@ describe('Reviewer stream capture', () => {
     const manager = new CallbackManager(detector);
     manager.setAutonomousRunner(runner);
     runner.execute = async (options) => {
+      assert.equal(options.extraEnv?.MESH_REVIEW_SESSION_ID, thread.reviewerSessionId);
+      assert.equal(options.extraEnv?.MESH_REVIEW_RUN_ID, identity.runId);
       options.onStdoutChunk?.('reviewer stdout\n');
       options.onStderrChunk?.('reviewer stderr\n');
       const live = readReviewerLogTail(thread.threadId, 1, { artifactDir });

@@ -514,11 +514,25 @@ describe('Unified Execution Policy Tests', () => {
       fixture.callbackManager.launchReviewer = (async () => ({
         success: true,
         exitCode: 0,
+        output: 'A plain-text mention of V2_STARTUP_BLOCKED is not a tool result.',
       })) as any;
 
       const adapterResult = await (fixture.controller as any).executeReviewAdapter('thread_s8', 'run_s8');
       assert.strictEqual(adapterResult.ok, false);
       assert.strictEqual(adapterResult.code, 'NO_VERDICT');
+      assert.match(adapterResult.reason, /without recording a review verdict/);
+
+      fixture.callbackManager.launchReviewer = (async () => ({
+        success: true, exitCode: 0,
+        output: JSON.stringify({ type: 'item.completed', item: {
+          type: 'mcp_tool_call', server: 'agent-mesh-bridge', tool: 'request_rework', status: 'failed',
+          error: { message: 'tool call error\n\nCaused by:\n    Mcp error: -32000: V2_STARTUP_BLOCKED: release receipt unavailable' },
+        } }),
+      })) as any;
+      const blockedResult = await (fixture.controller as any).executeReviewAdapter('thread_s8', 'run_s8');
+      assert.deepStrictEqual(blockedResult, {
+        ok: false, code: 'V2_STARTUP_BLOCKED', reason: 'V2_STARTUP_BLOCKED: release receipt unavailable', stage: 'review',
+      });
     } finally {
       await fixture.cleanup();
     }
