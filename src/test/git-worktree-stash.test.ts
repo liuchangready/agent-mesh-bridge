@@ -103,14 +103,14 @@ test('sole stash cleanup verifies its identity while Git holds the ref lock', as
   t.after(() => { store.dispose(); try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
   const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'merge.lock')));
   const find = (coordinator as any).findLandingStash.bind(coordinator); let attempted = false;
-  (coordinator as any).findLandingStash = (cwd: string, token: string) => {
+  (coordinator as any).findLandingStash = (...args: any[]) => {
     if (!attempted && fs.existsSync(path.join(repository, '.git', 'refs', 'stash.lock'))) {
       attempted = true;
       const sha = git(repository, 'rev-parse', 'refs/stash');
       const raced = spawnSync(gitExe, ['stash', 'store', '-m', 'concurrent', sha], { cwd: repository, encoding: 'utf8', windowsHide: true });
       assert.notEqual(raced.status, 0);
     }
-    return find(cwd, token);
+    return find(...args);
   };
   const result = await coordinator.mergeApproved('thread_stash_clean_lock');
   assert.equal(result.status, 'merged', result.message); assert.equal(attempted, true);

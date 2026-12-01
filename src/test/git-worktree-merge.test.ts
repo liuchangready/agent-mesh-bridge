@@ -19,6 +19,26 @@ import {
   storeApprovedGitSnapshot, storeQueuedGitResolution,
 } from './git-worktree-fixture';
 
+test('checkout status preserves a detached HEAD when a staged rename source resembles a branch header', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-checkout-status-'));
+  const repository = path.join(root, 'repo');
+  const storage = path.join(root, 'ledger');
+  const store = new TaskStore(storage);
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  initRepo(repository);
+  const source = `# branch.oid ${'a'.repeat(40)}`;
+  git(repository, 'mv', 'shared.txt', source);
+  git(repository, 'commit', '-m', 'rename source');
+  git(repository, 'switch', '--detach', 'HEAD');
+  const head = git(repository, 'rev-parse', 'HEAD');
+  const coordinator = new MergeCoordinator(store, storage);
+  const readCheckout = () => (coordinator as any).readCheckoutState(repository);
+  git(repository, 'mv', source, 'renamed.txt');
+  assert.deepEqual(await readCheckout(), { head, dirty: true, unstagedOrUntracked: false });
+  fs.appendFileSync(path.join(repository, 'renamed.txt'), 'unstaged change\n');
+  assert.deepEqual(await readCheckout(), { head, dirty: true, unstagedOrUntracked: true });
+});
+
 test('candidate snapshots preserve the worker index and exclude ignored and later changes', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-snapshot-'));
   const repository = path.join(root, 'repo');

@@ -475,9 +475,9 @@ export class MergeCoordinator {
         const updated = structuredClone(this.store.getTask(threadId)!); updated.worktree!.path = moved.worktree; updated.workspace.executionPath = moved.worktree; this.store.upsertTask(updated);
         worktree.path = moved.worktree; thread.workspace.executionPath = moved.worktree;
       }
-      const lockedHead = worktree.approvedSnapshot ? sourceCommit : await this.loggedGit(threadId, worktree.path, ['rev-parse', '--verify', 'HEAD^{commit}']);
-      if (!worktree.approvedSnapshot && (lockedHead !== sourceCommit || await this.loggedGit(threadId, worktree.path, ['status', '--porcelain', '--untracked-files=all']))) {
-        this.markNeedsReview(thread, `Approved commit ${sourceCommit} changed while waiting for integration (HEAD ${lockedHead}, dirty worktree present).`);
+      const lockedCheckout = worktree.approvedSnapshot ? undefined : await this.readCheckoutState(worktree.path, threadId);
+      if (lockedCheckout && (lockedCheckout.head !== sourceCommit || lockedCheckout.dirty)) {
+        this.markNeedsReview(thread, `Approved commit ${sourceCommit} changed while waiting for integration (HEAD ${lockedCheckout.head}, dirty worktree present).`);
         return { status: 'stale', message: 'The approved task worktree changed while waiting; reviewer must inspect the new state.' };
       }
       const targetOldCommit = await this.loggedGit(threadId, repoPath, ['rev-parse', '--verify', `${targetRef}^{commit}`]);
@@ -500,9 +500,9 @@ export class MergeCoordinator {
         const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
         const registered = (await this.loggedGit(threadId, repoPath, ['worktree', 'list', '--porcelain'])).split(/\r?\n/)
           .some((line) => line.startsWith('worktree ') && samePath(path.resolve(line.slice(9)), candidate));
-        if (samePath(path.dirname(candidate), root) && path.basename(candidate).startsWith(`${threadId}-`) && registered && fs.existsSync(candidate) &&
-            await this.loggedGit(threadId, candidate, ['rev-parse', '--verify', 'HEAD^{commit}']) === prior.targetOldCommit &&
-            !(await this.loggedGit(threadId, candidate, ['status', '--porcelain', '--untracked-files=all']))) {
+        const checkout = samePath(path.dirname(candidate), root) && path.basename(candidate).startsWith(`${threadId}-`) && registered && fs.existsSync(candidate)
+          ? await this.readCheckoutState(candidate, threadId) : undefined;
+        if (checkout && checkout.head === prior.targetOldCommit && !checkout.dirty) {
           const latest = this.store.getTask(threadId)!; const updated = structuredClone(latest);
           if (updated.worktree!.mergeResolutionPath) updated.worktree!.supersededMergeResolutionPaths = [...new Set([...(updated.worktree!.supersededMergeResolutionPaths || []), updated.worktree!.mergeResolutionPath])];
           updated.worktree!.mergeResolutionPath = candidate;
@@ -710,9 +710,9 @@ export class MergeCoordinator {
           return this.finishMergeFailure(threadId, 'validation_failed', validation.error, targetOldCommit, sourceCommit, undefined, scratch);
         }
         if (!this.isMergeStillAllowed(threadId, sourceCommit)) { validationResult = 'cancelled'; return { status: 'stale', message: 'Task was paused or deleted during combined validation.' }; }
-        const validatedHead = worktree.approvedSnapshot ? sourceCommit : await this.loggedGit(threadId, worktree.path, ['rev-parse', '--verify', 'HEAD^{commit}']);
-        if (!worktree.approvedSnapshot && (validatedHead !== sourceCommit || await this.loggedGit(threadId, worktree.path, ['status', '--porcelain', '--untracked-files=all']))) {
-          this.markNeedsReview(thread, `Approved commit ${sourceCommit} changed during combined validation (HEAD ${validatedHead}, dirty worktree present).`);
+        const validatedCheckout = worktree.approvedSnapshot ? undefined : await this.readCheckoutState(worktree.path, threadId);
+        if (validatedCheckout && (validatedCheckout.head !== sourceCommit || validatedCheckout.dirty)) {
+          this.markNeedsReview(thread, `Approved commit ${sourceCommit} changed during combined validation (HEAD ${validatedCheckout.head}, dirty worktree present).`);
           return { status: 'stale', message: 'The approved task worktree changed during validation; reviewer must inspect the new state.' };
         }
         const validationTree = await this.loggedGit(threadId, scratch, ['write-tree']);
@@ -870,10 +870,28 @@ export class MergeCoordinator {
     if (await this.loggedGit(threadId, cwd, ['status', '--porcelain', '--untracked-files=all'])) throw new Error('Target checkout is not clean after creating the landing stash.');
   }
 
-  private findLandingStash(cwd: string, token: string): Array<{ ref: string; sha: string }> {
+  private listLandingStashes(cwd: string): Array<{ ref: string; sha: string; message: string }> {
     return gitOutput(cwd, ['stash', 'list', '--format=%gd%x09%H%x09%gs']).split(/\r?\n/).filter(Boolean).map((line) => {
       const [ref, sha, ...message] = line.split('\t'); return { ref, sha, message: message.join('\t') };
-    }).filter((entry) => entry.message.endsWith(`: ${token}`)).map(({ ref, sha }) => ({ ref, sha }));
+    });
+  }
+
+  private findLandingStash(cwd: string, token: string, entries = this.listLandingStashes(cwd)): Array<{ ref: string; sha: string }> {
+    return entries.filter((entry) => entry.message.endsWith(`: ${token}`)).map(({ ref, sha }) => ({ ref, sha }));
+  }
+
+  private readStashFilePaths(cwd: string): { commonDir: string; ref: string; reflog: string } | undefined {
+    const [format, ...paths] = gitOutput(cwd, ['rev-parse', '--show-ref-format', '--path-format=absolute',
+      '--git-common-dir', '--git-path', 'refs/stash', '--git-path', 'logs/refs/stash']).split(/\r?\n/);
+    if (format !== 'files') return undefined;
+    const [commonDir, ref, reflog] = paths;
+    if (paths.length === 3 && paths.every((entry) => path.isAbsolute(entry))) return { commonDir, ref, reflog };
+    // Fall back to individual reads if a path contains a newline.
+    return {
+      commonDir: gitOutput(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      ref: gitOutput(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'refs/stash']),
+      reflog: gitOutput(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'logs/refs/stash']),
+    };
   }
 
   private writeLockedGitFile(file: string, data: Buffer): void {
@@ -888,13 +906,13 @@ export class MergeCoordinator {
   }
 
   private async removeMultipleLandingStash(threadId: string, cwd: string, tx: any, file: string): Promise<boolean> {
-    if (gitOutput(cwd, ['rev-parse', '--show-ref-format']) !== 'files') return false;
-    const common = fs.realpathSync(gitOutput(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
+    const stashPaths = this.readStashFilePaths(cwd);
+    if (!stashPaths) return false;
+    const common = fs.realpathSync(stashPaths.commonDir);
     const refPath = path.join(common, 'refs', 'stash');
     const logPath = path.join(common, 'logs', 'refs', 'stash');
     const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-    if (!samePath(path.resolve(gitOutput(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'refs/stash'])), refPath) ||
-        !samePath(path.resolve(gitOutput(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'logs/refs/stash'])), logPath)) return false;
+    if (!samePath(path.resolve(stashPaths.ref), refPath) || !samePath(path.resolve(stashPaths.reflog), logPath)) return false;
     const parse = (data: Buffer, contiguous = true): Array<{ old: string; next: string; tail: string }> => {
       if (data.length > 2 * 1024 * 1024 || !data.length || data[data.length - 1] !== 10) throw new Error('Stash reflog is empty, malformed, or exceeds the cleanup limit.');
       const lines = data.toString('latin1').slice(0, -1).split('\n');
@@ -1099,18 +1117,16 @@ export class MergeCoordinator {
         if (!prepared && output.includes('prepare: ok')) {
           prepared = true;
           try {
-            const entries = gitOutput(cwd, ['stash', 'list', '--format=%H%x09%gs']).split(/\r?\n/).filter(Boolean);
-            const matches = this.findLandingStash(cwd, token);
-            const format = gitOutput(cwd, ['rev-parse', '--show-ref-format']);
-            const logPath = gitOutput(cwd, ['rev-parse', '--git-path', 'logs/refs/stash']);
-            const absoluteLogPath = path.resolve(cwd, logPath);
-            const hasLog = format === 'files' && fs.existsSync(absoluteLogPath);
-            const rawLog = hasLog ? fs.readFileSync(absoluteLogPath, 'utf8') : '';
-            const lines = rawLog.endsWith('\n') ? rawLog.slice(0, -1).split('\n') : [];
+            const entries = this.listLandingStashes(cwd);
+            const matches = this.findLandingStash(cwd, token, entries);
+            const stashPaths = this.readStashFilePaths(cwd);
+            const reflog = stashPaths && path.resolve(cwd, stashPaths.reflog);
+            const rawLog = reflog && fs.existsSync(reflog) ? fs.readFileSync(reflog, 'utf8') : undefined;
+            const lines = rawLog?.endsWith('\n') ? rawLog.slice(0, -1).split('\n') : [];
             const line = lines.length === 1 ? lines[0].match(/^([0-9a-f]+) ([0-9a-f]+) [^\n]*\t([^\n]*)$/i) : undefined;
             committed = entries.length === 1 && matches.length === 1 && matches[0].sha === sha &&
               !!line && line[1].length === sha.length && /^0+$/.test(line[1]) && line[2] === sha && line[3].endsWith(`: ${token}`);
-            if (recoverMissingLog && format === 'files' && !hasLog && entries.length === 0 && matches.length === 0) committed = true;
+            if (recoverMissingLog && stashPaths && rawLog === undefined && entries.length === 0 && matches.length === 0) committed = true;
             child.stdin!.end(committed ? 'commit\n' : 'abort\n');
           } catch (failure) { error = String(failure); child.stdin!.end('abort\n'); }
         }
@@ -1217,6 +1233,31 @@ export class MergeCoordinator {
     return false;
   }
 
+  private async readCheckoutState(cwd: string, threadId?: string): Promise<{ head: string; dirty: boolean; unstagedOrUntracked: boolean }> {
+    const args = ['status', '--porcelain=v2', '--branch', '--no-ahead-behind', '-z', '--untracked-files=all'];
+    const output = threadId ? await this.loggedGit(threadId, cwd, args, true) : gitOutput(cwd, args);
+    const records = output.split('\0');
+    const oidHeader = '# branch.oid ';
+    let head = '';
+    let dirty = false;
+    let unstagedOrUntracked = false;
+    for (let index = 0; index < records.length; index++) {
+      const record = records[index];
+      if (record.startsWith(oidHeader)) head = record.slice(oidHeader.length);
+      if (!record || record.startsWith('# ')) continue;
+      dirty = true;
+      const [kind, xy, submodule] = record.split(' ', 3);
+      const dirtySubmodule = submodule?.startsWith('S') && (submodule[2] === 'M' || submodule[3] === 'U');
+      if ((kind !== '1' && kind !== '2') || xy?.[1] !== '.' || dirtySubmodule) {
+        unstagedOrUntracked = true;
+      }
+      // A rename's original path occupies the next NUL-delimited field.
+      if (kind === '2') index++;
+    }
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(head)) throw new Error(`Git checkout ${cwd} has no valid committed HEAD.`);
+    return { head, dirty, unstagedOrUntracked };
+  }
+
   private async syncCheckedOutTarget(repoPath: string, targetRef: string, commit: string, preflight = false, previousCommit?: string, threadId?: string): Promise<{ ok: boolean; error: string; path?: string; commit?: string }> {
     const run = (cwd: string, args: string[]) => threadId ? this.loggedGit(threadId, cwd, args) : Promise.resolve(gitOutput(cwd, args));
     const head = (cwd: string) => run(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']);
@@ -1236,16 +1277,16 @@ export class MergeCoordinator {
     }
     if (!row?.worktree) return { ok: true, error: '', commit: targetCommit };
     if (!fs.existsSync(row.worktree)) return { ok: false, error: `Target branch ${targetRef} is registered at missing worktree ${row.worktree}; restore or remove that worktree registration, then retry merge.` };
-    const dirty = await run(row.worktree, ['status', '--porcelain', '--untracked-files=all']);
-    if (await head(row.worktree) === targetCommit && !dirty) return { ok: true, error: '', path: row.worktree, commit: targetCommit };
+    const checkout = await this.readCheckoutState(row.worktree, threadId);
+    if (checkout.head === targetCommit && !checkout.dirty) return { ok: true, error: '', path: row.worktree, commit: targetCommit };
     const stagedTree = previousCommit && await run(row.worktree, ['write-tree']);
     const indexIsPriorTarget = !!previousCommit && stagedTree === await run(repoPath, ['rev-parse', `${previousCommit}^{tree}`]);
-    const unstagedOrUntracked = dirty.split(/\r?\n/).filter(Boolean).some((line) => line.startsWith('??') || line[1] !== ' ');
-    if (!previousCommit || !indexIsPriorTarget || unstagedOrUntracked) return { ok: false, path: row.worktree, error: `Target checkout ${row.worktree} no longer matches the pre-merge target; preserve or inspect its files, then retry. The bridge did not overwrite local changes.` };
+    if (!previousCommit || !indexIsPriorTarget || checkout.unstagedOrUntracked) return { ok: false, path: row.worktree, error: `Target checkout ${row.worktree} no longer matches the pre-merge target; preserve or inspect its files, then retry. The bridge did not overwrite local changes.` };
     try {
       await run(row.worktree, ['read-tree', '-u', '-m', previousCommit, targetCommit]);
       const latestTarget = await run(repoPath, ['rev-parse', '--verify', `${targetRef}^{commit}`]);
-      if (latestTarget !== targetCommit || await head(row.worktree) !== latestTarget || await run(row.worktree, ['status', '--porcelain', '--untracked-files=all'])) {
+      const synced = latestTarget === targetCommit ? await this.readCheckoutState(row.worktree, threadId) : undefined;
+      if (!synced || synced.head !== latestTarget || synced.dirty) {
         return { ok: false, path: row.worktree, error: `Target branch ${targetRef} changed while its checkout was synchronizing; inspect ${row.worktree} and retry. The task was not marked completed.` };
       }
     } catch (error) { return { ok: false, path: row.worktree, error: `Could not safely synchronize checked-out target ${targetRef} at ${row.worktree}: ${String(error)}. The bridge did not discard local files.` }; }

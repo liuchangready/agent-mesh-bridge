@@ -64,18 +64,30 @@ function safePath(value: string): string {
 }
 
 export function resolveGitRepository(startPath: string, storageDir: string, requestedTargetBranch?: string): GitRepository {
-  let repositoryPath = path.resolve(startPath);
+  const inputPath = path.resolve(startPath);
+  let repositoryPath = inputPath;
   const runGit = (args: string[]) => git(repositoryPath, args, undefined, storageDir);
   let initialCommonDir: string;
-  try { initialCommonDir = path.resolve(runGit(['rev-parse', '--path-format=absolute', '--git-common-dir'])); }
+  let sourceCheckout: string;
+  try {
+    const paths = runGit(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel']).split(/\r?\n/);
+    if (paths.length === 2 && paths.every((entry) => path.isAbsolute(entry))) {
+      [initialCommonDir, sourceCheckout] = paths;
+    } else {
+      // A POSIX checkout path can contain a newline.
+      initialCommonDir = runGit(['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      sourceCheckout = runGit(['rev-parse', '--show-toplevel']);
+    }
+  }
   catch (error) {
     if (error instanceof GitSetupError) throw error;
     throw new Error(`Workspace ${repositoryPath} is not a usable Git checkout. Open a Git repository with a committed HEAD before dispatching.`, { cause: error });
   }
-  const sourceCheckout = runGit(['rev-parse', '--show-toplevel']);
   const inherited = readTaskTarget(sourceCheckout, storageDir);
   if (inherited?.repositoryPath) repositoryPath = path.resolve(inherited.repositoryPath);
-  const commonDir = path.resolve(runGit(['rev-parse', '--path-format=absolute', '--git-common-dir']));
+  const commonDir = path.resolve(repositoryPath === inputPath
+    ? initialCommonDir
+    : runGit(['rev-parse', '--path-format=absolute', '--git-common-dir']));
   if (safePath(initialCommonDir) !== safePath(commonDir)) throw new Error('Task worktree points to a different Git repository identity than its recorded source repository.');
   try { runGit(['rev-parse', '--verify', 'HEAD^{commit}']); }
   catch (error) {
@@ -100,17 +112,17 @@ export function resolveGitRepository(startPath: string, storageDir: string, requ
       throw new Error(`Invalid local target branch "${branch}". Specify an existing local branch in this repository.`);
     }
     const ref = `refs/heads/${branch}`;
-    try { runGit(['rev-parse', '--verify', `${ref}^{commit}`]); }
-    catch (error) {
-      if (error instanceof GitSetupError) throw error;
-      throw new Error(`Local target branch "${branch}" does not exist in this Git repository. Create or check out it before dispatching.`);
-    }
     const targetRows = runGit(['worktree', 'list', '--porcelain']).split(/\r?\n\r?\n/);
     const checkoutPath = targetRows.map((row) => ({ branch: row.match(/^branch (.+)$/m)?.[1], path: row.match(/^worktree (.+)$/m)?.[1] })).find((row) => row.branch === ref)?.path;
     deliveryTarget = { branch, ref, repositoryPath, checkoutPath };
     targetRef = ref;
   }
-  const baseCommit = runGit(['rev-parse', '--verify', `${targetRef}^{commit}`]);
+  let baseCommit: string;
+  try { baseCommit = runGit(['rev-parse', '--verify', `${targetRef}^{commit}`]); }
+  catch (error) {
+    if (inherited || error instanceof GitSetupError) throw error;
+    throw new Error(`Local target branch "${targetRef.slice('refs/heads/'.length)}" does not exist in this Git repository. Create or check out it before dispatching.`);
+  }
   if (deliveryTarget) deliveryTarget.baseCommit = baseCommit;
   return { commonDir, repositoryPath, targetRef, deliveryTarget, baseCommit };
 }
