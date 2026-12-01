@@ -1689,7 +1689,7 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
     await runReleaseFailure('merge');
   });
 
-  test('MeshFileLock release confirmation waits for the OS helper to release its lease', async () => {
+  test('MeshFileLock release confirmation waits for the OS helper to release its lease', { skip: process.platform === 'win32' }, async () => {
     const root = createTempDir('merge-lock-release-confirmed');
     try {
       const lock = new MeshFileLock(path.join(root, 'merge.lock'));

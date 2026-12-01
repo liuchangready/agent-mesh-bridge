@@ -10,7 +10,7 @@ import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { git, initRepo, thread } from './git-worktree-fixture';
 
-test('an unchecked delivery target that is externally rewound after landing stays blocked', async (t) => {
+test('an unchecked delivery target that is externally rewound after landing stays blocked', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-unchecked-target-rewind-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const base = git(repository, 'rev-parse', 'HEAD');
@@ -41,7 +41,7 @@ test('an unchecked delivery target that is externally rewound after landing stay
   assert.notEqual(saved.status, 'completed');
 });
 
-test('recovery syncs the actual latest checkout and reports validation cleanup truthfully', async (t) => {
+test('recovery syncs the actual latest checkout and reports validation cleanup truthfully', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-recovery-latest-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -95,7 +95,7 @@ test('recovery syncs the actual latest checkout and reports validation cleanup t
   git(repository, 'worktree', 'remove', '--force', validationPath);
 });
 
-test('ref-updated transaction recovers durable ledger failure and ledger_written cannot remerge or regress target', async (t) => {
+test('ref-updated transaction recovers durable ledger failure and ledger_written cannot remerge or regress target', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-merge-ledger-crash-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository);

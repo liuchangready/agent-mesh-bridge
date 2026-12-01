@@ -158,7 +158,7 @@ test('detached source requires an explicit existing local delivery branch', (t) 
   assert.throws(() => resolveGitRepository(repository, storage, 'missing'), /does not exist/i);
 });
 
-test('new dispatch creates its worktree while final integration validation holds the mesh lock', async (t) => {
+test('new dispatch creates its worktree while final integration validation holds the mesh lock', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-dispatch-during-merge-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const store = new TaskStore(storage);

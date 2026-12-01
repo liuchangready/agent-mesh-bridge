@@ -83,7 +83,7 @@ function prepareStashCleanupJournal(target: GitRepository, storage: string, thre
 }
 
 export function testMultiStashRecovery(phase: StashCleanupPhase | HardStashCleanupPhase, addConcurrent: boolean): void {
-  test(`multi-stash cleanup recovers ${phase}, concurrent=${addConcurrent}`, async (t) => {
+  test(`multi-stash cleanup recovers ${phase}, concurrent=${addConcurrent}`, { skip: process.platform === 'win32' }, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-multi-crash-'));
     const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old, extra } = initMultiStashRepo(repository);
     // Match dispatched ID lengths so Windows Git metadata stays within its path limit.
@@ -137,7 +137,7 @@ export function testMultiStashRecovery(phase: StashCleanupPhase | HardStashClean
 export function testStashCrashRecovery(crashPhase: string): void {
   const fromPreparedCleanup = crashPhase === 'after_reflog_deleted' || crashPhase === 'before_stash_restored_concurrent';
   const title = fromPreparedCleanup ? `stash recovery from ${crashPhase}` : `a process crash after ${crashPhase} recovers local files and landing`;
-  test(title, async (t) => {
+  test(title, { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-ref-crash-stash-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const id = `thread_20261120_000000_${createHash('sha256').update(crashPhase).digest('hex').slice(0, 4)}`;

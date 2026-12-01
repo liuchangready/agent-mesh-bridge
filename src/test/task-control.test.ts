@@ -304,11 +304,13 @@ describe('TaskControlService - pause/delete reasons', () => {
     const tombstone = {
       threadId, cleanupToken: 'delete-native-cleanup', reason: 'test native merge cleanup proof',
       cleanupManifest: {
-        token: 'delete-native-cleanup', stage: 'pending', retainResources: true,
+        token: 'delete-native-cleanup', stage: 'running', retainResources: true,
+        owner: { pid: 1_999_999_991, birthId: 'exited-prior-cleaner' },
         execution: { version: 2, operationId: identity.operationId, generation: identity.generation,
           run: { id: identity.runId, state: 'stopping', step: 'executing', owner: { pid: 1_999_999_991, birthId: 'old-owner-birth' },
             child: { pid: 1_999_999_992, birthId: 'old-child-birth' }, spawnIntentAt: new Date().toISOString(), subtrees: [],
             mergeLockHelper: { pid: lease.hostPid, birthId: lease.hostBirthId, channelPath: lease.statePath, native } } },
+        runExitProof: { runId: identity.runId, operationId: identity.operationId, generation: identity.generation, confirmedAt: new Date().toISOString() },
         thread,
       },
     };
@@ -317,7 +319,16 @@ describe('TaskControlService - pause/delete reasons', () => {
     const validReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
     fs.writeFileSync(receiptPath, JSON.stringify({ ...validReceipt,
       releaseProof: { ...validReceipt.releaseProof, run: { ...validReceipt.run, runId: 'stale-run' } } }));
-    const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir);
+    const cleanupLock = new MeshFileLock(path.join(tempDir, 'merge.lock'));
+    const acquireCleanup = cleanupLock.acquireWindowsCleanupLock.bind(cleanupLock);
+    let throwAfterNativeRelease = true;
+    cleanupLock.acquireWindowsCleanupLock = async (cleanup) => {
+      const release = await acquireCleanup(cleanup);
+      if (!release || !throwAfterNativeRelease) return release;
+      throwAfterNativeRelease = false;
+      return async () => { await release(); throw new Error('injected native cleanup release exception'); };
+    };
+    const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir, undefined, cleanupLock);
     const blocked = await control.deleteTask(threadId, 'retry cleanup', 'user');
     assert.equal(blocked.status, 'DELETED');
     assert.equal(fs.existsSync(worktree.path), true, 'a mismatched prior release receipt retains the task worktree');
@@ -326,12 +337,23 @@ describe('TaskControlService - pause/delete reasons', () => {
     assert.equal(blockedRecord.cleanupManifest.retainResources, true);
 
     fs.writeFileSync(receiptPath, JSON.stringify(validReceipt));
-    const advanced = await control.deleteTask(threadId, 'retry cleanup with matching proof', 'user');
+    const releaseFailed = await control.deleteTask(threadId, 'retry cleanup with matching proof', 'user');
+    assert.equal(releaseFailed.status, 'DELETED');
+    assert.match(releaseFailed.message, /release was not confirmed/i);
+    const retryable = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+      .filter((entry: any) => entry.threadId === threadId).at(-1);
+    assert.equal(retryable.cleanupManifest.stage, 'pending', 'release exceptions return the cleaner claim to durable retry state');
+    assert.equal(retryable.cleanupManifest.retainResources, true);
+    assert.equal(fs.existsSync(worktree.path), false, 'the worker completed under the Job before the injected release exception');
+    cleanupLock.acquireWindowsCleanupLock = acquireCleanup;
+    const advanced = await control.deleteTask(threadId, 'retry cleanup after release exception', 'user');
     assert.equal(advanced.status, 'DELETED');
-    assert.equal(fs.existsSync(worktree.path), false, `the exact host/Job/run receipt allows protected Git cleanup to proceed: ${advanced.message}`);
     const completed = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
       .filter((entry: any) => entry.threadId === threadId).at(-1);
     assert.equal(completed.cleanupManifest.stage, 'complete');
+    const preflight = loadShutdownPreflightSnapshot(tempDir);
+    assert.equal(preflight.readErrors.some((error) => error.includes('native merge host receipt schema')),
+      false, `shutdown preflight accepts the real native cleanup release: ${preflight.readErrors.join('; ')}`);
   });
 
   test('ledger_written transaction proves fixed-ref integration and permits exact worktree cleanup', async () => {
@@ -365,9 +387,18 @@ describe('TaskControlService - pause/delete reasons', () => {
     const mergeLock = new MeshFileLock(lockPath);
     const verifyMergeLockReleased = async (message: string) => {
       const probeLock = new MeshFileLock(lockPath);
-      const release = await probeLock.acquire(undefined, undefined, 10_000);
-      assert.ok(release, message);
-      assert.ok(await probeLock.releaseAndConfirm(release), 'the probe lock releases before the next operation');
+      if (process.platform === 'win32') {
+        const tombstones = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+        const target = tombstones.filter((entry: any) => entry.threadId === threadId).at(-1)?.cleanupManifest?.thread?.worktree?.deliveryTarget;
+        const release = await probeLock.acquire(undefined, undefined, 10_000, true, true, { threadId,
+          runId: `cleanup-probe-${Date.now()}`, operationId: `cleanup-probe-op-${Date.now()}`, generation: 1, deliveryTarget: target });
+        assert.ok(release, message);
+        assert.equal(await probeLock.releaseAndConfirm(release), true);
+      } else {
+        const release = await probeLock.acquire(undefined, undefined, 10_000);
+        assert.ok(release, message);
+        assert.ok(await probeLock.releaseAndConfirm(release), 'the probe lock releases before the next operation');
+      }
     };
     const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir, undefined, mergeLock);
     const originalSafeWorktree = (control as any).isSafeDeletionWorktree.bind(control);
@@ -846,6 +877,11 @@ describe('TaskControlService - pause/delete reasons', () => {
       tombstone: { reason: 'crash window', by: 'user' }, cleanupManifest: manifest,
     });
     assert.equal(fs.existsSync(asset), true, 'tombstone precedes physical cleanup');
+    assert.equal(await taskStore.claimTombstoneCleanup(threadId, reservation.token, owner), 'claimed',
+      'a live cleaner owner is never preempted');
+    assert.equal(await taskStore.claimTombstoneCleanup(threadId, reservation.token, { pid: process.pid + 1, birthId: 'other-cleaner' }), 'busy');
+    assert.equal(await taskStore.finishTombstoneCleanup(threadId, reservation.token, owner, false), true,
+      'the live cleaner can return its claim to pending');
     const exitedCleaner = { pid: 99_999_999, birthId: 'exited-cleaner' };
     assert.equal(await taskStore.claimTombstoneCleanup(threadId, reservation.token, exitedCleaner), 'claimed');
     const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir);

@@ -108,7 +108,7 @@ class WindowsMergeHost {
         // unconfirmed reply is a quarantined durable receipt: it must block
         // future writes, but must not keep this host referenced forever when
         // the caller has no lease it can release.
-        if (request.operation === 'acquire' && reply.status === 'acquired') {
+        if ((request.operation === 'acquire' || request.operation === 'cleanup-acquire') && reply.status === 'acquired') {
           this.held.set(`${request.name}\0${request.token}`, child);
           if (reply.hostPid && reply.hostBirthId) {
             const identity = { pid: reply.hostPid, birthId: reply.hostBirthId };
@@ -116,7 +116,7 @@ class WindowsMergeHost {
             this.instanceChildren.set(this.identityKey(identity), child);
           }
         }
-        if (request.operation === 'release' && reply.status === 'released') this.held.delete(`${request.name}\0${request.token}`);
+        if ((request.operation === 'release' || request.operation === 'cleanup-release') && reply.status === 'released') this.held.delete(`${request.name}\0${request.token}`);
         if (pending.timedOut) this.reconcileLateReply(pending, reply);
         else if (!pending.callerSettled) pending.resolve(reply);
         this.syncReference(child);
@@ -200,12 +200,29 @@ class WindowsMergeHost {
     }, () => { this.syncReference(pending.owner); });
   }
 
-  public request(
-  operation: 'ping' | 'acquire' | 'reserve' | 'register' | 'finish' | 'stop' | 'release', name = '', token = '', timeoutMs = 5_000,
+  public async request(
+    operation: 'ping' | 'acquire' | 'reserve' | 'register' | 'finish' | 'stop' | 'release' | 'cleanup-acquire' | 'cleanup-release', name = '', token = '', timeoutMs = 5_000,
     statePath?: string, identity?: Record<string, unknown>, launcher?: Record<string, unknown>, indexPath?: string,
     expectedHost?: ExpectedHost,
   ): Promise<HostReply> {
-    const child = this.start(expectedHost);
+    let child: ChildProcessWithoutNullStreams;
+    try { child = this.start(expectedHost); }
+    catch (error) {
+      const current = this.child;
+      const message = (error as Error)?.message || '';
+      if (expectedHost || !current || !message.includes('channel is closed')) throw error;
+      // A normally released host may be in its bounded idle-close window.
+      // Wait for that exact process to exit before starting another host; this
+      // prevents replaying a lease while still allowing an immediate retry.
+      await new Promise<void>((resolveExit, reject) => {
+        if (current.exitCode !== null || current.signalCode !== null) { resolveExit(); return; }
+        const finish = () => { clearTimeout(timer); current.removeListener('exit', onExit); current.removeListener('close', onExit); };
+        const onExit = () => { finish(); resolveExit(); };
+        const timer = setTimeout(() => { finish(); reject(new Error('Native merge host channel closed but exact host exit remains unconfirmed.')); }, 15_000);
+        current.once('exit', onExit); current.once('close', onExit);
+      });
+      child = this.start();
+    }
     child.ref();
     return new Promise((resolveReply, reject) => {
       const id = ++this.sequence;
@@ -238,7 +255,7 @@ class WindowsMergeHost {
 const host = new WindowsMergeHost();
 
 export function requestWindowsMergeHost(
-  operation: 'ping' | 'acquire' | 'reserve' | 'register' | 'finish' | 'stop' | 'release',
+  operation: 'ping' | 'acquire' | 'reserve' | 'register' | 'finish' | 'stop' | 'release' | 'cleanup-acquire' | 'cleanup-release',
   name?: string,
   token?: string,
   timeoutMs?: number,

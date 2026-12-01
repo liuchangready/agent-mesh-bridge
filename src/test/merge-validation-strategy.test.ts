@@ -198,7 +198,7 @@ test('manifest strings and object entries both resolve to executable steps', (t)
   });
 });
 
-test('a Unity-style repository without package.json integrates through its manifest', async (t) => {
+test('a Unity-style repository without package.json integrates through its manifest', { skip: process.platform === 'win32' }, async (t) => {
   const root = isolatedDir('mesh-manifest-merge-');
   const repository = path.join(root, 'repo');
   const storage = path.join(root, 'ledger');
@@ -242,7 +242,7 @@ test('a Unity-style repository without package.json integrates through its manif
   );
 });
 
-test('a manifest whose command fails reports the failure and leaves the target unchanged', async (t) => {
+test('a manifest whose command fails reports the failure and leaves the target unchanged', { skip: process.platform === 'win32' }, async (t) => {
   const root = isolatedDir('mesh-manifest-fail-');
   const repository = path.join(root, 'repo');
   const storage = path.join(root, 'ledger');

@@ -3,9 +3,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawn } from 'child_process';
-import { windowsMeshMutexName } from './windows-process-helper';
+import { WindowsTaskLock, windowsMeshMutexName } from './windows-process-helper';
 import { getProcessBirthId, probeProcessIdentity, probeProcessIdentityAsync } from './platform';
 import { requestWindowsMergeHost } from './windows-merge-host';
+import { bindWindowsMergeJob, finishWindowsMergeJob, openWindowsMergeJob, spawnWindowsMergeJob } from './windows-job';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const CHILD_ACK_TIMEOUT_MS = 10_000;
@@ -100,6 +101,16 @@ interface NativeMeshLockLease {
   releasePromise?: Promise<boolean>;
 }
 
+interface NativeCleanupLockLease {
+  token: string;
+  mutexName: string;
+  statePath: string;
+  jobName: string;
+  hostPid: number;
+  hostBirthId: string;
+  identity: { threadId: string; cleanupToken: string; ownerPid: number; ownerBirthId: string; storageDir: string; tombstonePath: string };
+}
+
 export function buildPosixLockHelperCommand(lockPath: string, channelPath: string, tryOnly = false): { command: string; args: string[] } {
   const script = `use Fcntl qw(:flock);
 use Time::HiRes qw(usleep);
@@ -154,12 +165,81 @@ export class MeshFileLock {
   readonly lockPath: string;
   private activeLease?: MeshLockLease;
   private activeNativeLease?: NativeMeshLockLease;
+  private activeNativeCleanupLease?: NativeCleanupLockLease;
+  private activeWindowsTaskLock?: { lock: WindowsTaskLock; release: () => Promise<void> };
   constructor(lockPath = path.join(os.homedir(), '.agent-mesh-bridge', 'merge.lock')) {
     this.lockPath = lockPath;
   }
 
+  public async acquireWindowsCleanupLock(identity: { threadId: string; cleanupToken: string; ownerPid: number; ownerBirthId: string; storageDir: string; tombstonePath: string }): Promise<(() => Promise<void>) | undefined> {
+    if (process.platform !== 'win32') throw new Error('Native Windows cleanup lock is only available on Windows.');
+    if (!identity.threadId || !identity.cleanupToken || !identity.ownerPid || !identity.ownerBirthId || !path.isAbsolute(identity.storageDir) ||
+        !path.isAbsolute(identity.tombstonePath) || path.resolve(identity.tombstonePath) !== path.resolve(identity.storageDir, 'deleted_tasks.log')) {
+      throw new MeshLockAcquisitionError('Protected Git cleanup requires a complete durable tombstone cleanup identity.', 'unconfirmed', { channelPath: this.lockPath });
+    }
+    fs.mkdirSync(path.dirname(this.lockPath), { recursive: true });
+    const token = crypto.randomUUID();
+    const mutexName = windowsMeshMutexName(this.lockPath);
+    const indexPath = `${this.lockPath}.native-host.json`;
+    const statePath = path.join(`${this.lockPath}.native-receipts`, `${token}.json`);
+    const cleanupIdentity = identity as unknown as Record<string, unknown>;
+    const acquired = await requestWindowsMergeHost('cleanup-acquire', mutexName, token, 5_000, statePath, cleanupIdentity, undefined, indexPath);
+    if (acquired.status === 'busy') return undefined;
+    if (acquired.status !== 'acquired' || !acquired.hostPid || !acquired.hostBirthId || !acquired.jobName) {
+      throw new MeshLockAcquisitionError(`Native Windows cleanup lock is unconfirmed: ${acquired.error || acquired.status}.`, 'unconfirmed', { channelPath: statePath });
+    }
+    const lease: NativeCleanupLockLease = { token, mutexName, statePath, jobName: acquired.jobName, hostPid: acquired.hostPid,
+      hostBirthId: acquired.hostBirthId, identity };
+    this.activeNativeCleanupLease = lease;
+    return async () => {
+      if (this.activeNativeCleanupLease !== lease) throw new MeshLockAcquisitionError('Native cleanup lease identity changed before release.', 'unconfirmed', { channelPath: statePath });
+      const reply = await requestWindowsMergeHost('cleanup-release', mutexName, token, CHILD_ACK_TIMEOUT_MS, statePath, cleanupIdentity, undefined, indexPath,
+        { pid: lease.hostPid, birthId: lease.hostBirthId });
+      const released = reply.status === 'released' && reply.activeProcesses === 0 && reply.subtreeExitConfirmed === true;
+      if (!released) throw new MeshLockAcquisitionError('Native Windows cleanup host did not persist an exact release receipt; Git assets must remain retained.', 'unconfirmed', { pid: lease.hostPid, birthId: lease.hostBirthId, channelPath: statePath });
+      this.activeNativeCleanupLease = undefined;
+    };
+  }
+
+  /** Run Git cleanup under the active cleanup lease and inside its native Job Object subtree. */
+  public async runWindowsCleanupChild(identity: NativeCleanupLockLease['identity'], command: string, args: readonly string[], cwd: string, receiptDirectory: string): Promise<void> {
+    const lease = this.activeNativeCleanupLease;
+    if (!lease || lease.identity.threadId !== identity.threadId || lease.identity.cleanupToken !== identity.cleanupToken ||
+        lease.identity.ownerPid !== identity.ownerPid || lease.identity.ownerBirthId !== identity.ownerBirthId || lease.identity.storageDir !== identity.storageDir ||
+        lease.identity.tombstonePath !== identity.tombstonePath) {
+      throw new MeshLockAcquisitionError('Git cleanup child does not match the active tombstone lease.', 'unconfirmed', { channelPath: this.lockPath });
+    }
+    const nativeLease = { mutexName: lease.mutexName, token: lease.token, statePath: lease.statePath, jobName: lease.jobName,
+      hostPid: lease.hostPid, hostBirthId: lease.hostBirthId, identity: lease.identity as unknown as NativeMergeRunIdentity };
+    const launcher = await spawnWindowsMergeJob(command, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+      receiptDirectory, getProcessBirthId(process.pid) || '', nativeLease);
+    let stdout = ''; let stderr = '';
+    launcher.stdout?.setEncoding('utf8'); launcher.stderr?.setEncoding('utf8');
+    launcher.stdout?.on('data', (chunk: string) => { stdout += chunk; });
+    launcher.stderr?.on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-8_000); });
+    try {
+      await bindWindowsMergeJob(launcher, nativeLease);
+      openWindowsMergeJob(launcher);
+      const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve, reject) => {
+        let spawnError: Error | undefined;
+        launcher.once('error', (error) => { spawnError = error; });
+        launcher.once('close', (code, signal) => resolve({ code, signal, error: spawnError }));
+      });
+      const finished = await finishWindowsMergeJob(launcher, nativeLease);
+      if (!finished) throw new MeshLockAcquisitionError('Cleanup launcher exit was not confirmed by the native Job host.', 'unconfirmed', { pid: launcher.pid, channelPath: lease.statePath });
+      if (result.error || result.code !== 0) {
+        throw new Error(`Protected Git cleanup exited ${result.code ?? result.signal ?? 'unknown'}${result.error ? `: ${result.error.message}` : ''}${stderr ? `: ${stderr.trim()}` : ''}${stdout ? `\n${stdout.trim()}` : ''}`);
+      }
+    } catch (error) {
+      if (launcher.exitCode === null && launcher.signalCode === null) {
+        try { launcher.kill(); } catch {}
+      }
+      throw error;
+    }
+  }
+
   get isHeld(): boolean {
-    return Boolean(this.activeLease || this.activeNativeLease);
+    return Boolean(this.activeLease || this.activeNativeLease || this.activeNativeCleanupLease || this.activeWindowsTaskLock);
   }
 
   public hasLocalOwner(): boolean {
@@ -220,6 +300,13 @@ export class MeshFileLock {
   }
 
   dispose(): void {
+    if (this.activeWindowsTaskLock) {
+      const active = this.activeWindowsTaskLock;
+      void active.release().finally(() => {
+        if (this.activeWindowsTaskLock === active) this.activeWindowsTaskLock = undefined;
+        MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
+      });
+    }
     if (this.activeNativeLease) {
       const lease = this.activeNativeLease;
       if (!lease.releasePromise) lease.releasePromise = this.releaseNativeLease(lease);
@@ -247,6 +334,21 @@ export class MeshFileLock {
       if (!pending) return false;
       const confirmed = await Promise.race([pending, new Promise<boolean>((resolve) => { const timer = setTimeout(() => resolve(false), timeoutMs); timer.unref?.(); })]);
       if (confirmed && this.activeNativeLease === native) { this.activeNativeLease = undefined; MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath)); }
+      return confirmed;
+    }
+
+    const windowsTask = this.activeWindowsTaskLock;
+    if (windowsTask) {
+      try { release(); } catch { return false; }
+      let timer: NodeJS.Timeout | undefined;
+      const confirmed = await Promise.race([windowsTask.release().then(() => true, () => false), new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs); timer.unref?.();
+      })]);
+      if (timer) clearTimeout(timer);
+      if (confirmed && this.activeWindowsTaskLock === windowsTask) {
+        this.activeWindowsTaskLock = undefined;
+        MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
+      }
       return confirmed;
     }
 
@@ -375,13 +477,29 @@ export class MeshFileLock {
         if (!lease.releasePromise) lease.releasePromise = this.releaseNativeLease(lease);
       };
     }
-    // On Windows, launching the hidden helper is a separate (and sometimes
-    // slow) CIM/PowerShell handshake. The worker's atomic startup record
-    // starts the contention budget once its PID and birthId are both known.
-    let deadline = process.platform === 'win32' || timeoutMs === undefined
-      ? undefined
-      : Date.now() + timeoutMs;
+    if (process.platform === 'win32') {
+      // Task-scoped Windows short locks have their own native process host.
+      // Only the shared merge.lock must use the V2 merge host and a real run.
+      if (path.basename(this.lockPath).toLowerCase() !== 'merge.lock') {
+        if (this.activeWindowsTaskLock) return undefined;
+        const lock = new WindowsTaskLock(this.lockPath);
+        const release = await lock.acquire(onWait, cancelled, timeoutMs ?? CHILD_ACK_TIMEOUT_MS);
+        if (!release) return undefined;
+        this.activeWindowsTaskLock = { lock, release };
+        MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
+        return () => {
+          const active = this.activeWindowsTaskLock;
+          if (!active || active.release !== release) return;
+          void release().finally(() => {
+            if (this.activeWindowsTaskLock === active) this.activeWindowsTaskLock = undefined;
+            MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
+          });
+        };
+      }
+      throw new MeshLockAcquisitionError('Windows Git writes require the native merge host and a fixed deliveryTarget; the legacy helper protocol is unavailable.', 'not_acquired', { channelPath: this.lockPath });
+    }
     let windowsHelperIdentity: MeshLockHelperEvidence | undefined;
+    let deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
     fs.mkdirSync(path.dirname(this.lockPath), { recursive: true });
     const token = crypto.randomUUID();
     const channelPath = `${this.lockPath}.${token}`;
@@ -528,17 +646,15 @@ export class MeshFileLock {
     }
     const ownerFile = `${this.lockPath}.owner.json`;
     const temp = `${ownerFile}.${process.pid}.${token}.tmp`;
-    const helperPid = process.platform === 'win32' ? windowsHelperIdentity?.pid : child.pid;
+    const helperPid = child.pid;
     let helperBirthId: string | undefined;
     try {
-      helperBirthId = process.platform === 'win32'
-        ? windowsHelperIdentity?.birthId
-        : (helperPid ? getProcessBirthId(helperPid) : undefined);
+      helperBirthId = helperPid ? getProcessBirthId(helperPid) : undefined;
       fs.writeFileSync(temp, JSON.stringify({ token, pid: process.pid, birthId: getProcessBirthId(process.pid), helperPid, helperBirthId, acquiredAt: Date.now() }));
       fs.renameSync(temp, ownerFile);
     } catch (error) {
       try { fs.unlinkSync(temp); } catch {}
-      const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
+      const stopped = await this.stopUnleasedHelper(child, channelPath);
       throw new MeshLockAcquisitionError(String((error as Error)?.message || error), stopped.confirmed ? 'not_acquired' : 'unconfirmed', stopped.evidence, { cause: error });
     }
     const lease: MeshLockLease = { token, helper: child, helperPid, helperBirthId, channelPath, childAcks, childBirthIds, detachedChildren };
@@ -555,24 +671,6 @@ export class MeshFileLock {
       lease.releasePromise = this.waitForLeaseRelease(lease);
       this.signalRelease(lease);
     };
-    // Check persisted native evidence only after this request owns the shared
-    // mutex. A still-live V2 owner must be reported as ordinary contention;
-    // an exited owner with an unresolved receipt is quarantined before writes.
-    if (process.platform === 'win32' && !nativeWindowsV2TryLock) {
-      const nativeStatePath = `${this.lockPath}.native-host.json`;
-      try {
-        const previous = JSON.parse(fs.readFileSync(nativeStatePath, 'utf8'));
-        if (previous?.mutexName !== windowsMeshMutexName(this.lockPath) || !hasCompleteNativeReleaseReceipt(previous)) {
-          throw new Error('A prior native merge lease is not backed by a complete release receipt.');
-        }
-      } catch (error: any) {
-        if (error?.code !== 'ENOENT') {
-          await this.releaseAndConfirm(release, CHILD_ACK_TIMEOUT_MS);
-          throw new MeshLockAcquisitionError(`Native merge lease evidence is unresolved: ${error?.message || error}`,
-            'unconfirmed', { channelPath: nativeStatePath }, { cause: error });
-        }
-      }
-    }
     return release;
   }
 
@@ -725,103 +823,7 @@ export class MeshFileLock {
   }
 
   private startLockHelper(token: string, channelPath: string, tryOnly = false): import('child_process').ChildProcess {
-    if (process.platform === 'win32') {
-      const mutexName = windowsMeshMutexName(this.lockPath);
-      const helperPath = `${this.lockPath}.${token}.mutex-helper.ps1`;
-      const script = `$ErrorActionPreference = 'Stop'
-$mutex = [System.Threading.Mutex]::new($false, $args[0])
-$channel = $args[1]
-$helperPath = $args[2]
-$ownerPid = [int]$args[3]
-$tryOnly = $args[4] -eq '1'
-$workerStart = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToFileTimeUtc()
-[System.IO.File]::WriteAllText($channel + '.helper-birth', [string]$workerStart)
-$held = $false
-$ownerStart = (Get-Process -Id $ownerPid -ErrorAction Stop).StartTime.ToUniversalTime().Ticks
-$children = [System.Collections.Generic.Dictionary[int,long]]::new()
-$childPrefix = [System.IO.Path]::GetFileName($channel + '.command.child.')
-$exitPrefix = [System.IO.Path]::GetFileName($channel + '.command.exit.')
-function Test-OwnerAlive {
-  try { $owner = Get-Process -Id $ownerPid -ErrorAction Stop; return $owner.StartTime.ToUniversalTime().Ticks -eq $ownerStart } catch { return $false }
-}
-try {
-  $started = $channel + '.started'
-  [System.IO.File]::WriteAllText($started + '.tmp', ([string]$PID + ':' + [string]$workerStart))
-  [System.IO.File]::Move($started + '.tmp', $started)
-  if ($tryOnly) {
-    try { $held = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
-    if (-not $held) { [System.IO.File]::WriteAllText($channel + '.busy', 'busy'); return }
-  }
-  while (-not $held -and (Test-OwnerAlive) -and -not (Test-Path -LiteralPath ($channel + '.cancel'))) {
-    try { $held = $mutex.WaitOne(100) } catch [System.Threading.AbandonedMutexException] { $held = $true }
-  }
-  if (-not $held -or (Test-Path -LiteralPath ($channel + '.cancel'))) { return }
-  [System.IO.File]::WriteAllText($channel + '.ready', 'ready')
-  $release = $false
-  while (-not $release) {
-    foreach ($command in (Get-ChildItem -Path ($channel + '.command.child.*') -ErrorAction SilentlyContinue)) {
-      $pidValue = 0
-      $pidText = $command.Name.Substring($childPrefix.Length)
-      # Ignore temporary files until the writer atomically publishes the PID-only name.
-      if (-not [int]::TryParse($pidText, [ref]$pidValue)) { continue }
-      $ack = 'missing'
-      try {
-        $startedAt = (Get-Process -Id $pidValue -ErrorAction Stop).StartTime
-        $children[$pidValue] = $startedAt.ToUniversalTime().Ticks
-        $ack = 'tracked:' + $startedAt.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
-      } catch { }
-      $ackPath = $channel + '.child.' + $pidValue
-      $temporaryAck = $ackPath + '.tmp'
-      [System.IO.File]::WriteAllText($temporaryAck, $ack)
-      [System.IO.File]::Move($temporaryAck, $ackPath)
-      Remove-Item -LiteralPath $command.FullName -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($command in (Get-ChildItem -Path ($channel + '.command.exit.*') -ErrorAction SilentlyContinue)) {
-      $pidValue = 0
-      $pidText = $command.Name.Substring($exitPrefix.Length)
-      if (-not [int]::TryParse($pidText, [ref]$pidValue)) { continue }
-      $children.Remove($pidValue)
-      Remove-Item -LiteralPath $command.FullName -Force -ErrorAction SilentlyContinue
-    }
-    $release = (Test-Path -LiteralPath ($channel + '.release')) -or (Test-Path -LiteralPath ($channel + '.cancel')) -or -not (Test-OwnerAlive)
-    if (-not $release) { Start-Sleep -Milliseconds 25 }
-  }
-  while ($children.Count -gt 0) {
-    foreach ($pidValue in @($children.Keys)) { try { $process = Get-Process -Id $pidValue -ErrorAction Stop; if ($process.StartTime.ToUniversalTime().Ticks -ne $children[$pidValue]) { $children.Remove($pidValue) } } catch { $children.Remove($pidValue) } }
-    if ($children.Count -gt 0) { Start-Sleep -Milliseconds 100 }
-  }
-} catch {
-  [System.IO.File]::WriteAllText($channel + '.error', ($_ | Out-String))
-} finally {
-  if ($held) { $mutex.ReleaseMutex() }
-  $mutex.Dispose()
-  Get-ChildItem -Path ($channel + '.*') -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin @(([System.IO.Path]::GetFileName($channel + '.error')), ([System.IO.Path]::GetFileName($channel + '.done')), ([System.IO.Path]::GetFileName($channel + '.busy'))) } | Remove-Item -Force -ErrorAction SilentlyContinue
-  [System.IO.File]::WriteAllText($channel + '.done', 'done')
-  Remove-Item -LiteralPath ($channel + '.done') -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue
-  [System.IO.File]::WriteAllText($channel + '.released', ([string]$PID + ':' + [string]$workerStart))
-}
-`;
-      fs.writeFileSync(helperPath, script, 'utf8');
-      const launcherPath = `${helperPath}.launch.ps1`;
-      fs.writeFileSync(launcherPath, `$ErrorActionPreference = 'Stop'
-$workerArgs = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $args[0], $args[1], $args[2], $args[0], $args[3], $args[4])
-$command = 'powershell.exe ' + (($workerArgs | ForEach-Object { '"' + $_.Replace('"', '""') + '"' }) -join ' ')
-try {
-  $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
-  $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command; ProcessStartupInformation = $startup }
-  if ($result.ReturnValue -ne 0) { throw "Win32_Process.Create returned $($result.ReturnValue)" }
-  [System.IO.File]::WriteAllText($args[2] + '.helper-pid', [string]$result.ProcessId)
-} catch {
-  [System.IO.File]::WriteAllText($args[2] + '.launch-error', ($_ | Out-String))
-  exit 1
-}
-`, 'utf8');
-      const helper = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcherPath, helperPath, mutexName, channelPath, String(process.pid), tryOnly ? '1' : '0'], { stdio: 'ignore', windowsHide: true });
-      helper.unref?.();
-      helper.once('close', () => { try { fs.unlinkSync(launcherPath); } catch {} });
-      return helper;
-    }
+    if (process.platform === 'win32') throw new Error('Windows lock helpers were removed; use the native merge host.');
     const { command, args } = buildPosixLockHelperCommand(this.lockPath, channelPath, tryOnly);
     const helper = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true }) as import('child_process').ChildProcessWithoutNullStreams;
     helper.unref?.();
