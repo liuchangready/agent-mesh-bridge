@@ -24,6 +24,7 @@ import { getProcessBirthId, killPidTree } from './platform';
 import { probeProcessIdentity } from './platform';
 import { assessRunLaunchEvidence } from './process-binding';
 import { windowsJobFinished } from './windows-job';
+import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
 import { taskValidationDir } from './round-log';
 import {
   DelegationRound,
@@ -129,6 +130,11 @@ export class TaskControlService {
               const execution = task.execution;
               if (execution?.version !== 2 || execution.generation !== expectedExecution.generation ||
                   execution.operationId !== expectedExecution.operationId) throw new Error('PAUSE_GENERATION_CHANGED');
+              for (const scope of execution.run?.processScopes || []) {
+                if (scope.backend !== 'windows-job' || scope.threadId !== threadId || scope.runId !== execution.run?.id ||
+                    scope.operationId !== expectedExecution.operationId || scope.generation !== expectedExecution.generation) continue;
+                if (windowsJobProcessScope.inspect(scope as ProcessScopeRef) !== 'exited') windowsJobProcessScope.closeStart(scope as ProcessScopeRef);
+              }
               appendInterruption(task, { kind: 'paused', reason: normalizedReason, at: new Date().toISOString(), by });
               execution.next = undefined;
               execution.queue = undefined;
@@ -1020,9 +1026,15 @@ export class TaskControlService {
       let confirmed = false;
       const controller = ExecutionController.getInstance();
       if (controller) confirmed = await controller.stopDeletedRun(threadId, run).catch(() => false);
-      if (!confirmed && !run.unconfirmed && !run.subtrees?.some((tree: any) => tree.enumerationUnconfirmed)) {
+      if (!confirmed) {
         const launch = assessRunLaunchEvidence(run);
-        const identities = [run.owner, run.child, ...(run.subtrees || []).flatMap((tree: any) => [tree.root, ...tree.descendants])]
+        const scopedIds = new Set((run.processScopes || []).map((scope: any) => scope.scopeId));
+        const scopedTrees = (run.subtrees || []).filter((tree: any) => tree.windowsJob?.backend === 'windows-job' &&
+          scopedIds.has(tree.windowsJob.scopeId));
+        const scopedTreeRoots = new Set(scopedTrees.map((tree: any) => `${tree.root.pid}:${tree.root.birthId || ''}`));
+        const scopedChild = run.child && scopedTreeRoots.has(`${run.child.pid}:${run.child.birthId || ''}`);
+        const identities = [run.owner, ...(scopedChild ? [] : [run.child]), ...(run.subtrees || []).flatMap((tree: any) =>
+          scopedTrees.includes(tree) ? [] : [tree.root, ...tree.descendants])]
           .filter((identity: any) => !!identity?.pid);
         const identitiesExited = identities.length > 0 && identities.every((identity: any) => !!identity.birthId && probeProcessIdentity(identity.pid, identity.birthId) === 'exited');
         const jobsFinished = (run.subtrees || []).every((tree: any) => !tree.windowsJob || windowsJobFinished(tree.windowsJob));

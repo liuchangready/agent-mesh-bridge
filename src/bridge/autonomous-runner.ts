@@ -1,5 +1,6 @@
 import { assertDedicatedTask } from './types';
 import * as child_process from 'child_process';
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -19,7 +20,7 @@ import {
 import { AgentDetector } from './agent-detector';
 import { buildDshHeadlessCommand } from './deepseek-harness';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
-import { spawnWindowsJob } from './windows-job';
+import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
 import { bindSpawnedChildIdentity, defaultBinary, getProcessBirthId, killProcessTree, needsShellWrapper } from './platform';
 import { normalizeModelId, resolveConfiguredModel, writeDshModelOverlay } from './model-catalog';
 import { accumulateTokenUsage, collectTokenUsage } from './token-usage-collector';
@@ -328,6 +329,8 @@ export interface RunOptions {
     round: number;
     role: 'developer' | 'reviewer';
   };
+  /** Durable v2 scope reservation; called before creating its blocked launcher. */
+  onProcessScopeReserved?: (scope: ProcessScopeRef) => Promise<void>;
   /**
    * How to treat an output gap that exceeds the threshold while the process
    * still exited 0 with a real final answer. Default `warn`: keep the round
@@ -1689,14 +1692,33 @@ export class AutonomousRunner {
       }
 
       let child: child_process.ChildProcess;
+      let reservedScope: ProcessScopeRef | undefined;
+      let helperSpawnAttempted = false;
       try {
         const spawnOptions: child_process.SpawnOptions = {
           cwd, env, shell: useShell, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
         };
-        child = process.platform === 'win32' && options.executionIdentity && options.artifactDir
-          ? spawnWindowsJob(command, args, spawnOptions, path.join(options.artifactDir, 'worker_log'), getProcessBirthId(process.pid) ?? '')
-          : child_process.spawn(command, args, spawnOptions);
+        if (process.platform === 'win32' && options.executionIdentity) {
+          if (!options.artifactDir || !taskThreadId || !options.onProcessScopeReserved) {
+            throw new Error('Windows v2 launch requires a durable task process-scope reservation callback.');
+          }
+          const scope = windowsJobProcessScope.reserve(path.join(options.artifactDir, 'worker_log'), {
+            threadId: taskThreadId,
+            runId: options.executionIdentity.runId,
+            operationId: options.executionIdentity.operationId,
+            generation: options.executionIdentity.generation,
+            launchId: randomUUID(),
+          });
+          reservedScope = scope;
+          await options.onProcessScopeReserved(scope);
+          child = windowsJobProcessScope.spawnBlocked(scope, command, args, spawnOptions,
+            path.join(options.artifactDir, 'worker_log'), getProcessBirthId(process.pid) ?? '');
+          helperSpawnAttempted = true;
+        } else {
+          child = child_process.spawn(command, args, spawnOptions);
+        }
       } catch (err: any) {
+        if (reservedScope) windowsJobProcessScope.recordNotStarted(reservedScope, !helperSpawnAttempted);
         const durationMs = Date.now() - startTime;
         return settle({
           exitCode: -1,
@@ -1910,6 +1932,7 @@ export class AutonomousRunner {
           try { this.killProcess(child); } catch {}
           return;
         }
+        if (reservedScope && !child.pid) windowsJobProcessScope.recordNotStarted(reservedScope, true);
         isSettled = true;
         if (silenceInterval) clearInterval(silenceInterval);
         clearInterval(maxTimer);

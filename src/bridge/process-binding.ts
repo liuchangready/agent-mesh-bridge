@@ -1,10 +1,12 @@
-import { startWindowsJob, stopWindowsJob, windowsJobFinished, windowsJobOf, type WindowsJobBinding } from './windows-job';
+import { inspectWindowsProcessScope, inspectWindowsProcessScopeEvidence, startWindowsJob as startLegacyWindowsJob, stopWindowsJob, waitWindowsProcessScopeBound, windowsProcessScopeBoundMatches, windowsJobFinished, windowsJobOf, type WindowsJobBinding } from './windows-job';
+import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
 import * as crypto from 'crypto';
 import type { ChildProcess } from 'child_process';
 import {
   DelegationThread,
   ExecutionPhase,
   ExecutionRun,
+  ExecutionSubtreeEvidence,
   ProcessIdentity,
   TaskInterruption,
   appendInterruption,
@@ -53,6 +55,61 @@ export interface LaunchRecoveryExpectation {
   round: number;
 }
 
+/** A scoped launcher is associated with a ledger subtree only when its bound PID and birthId match that root. */
+export function windowsScopeLauncherMatchesSubtree(run: ExecutionRun, tree?: ExecutionSubtreeEvidence): boolean {
+  if (!tree) return false;
+  const job = tree?.windowsJob;
+  if (job?.backend !== 'windows-job') return false;
+  const matches = (run.processScopes || []).filter(scope => scope.backend === 'windows-job' &&
+    scope.scopeId === job.scopeId && scope.id === job.id && scope.prefix === job.prefix && scope.launchId === job.launchId &&
+    scope.threadId === run.threadId && scope.runId === run.id && scope.operationId === run.operationId &&
+    scope.generation === run.generation);
+  if (matches.length !== 1) return false;
+  const evidence = inspectWindowsProcessScopeEvidence(matches[0]);
+  return !!evidence.launcher &&
+    evidence.launcher.pid === tree.root.pid && evidence.launcher.birthId === tree.root.birthId;
+}
+
+/** Validate all available launcher/subtree facts for one durable scope. */
+export function windowsScopeEvidenceMatchesRun(run: ExecutionRun, scope: WindowsJobBinding): boolean {
+  const evidence = inspectWindowsProcessScopeEvidence(scope);
+  if (!evidence.launcher) return true;
+  const linked = (run.subtrees || []).filter(tree => tree.windowsJob?.backend === 'windows-job' &&
+    tree.windowsJob.scopeId === scope.scopeId);
+  if (linked.length > 1) return false;
+  if (linked.length === 1) return windowsScopeLauncherMatchesSubtree(run, linked[0]);
+  if (evidence.state !== 'exited' || evidence.result !== 'not_started') return false;
+  if (run.child?.pid === evidence.launcher.pid && run.child.birthId !== evidence.launcher.birthId) return false;
+  const conflictingRoot = (run.subtrees || []).some(tree => tree.root.pid === evidence.launcher!.pid &&
+    tree.root.birthId !== evidence.launcher!.birthId);
+  return !conflictingRoot;
+}
+
+/** A bound, exited not-started helper can resolve its own unregistered launcher identity. */
+export function windowsScopeNotStartedMatchesChild(run: ExecutionRun): boolean {
+  const child = run.child;
+  if (!child?.pid || !child.birthId) return false;
+  const matches = (run.processScopes || []).filter(scope => {
+    const evidence = inspectWindowsProcessScopeEvidence(scope);
+    return scope.backend === 'windows-job' && scope.threadId === run.threadId && scope.runId === run.id &&
+      scope.operationId === run.operationId && scope.generation === run.generation &&
+      evidence.state === 'exited' && evidence.result === 'not_started' &&
+      evidence.launcher?.pid === child.pid && evidence.launcher.birthId === child.birthId &&
+      windowsScopeEvidenceMatchesRun(run, scope);
+  });
+  return matches.length === 1;
+}
+
+/** A terminal Job receipt is authoritative only when its launcher matches the ledger subtree root. */
+export function windowsScopeReceiptMatchesSubtree(run: ExecutionRun, tree?: ExecutionSubtreeEvidence): boolean {
+  if (!windowsScopeLauncherMatchesSubtree(run, tree)) return false;
+  const job = tree!.windowsJob!;
+  const scope = (run.processScopes || []).find(item => item.scopeId === job.scopeId && item.id === job.id &&
+    item.prefix === job.prefix && item.launchId === job.launchId && item.threadId === run.threadId &&
+    item.runId === run.id && item.operationId === run.operationId && item.generation === run.generation)!;
+  return inspectWindowsProcessScopeEvidence(scope).state === 'exited';
+}
+
 /**
  * Assesses whether a recorded execution run was never spawned, successfully registered,
  * or entered the crash window between spawn and registration.
@@ -69,7 +126,59 @@ export function assessRunLaunchEvidence(
     };
   }
 
-  if (run.unconfirmed || run.subtrees?.some(tree => tree.enumerationUnconfirmed)) {
+  const scopeForTree = (tree?: ExecutionSubtreeEvidence) => {
+    const job = tree?.windowsJob;
+    if (job?.backend !== 'windows-job') return undefined;
+    const matches = (run.processScopes || []).filter(item => item.scopeId === job.scopeId && item.runId === run.id);
+    const scope = matches.length === 1 ? matches[0] : undefined;
+    if (!scope || scope.id !== job.id || scope.prefix !== job.prefix || scope.launchId !== job.launchId ||
+        scope.threadId !== job.threadId || scope.operationId !== job.operationId || scope.generation !== job.generation ||
+        scope.threadId !== run.threadId || scope.operationId !== run.operationId || scope.generation !== run.generation) return undefined;
+    return scope;
+  };
+  const scopes = run.processScopes || [];
+  const scopeInspections = scopes.map(scope => {
+    if (scope.backend !== 'windows-job' || scope.threadId !== run.threadId || scope.runId !== run.id ||
+        scope.operationId !== run.operationId || scope.generation !== run.generation ||
+        !scope.scopeId || scope.scopeId !== scope.id || !scope.threadId || !scope.operationId ||
+        !Number.isSafeInteger(scope.generation) || !scope.launchId) return { state: 'unknown' as const };
+    return inspectWindowsProcessScopeEvidence(scope);
+  });
+  const uniqueScopeIds = new Set(scopes.map(scope => scope.scopeId));
+  const scopeTreesMatch = scopes.every((scope, index) => {
+    const linked = (run.subtrees || []).filter(tree => tree.windowsJob?.backend === 'windows-job' &&
+      tree.windowsJob.scopeId === scope.scopeId);
+    if (linked.length > 1) return false;
+    if (!linked.length) {
+      return windowsScopeEvidenceMatchesRun(run, scope);
+    }
+    const tree = linked[0];
+    const binding = scopeForTree(tree);
+    const launcher = scopeInspections[index].launcher;
+    return !!binding && !!launcher && launcher.pid === tree.root.pid && launcher.birthId === tree.root.birthId;
+  }) && (run.subtrees || []).every(tree => tree.windowsJob?.backend !== 'windows-job' || !!scopeForTree(tree));
+  const allScopesExited = scopes.length > 0 && uniqueScopeIds.size === scopes.length &&
+    scopeTreesMatch && scopeInspections.every(item => item.state === 'exited');
+  const allScopesNotStarted = allScopesExited && scopeInspections.every(item => item.result === 'not_started');
+  if (scopes.length && !allScopesExited) {
+    return {
+      status: run.state === 'stopping' ? 'STOPPING_UNCONFIRMED' : 'POSSIBLY_SPAWNED_UNCONFIRMED',
+      safeToClean: false,
+      reason: 'A reserved Windows process scope lacks complete, matching terminal evidence',
+      run,
+    };
+  }
+  const scopedChild = run.child?.pid
+    ? run.subtrees?.find(tree => tree.root.pid === run.child!.pid && tree.root.birthId === run.child!.birthId)
+    : undefined;
+  const childScope = scopeForTree(scopedChild);
+  const childScopeIndex = childScope ? scopes.findIndex(scope => scope.scopeId === childScope.scopeId) : -1;
+  const childScopeState = childScopeIndex >= 0 ? scopeInspections[childScopeIndex].state : undefined;
+  const scopeCanResolveUnconfirmed = allScopesExited && (!run.child?.pid || childScopeState === 'exited') &&
+    !run.mergeLockHelper && !run.settlementPending;
+  const unresolvedSubtree = run.subtrees?.some(tree => tree.enumerationUnconfirmed &&
+    !(scopeForTree(tree) && scopeInspections[scopes.findIndex(scope => scope.scopeId === tree.windowsJob?.scopeId)]?.state === 'exited'));
+  if ((run.unconfirmed && !scopeCanResolveUnconfirmed) || unresolvedSubtree) {
     return {
       status: 'STOPPING_UNCONFIRMED',
       safeToClean: false,
@@ -85,14 +194,18 @@ export function assessRunLaunchEvidence(
 
   const childPid = run.child?.pid;
   const childBirthId = run.child?.birthId;
-  const childStatus = childPid
-    ? (childBirthId ? probe(childPid, childBirthId) : 'unknown')
-    : 'none';
+  const childStatus = childPid && windowsScopeNotStartedMatchesChild(run)
+    ? 'exited'
+    : childPid
+    ? childScopeState === 'exited' ? 'exited' : childScopeState === 'active' ? 'alive'
+      : childScopeState ? 'unknown' : (childBirthId ? probe(childPid, childBirthId) : 'unknown')
+    : allScopesExited ? 'exited' : scopes.length ? 'unknown' : 'none';
 
   // Stopping state: check whether child is confirmed dead
   if (run.state === 'stopping') {
     if (childPid && childBirthId) {
-      if (childStatus === 'exited' && ownerStatus === 'exited' && !run.unconfirmed) {
+      if (childStatus === 'exited' && ownerStatus === 'exited' && (!scopes.length || allScopesExited) &&
+          (!run.unconfirmed || scopeCanResolveUnconfirmed)) {
         return {
           status: 'STOPPING_UNCONFIRMED',
           safeToClean: true,
@@ -110,6 +223,14 @@ export function assessRunLaunchEvidence(
 
     // No verified child recorded on run (child is undefined or missing birthId)
     // If spawn intent was recorded, or step is spawning/executing/binding, owner exit CANNOT prove child wasn't spawned or is dead!
+    if (allScopesNotStarted && ownerStatus === 'exited') {
+      return { status: 'PROVABLY_NOT_SPAWNED', safeToClean: true,
+        reason: 'The matching Windows process scope recorded a durable not-started receipt', run };
+    }
+    if (allScopesExited && ownerStatus === 'exited' && !run.mergeLockHelper && !run.settlementPending) {
+      return { status: 'POSSIBLY_SPAWNED_UNCONFIRMED', safeToClean: true,
+        reason: 'The matching Windows process scope exited, but no child registration/result was committed', run };
+    }
     if (run.spawnIntentAt || run.step === 'spawning' || run.step === 'executing' || (run.step as string) === 'binding') {
       return {
         status: 'STOPPING_UNCONFIRMED',
@@ -140,7 +261,8 @@ export function assessRunLaunchEvidence(
   // Active state: child was registered or active between steps
   if (run.state === 'active') {
     if (childPid && childBirthId) {
-      if (childStatus === 'exited' && ownerStatus === 'exited' && !run.unconfirmed) {
+      if (childStatus === 'exited' && ownerStatus === 'exited' && (!scopes.length || allScopesExited) &&
+          (!run.unconfirmed || scopeCanResolveUnconfirmed)) {
         return {
           status: 'REGISTERED',
           safeToClean: true,
@@ -157,6 +279,10 @@ export function assessRunLaunchEvidence(
     }
     // Child is undefined (e.g. between child steps during merge)
     if (!childPid) {
+      if (allScopesExited && ownerStatus === 'exited' && !run.mergeLockHelper && !run.settlementPending) {
+        return { status: 'POSSIBLY_SPAWNED_UNCONFIRMED', safeToClean: true,
+          reason: 'Every matching Windows process scope has a terminal receipt, but no child registration was committed', run };
+      }
       if (ownerStatus === 'alive') {
         return {
           status: 'REGISTERED',
@@ -183,6 +309,14 @@ export function assessRunLaunchEvidence(
 
   // Starting state: before or during spawn
   if (run.state === 'starting') {
+    if (allScopesNotStarted && ownerStatus === 'exited') {
+      return { status: 'PROVABLY_NOT_SPAWNED', safeToClean: true,
+        reason: 'Every matching Windows process scope durably confirms that business launch never started', run };
+    }
+    if (allScopesExited && ownerStatus === 'exited' && !run.mergeLockHelper && !run.settlementPending) {
+      return { status: 'POSSIBLY_SPAWNED_UNCONFIRMED', safeToClean: true,
+        reason: 'The matching Windows process scope exited, but no child registration/result was committed', run };
+    }
     if (run.spawnIntentAt || run.step === 'spawning' || (run.step as string) === 'binding') {
       // Spawn was attempted or initiated!
       // If owner died before registration completed, child may be running orphaned.
@@ -220,6 +354,32 @@ export function assessRunLaunchEvidence(
     reason: `Unknown run state ${(run as any).state}`,
     run,
   };
+}
+
+/** True only when every serialized launch for this exact run has a valid terminal Job receipt. */
+export function hasAuthoritativeProcessScopeExit(run: ExecutionRun): boolean {
+  const scopes = run.processScopes || [];
+  if (!scopes.length || run.mergeLockHelper || run.settlementPending) return false;
+  const ids = new Set<string>();
+  for (const scope of scopes) {
+    if (scope.backend !== 'windows-job' || !scope.scopeId || ids.has(scope.scopeId) ||
+        scope.threadId !== run.threadId || scope.runId !== run.id || scope.operationId !== run.operationId ||
+        scope.generation !== run.generation) return false;
+    const inspection = inspectWindowsProcessScopeEvidence(scope);
+    if (inspection.state !== 'exited' || !windowsScopeEvidenceMatchesRun(run, scope)) return false;
+    ids.add(scope.scopeId);
+  }
+  if (run.child?.pid) {
+    const tree = run.subtrees?.find(item => item.root.pid === run.child!.pid && item.root.birthId === run.child!.birthId);
+    if (!tree && windowsScopeNotStartedMatchesChild(run)) return true;
+    const job = tree?.windowsJob;
+    if (job?.backend !== 'windows-job') return false;
+    const matches = scopes.filter(scope => scope.scopeId === job.scopeId && scope.id === job.id &&
+      scope.prefix === job.prefix && scope.launchId === job.launchId && scope.threadId === job.threadId &&
+      scope.runId === job.runId && scope.operationId === job.operationId && scope.generation === job.generation);
+    if (matches.length !== 1 || inspectWindowsProcessScope(matches[0] as ProcessScopeRef) !== 'exited') return false;
+  }
+  return true;
 }
 
 /**
@@ -461,6 +621,7 @@ export async function stopVerifiedChildTree(
   }
 
   const job = recordedJob ?? windowsJobOf(childProcess);
+  if (job?.backend === 'windows-job') return windowsJobProcessScope.settle(job as ProcessScopeRef, 'stop', stopTimeoutMs);
   if (job) return stopWindowsJob(job, stopTimeoutMs);
 
   // Must have EITHER a verified ChildProcess handle OR a trusted birthId matching the live process
@@ -703,6 +864,21 @@ export async function registerRunChildV2(
     }
   }
 
+  const launchedJob = windowsJobOf(options.childProcess);
+  if (launchedJob?.backend === 'windows-job') {
+    const reservedMatches = (currentRun?.processScopes || []).filter(scope => scope.scopeId === launchedJob.scopeId);
+    const reservedScope = reservedMatches.length === 1 ? reservedMatches[0] : undefined;
+    if (!reservedScope || reservedScope.id !== launchedJob.id || reservedScope.prefix !== launchedJob.prefix ||
+        reservedScope.threadId !== threadId || reservedScope.runId !== identity.runId ||
+        reservedScope.operationId !== identity.operationId || reservedScope.generation !== identity.generation ||
+        reservedScope.launchId !== launchedJob.launchId) {
+      return { success: false, error: 'Windows process scope is not durably reserved for this run.' };
+    }
+    if (!capturedBirthId || !await waitWindowsProcessScopeBound(reservedScope, childPid, capturedBirthId, stopTimeoutMs)) {
+      return { success: false, error: 'Windows Job helper did not publish a matching launcher binding receipt.' };
+    }
+  }
+
   if (sameExecution && currentRun && currentChild?.pid) {
     if (currentRun.state === 'stopping' || currentRun.unconfirmed) {
       return { success: false, inProgress: true, error: 'Child binding is stopping or unconfirmed' };
@@ -715,9 +891,11 @@ export async function registerRunChildV2(
     if (sameCapturedChild || currentRun.step === 'binding') {
       return { success: false, inProgress: true, error: 'Child binding already has an owner' };
     }
-    const existingStatus = currentChild.birthId
-      ? await probeProcessIdentityAsync(currentChild.pid, currentChild.birthId)
-      : 'unknown';
+    const previous = currentRun.subtrees?.find(tree => tree.root.pid === currentChild.pid && tree.root.birthId === currentChild.birthId);
+    const previousJob = previous?.windowsJob;
+    const scopeProvesExit = previousJob?.backend === 'windows-job' && windowsScopeReceiptMatchesSubtree(currentRun, previous);
+    const existingStatus = scopeProvesExit ? 'exited' : previousJob?.backend === 'windows-job' ? 'unknown'
+      : currentChild.birthId ? await probeProcessIdentityAsync(currentChild.pid, currentChild.birthId) : 'unknown';
     if (existingStatus === 'alive' || existingStatus === 'unknown') {
       return { success: false, inProgress: true, error: `Run already owns child ${currentChild.pid}` };
     }
@@ -846,21 +1024,22 @@ export async function registerRunChildV2(
           ) {
             throw CHILD_BINDING_ALREADY_REGISTERED;
           }
-          const existingStatus = existingChild.birthId
-            ? probeProcessIdentity(existingChild.pid, existingChild.birthId)
-            : 'unknown';
+          const previous = t.execution.run.subtrees?.find(({ root }) =>
+            root.pid === existingChild.pid && root.birthId === existingChild.birthId);
+          const previousJob = previous?.windowsJob;
+          const scopedExit = previousJob?.backend === 'windows-job' && windowsScopeReceiptMatchesSubtree(t.execution.run, previous);
+          const existingStatus = scopedExit === true ? 'exited' : previousJob?.backend === 'windows-job' ? 'unknown'
+            : existingChild.birthId ? probeProcessIdentity(existingChild.pid, existingChild.birthId) : 'unknown';
           if (sameCapturedIdentity || existingStatus !== 'exited') {
             bindingInProgressReason = `prior child ${existingChild.pid}/${existingChild.birthId || 'missing birthId'} is ${existingStatus}${sameCapturedIdentity ? ' and matches this child' : ''}`;
             throw CHILD_BINDING_IN_PROGRESS;
           }
           if (identity.phase === 'merge') {
-            const previous = t.execution.run.subtrees?.find(({ root }) =>
-              root.pid === existingChild.pid && root.birthId === existingChild.birthId);
-            const descendantStates = previous?.descendants.map(({ pid, birthId }) => ({
+            const descendantStates = scopedExit ? [] : previous?.descendants.map(({ pid, birthId }) => ({
               pid, birthId, state: probeProcessIdentity(pid, birthId),
             })) || [];
             const blockedDescendant = descendantStates.find(({ state }) => state !== 'exited');
-            if (previous?.windowsJob && !windowsJobFinished(previous.windowsJob)) {
+            if (previousJob && previousJob.backend !== 'windows-job' && !windowsJobFinished(previousJob)) {
               bindingInProgressReason = 'The prior child Windows Job has no exit receipt';
               throw CHILD_BINDING_IN_PROGRESS;
             }
@@ -1106,7 +1285,41 @@ export async function registerRunChildV2(
     };
   }
 
-  startWindowsJob(options.childProcess);
+  const registeredJob = windowsJobOf(options.childProcess);
+  if (registeredJob?.backend === 'windows-job') {
+    let startAuthorized = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const latest = taskStore.reloadTask(threadId);
+      if (!latest?.execution || latest.execution.version !== 2) throw new Error('Windows scope start requires the current v2 run.');
+      try {
+        await taskStore.transitionExecution(threadId, latest.execution.revision, task => {
+          const control = task.execution;
+          const active = control?.run;
+          const scopes = (active?.processScopes || []).filter(scope => scope.scopeId === registeredJob.scopeId);
+          const scope = scopes.length === 1 ? scopes[0] : undefined;
+          const subtree = active?.subtrees?.find(item => item.root.pid === childPid && item.root.birthId === effectiveBirthId);
+          const expectedStatus = identity.phase === 'develop' ? 'running' : identity.phase === 'review' ? 'reviewing' : 'merging';
+          if (control?.version !== 2 || !active || control.operationId !== identity.operationId || control.generation !== identity.generation ||
+              control.phase !== identity.phase || control.round !== identity.round || active?.id !== identity.runId ||
+              active.state !== 'active' || active.step !== 'executing' || !active.registeredAt || task.cleanup ||
+              task.status !== expectedStatus || !scope || scope.threadId !== threadId || scope.runId !== identity.runId ||
+              scope.operationId !== identity.operationId || scope.generation !== identity.generation ||
+              scope.launchId !== registeredJob.launchId || scope.id !== registeredJob.id || scope.prefix !== registeredJob.prefix ||
+              subtree?.windowsJob?.scopeId !== registeredJob.scopeId ||
+              !effectiveBirthId || !windowsProcessScopeBoundMatches(scope, childPid, effectiveBirthId)) {
+            throw new Error('Process scope was invalidated before its startup gate could open.');
+          }
+          windowsJobProcessScope.allowStart(options.childProcess!);
+        });
+        startAuthorized = true;
+        break;
+      } catch (error) {
+        if (/revision mismatch/i.test(String((error as Error)?.message || error)) && attempt < 2) continue;
+        throw error;
+      }
+    }
+    if (!startAuthorized) throw new Error('Could not authorize the Windows process scope after bounded CAS retries.');
+  } else startLegacyWindowsJob(options.childProcess);
   return {
     success: true,
     child: { pid: childPid, birthId: effectiveBirthId },
