@@ -74,6 +74,7 @@ const LAYER_MAPPING = {
     'unified-execution-boundary.test.js',
     'unified-state-writing.test.js',
     'unique-run-launch.test.js',
+    'windows-process-scope.test.js',
     'workspace.test.js',
     'worktree-root.test.js',
   ]),

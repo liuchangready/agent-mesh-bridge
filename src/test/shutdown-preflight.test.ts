@@ -169,6 +169,32 @@ test('shutdown preflight consumes tombstones and blocks unknown deleted spawn/ru
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
+test('startup preflight does not treat a scoped run receipt as deleted-run cleanup proof', () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-scoped-preflight-'));
+  try {
+    const threadId = 'deleted_scoped_run';
+    fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+    const scope = { backend: 'windows-job', id: 'bridge-job-00000000-0000-4000-8000-000000000001',
+      prefix: path.join(storage, 'bridge-job-00000000-0000-4000-8000-000000000001'),
+      threadId, runId: 'scoped-run', operationId: 'scoped-op', generation: 3,
+      launchId: 'launch-1', scopeId: 'bridge-job-00000000-0000-4000-8000-000000000001' };
+    const tombstone = { threadId, cleanupToken: 'scoped-delete-token', cleanupManifest: {
+      token: 'scoped-delete-token', stage: 'pending', retainResources: true,
+      execution: { version: 2, operationId: 'scoped-op', generation: 3, run: {
+        id: 'scoped-run', owner: { pid: 424242, birthId: 'owner-birth' }, state: 'stopping',
+        step: 'spawning', processScopes: [scope],
+      } },
+    } };
+    fs.writeFileSync(path.join(storage, 'deleted_tasks.log'), JSON.stringify(tombstone) + '\n');
+    const before = snapshotTree(storage);
+    const snapshot = loadShutdownPreflightSnapshot(storage);
+    const report = inspectShutdownPreflight({ ...snapshot, storageDir: storage, expectedVersion: '1.2.36', components: matchingVersions, probe: () => 'exited' });
+    assert.equal(report.ready, false);
+    assert.ok(report.blockers.some(item => item.code === 'DELETED_RUN_PROTECTED' && item.threadId === threadId));
+    assert.deepEqual(snapshotTree(storage), before, 'startup admission remains read-only');
+  } finally { fs.rmSync(storage, { recursive: true, force: true }); }
+});
+
 test('shutdown preflight fails closed when component version evidence is missing', () => {
   const report = inspectShutdownPreflight({ tasks: [], expectedVersion: '1.2.36', components: [] });
   assert.equal(report.ready, false);

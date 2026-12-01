@@ -57,10 +57,16 @@ export type ExecutionVersion = 1 | 2;
 
 export interface ExecutionRun {
   id: string;
+  /** Immutable v2 owner identity used to bind each serialized process scope. */
+  threadId?: string;
+  operationId?: string;
+  generation?: number;
   owner: ProcessIdentity;
   child?: ProcessIdentity;
   /** Durable identities captured under each spawned child root for crash recovery. */
   subtrees?: ExecutionSubtreeEvidence[];
+  /** Per-launch process scopes. Windows Job references are authoritative only when their receipt matches this run. */
+  processScopes?: import('./windows-job').WindowsJobBinding[];
   step: string;
   state: 'starting' | 'active' | 'stopping';
   startedAt: string;
