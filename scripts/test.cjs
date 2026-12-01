@@ -13,6 +13,8 @@ delete process.env.MESH_REVIEW_THREAD_ID;
 delete process.env.MESH_REVIEW_BOOTSTRAP_TOKEN;
 delete process.env.MESH_CALLER_AGENT;
 
+const mockAgentE2eSuites = ['mock-agents-e2e.test.js', 'mock-agents-e2e-control.test.js'];
+
 // Comprehensive 3-layer architecture mapping according to docs/TEST_LAYERING_DESIGN.md.
 const LAYER_MAPPING = {
   policy: new Set([
@@ -79,7 +81,7 @@ const LAYER_MAPPING = {
     'worktree-root.test.js',
   ]),
   integration: new Set([
-    'mock-agents-e2e.test.js',
+    ...mockAgentE2eSuites,
     'native-merge-pause-recovery.test.js',
     'native-post-cas-recovery.test.js',
     'concurrency.test.js',
@@ -197,7 +199,7 @@ async function runBatch(batchFiles, batchConcurrency) {
   // can overlap with each other without competing with the regular Git tests.
   const ownershipSuites = new Set(['unique-run-launch.test.js']);
   if (process.platform === 'win32') {
-    ownershipSuites.add('mock-agents-e2e.test.js');
+    for (const file of mockAgentE2eSuites) ownershipSuites.add(file);
     ownershipSuites.add('unified-execution-integration.test.js');
   }
   const ownershipFiles = files.filter((file) => ownershipSuites.has(basename(file)));

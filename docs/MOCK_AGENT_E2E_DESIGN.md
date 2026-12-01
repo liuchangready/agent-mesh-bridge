@@ -17,7 +17,7 @@ Mock Agent 是确定性的脚本程序，不是生产模型目录中的新型号
 | `fixtures/mock-agent-protocol.ts` | 最小真实 stdio MCP 客户端、有界请求/退出等待、结构化进程事件与测试根校验 |
 | `fixtures/mock-bridge-host.ts` | 在隔离 home 中装配真实 Bridge 服务；只替换 Agent 可执行程序；协议 stdout 与诊断 stderr 分离 |
 | `fixtures/mock-agent.ts` | 按 bootstrap / reviewer / worker 环境身份运行脚本；输出兼容的 Codex JSONL；通过真实 MCP 子进程调用工具 |
-| `mock-agents-e2e.test.ts` | 创建临时 Git 仓库、指定情景、下发一次任务、观察耐久账本并验证成果/进程/会话 |
+| `mock-agents-e2e.test.ts` / `mock-agents-e2e-control.test.ts` | 创建临时 Git 仓库、指定情景、下发一次任务、观察耐久账本并验证成果/进程/会话 |
 
 每个 reviewer/worker 进程均连接自己的真实 MCP server 子进程，保留环境身份和父子 PID 关系。不能把 reviewer 调用直接替换为测试代码调用 controller 方法。
 
@@ -95,7 +95,7 @@ Mock JSONL usage 是测试数据，仅写入临时账本用于验证解析；它
 npm run test:e2e:mock
 
 # 已编译时直接执行，便于定位单个情景
-node --test --test-reporter=spec out/test/mock-agents-e2e.test.js
+node --test --test-reporter=spec out/test/mock-agents-e2e.test.js out/test/mock-agents-e2e-control.test.js
 
 # 同样包含在原有 integration 与全量测试中
 npm run test:integration
