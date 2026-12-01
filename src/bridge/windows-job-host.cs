@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Collections;
 using System.Collections.Generic;
 using System.Web.Script.Serialization;
 
@@ -370,6 +371,8 @@ internal static class WindowsJob
         internal string HostBirthId;
         internal int HostPid;
         internal Dictionary<string, object> Identity;
+        internal Dictionary<string, object> CleanupIdentity;
+        internal bool IsCleanup;
         internal Dictionary<string, Dictionary<string, object>> Launchers = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
         internal Dictionary<string, IntPtr> LauncherHandles = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
         internal bool Quarantined;
@@ -462,20 +465,124 @@ internal static class WindowsJob
             SameOptional(lt, rt, "repositoryPath") && SameOptional(lt, rt, "checkoutPath") && SameOptional(lt, rt, "baseCommit");
     }
 
+    private static bool ValidCleanupIdentity(Dictionary<string, object> identity)
+    {
+        int ownerPid;
+        return !String.IsNullOrWhiteSpace(Value(identity, "threadId")) &&
+            !String.IsNullOrWhiteSpace(Value(identity, "cleanupToken")) &&
+            Int32.TryParse(Value(identity, "ownerPid"), out ownerPid) && ownerPid > 0 &&
+            !String.IsNullOrWhiteSpace(Value(identity, "ownerBirthId")) &&
+            !String.IsNullOrWhiteSpace(Value(identity, "storageDir")) && Path.IsPathRooted(Value(identity, "storageDir")) &&
+            !String.IsNullOrWhiteSpace(Value(identity, "tombstonePath")) && Path.IsPathRooted(Value(identity, "tombstonePath"));
+    }
+
+    private static bool LiveOwnerMatches(Dictionary<string, object> identity)
+    {
+        int pid;
+        if (!Int32.TryParse(Value(identity, "ownerPid"), out pid) || pid <= 0) return false;
+        IntPtr process = OpenProcess(OwnerAccess, false, (uint)pid);
+        if (process == IntPtr.Zero) return false;
+        try
+        {
+            long created, exited, kernel, user;
+            return GetProcessTimes(process, out created, out exited, out kernel, out user) &&
+                created.ToString(CultureInfo.InvariantCulture) == Value(identity, "ownerBirthId") && !Exited(process, 0);
+        }
+        finally { CloseHandle(process); }
+    }
+
+    private static bool TombstoneAuthorizesCleanup(Dictionary<string, object> identity, string indexPath)
+    {
+        if (!ValidCleanupIdentity(identity) || !LiveOwnerMatches(identity)) return false;
+        string tombstonePath = Path.GetFullPath(Value(identity, "tombstonePath"));
+        string expectedPath = Path.GetFullPath(Path.Combine(Value(identity, "storageDir"), "deleted_tasks.log"));
+        if (!String.Equals(tombstonePath, expectedPath, StringComparison.OrdinalIgnoreCase) || !File.Exists(tombstonePath)) return false;
+
+        Dictionary<string, object> latest = null;
+        try
+        {
+            var serializer = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            using (var reader = new StreamReader(new FileStream(tombstonePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (String.IsNullOrWhiteSpace(line)) continue;
+                    var record = serializer.Deserialize<Dictionary<string, object>>(line);
+                    if (record == null) return false;
+                    if (Value(record, "threadId") == Value(identity, "threadId")) latest = record;
+                }
+            }
+        }
+        catch (Exception) { return false; }
+
+        if (latest == null || Value(latest, "cleanupToken") != Value(identity, "cleanupToken") ||
+            Value(latest, "cleanupComplete") == "True") return false;
+        var manifest = latest.ContainsKey("cleanupManifest") ? latest["cleanupManifest"] as Dictionary<string, object> : null;
+        var thread = manifest != null && manifest.ContainsKey("thread") ? manifest["thread"] as Dictionary<string, object> : null;
+        if (manifest == null || Value(manifest, "token") != Value(identity, "cleanupToken") ||
+            (Value(manifest, "stage") != "pending" && Value(manifest, "stage") != "running") ||
+            thread == null ||
+            Value(thread, "threadId") != Value(identity, "threadId")) return false;
+        var worktree = thread.ContainsKey("worktree") ? thread["worktree"] as Dictionary<string, object> : null;
+        if (worktree == null || Value(worktree, "taskBranch") != "mesh/task/" + Value(identity, "threadId") ||
+            String.IsNullOrWhiteSpace(Value(worktree, "path")) || !Path.IsPathRooted(Value(worktree, "path"))) return false;
+        if (Value(manifest, "stage") == "running")
+        {
+            var owner = manifest.ContainsKey("owner") ? manifest["owner"] as Dictionary<string, object> : null;
+            if (Value(owner, "pid") != Value(identity, "ownerPid") || Value(owner, "birthId") != Value(identity, "ownerBirthId")) return false;
+        }
+        return true;
+    }
+
+    private static bool SameCleanupIdentity(Dictionary<string, object> left, Dictionary<string, object> right)
+    {
+        return ValidCleanupIdentity(left) && ValidCleanupIdentity(right) &&
+            Value(left, "threadId") == Value(right, "threadId") && Value(left, "cleanupToken") == Value(right, "cleanupToken") &&
+            Value(left, "ownerPid") == Value(right, "ownerPid") && Value(left, "ownerBirthId") == Value(right, "ownerBirthId") &&
+            String.Equals(Path.GetFullPath(Value(left, "storageDir")), Path.GetFullPath(Value(right, "storageDir")), StringComparison.OrdinalIgnoreCase) &&
+            Value(left, "tombstonePath") == Value(right, "tombstonePath");
+    }
+
     private static bool ExactReleasedReceipt(Dictionary<string, object> receipt, string mutexName)
     {
         int hostPid;
-        if (receipt == null || Value(receipt, "state") != "released" || Value(receipt, "mutexName") != mutexName ||
+        if (receipt == null || Value(receipt, "version") != "2" || Value(receipt, "state") != "released" || Value(receipt, "mutexName") != mutexName ||
+            (receipt.ContainsKey("activeProcesses") && Value(receipt, "activeProcesses") != "0") ||
             String.IsNullOrWhiteSpace(Value(receipt, "token")) || String.IsNullOrWhiteSpace(Value(receipt, "jobName")) ||
             !Int32.TryParse(Value(receipt, "hostPid"), out hostPid) || hostPid <= 0 || String.IsNullOrWhiteSpace(Value(receipt, "hostBirthId"))) return false;
         var run = receipt.ContainsKey("run") ? receipt["run"] as Dictionary<string, object> : null;
         var proof = receipt.ContainsKey("releaseProof") ? receipt["releaseProof"] as Dictionary<string, object> : null;
-        if (proof == null || Value(proof, "token") != Value(receipt, "token") ||
+        // Version 2 merge hosts deployed before cleanup leases wrote launcher
+        // evidence only on the top-level release receipt. Keep that exact
+        // format readable; when proof.launchers exists, validate and cross-
+        // check it as well. Cleanup receipts always require proof.launchers.
+        object proofLaunchers;
+        bool hasProofLaunchers = proof != null && proof.TryGetValue("launchers", out proofLaunchers);
+        if (proof == null || !CompleteFinishedLaunchers(receipt, Value(receipt, "jobName")) ||
+            (hasProofLaunchers && (!CompleteFinishedLaunchers(proof, Value(receipt, "jobName")) || !SameLaunchers(receipt, proof))) ||
+            Value(proof, "token") != Value(receipt, "token") ||
             Value(proof, "mutexName") != mutexName || Value(proof, "jobName") != Value(receipt, "jobName") ||
             Value(proof, "hostPid") != Value(receipt, "hostPid") || Value(proof, "hostBirthId") != Value(receipt, "hostBirthId") ||
             Value(proof, "subtreeExitConfirmed") != "True" || Value(proof, "activeProcesses") != "0") return false;
         var proofRun = proof.ContainsKey("run") ? proof["run"] as Dictionary<string, object> : null;
         return SameRunIdentity(run, proofRun);
+    }
+
+    private static bool ExactCleanupRelease(Dictionary<string, object> receipt, string mutexName)
+    {
+        int hostPid;
+        if (receipt == null || Value(receipt, "version") != "2" || Value(receipt, "state") != "released" || Value(receipt, "mutexName") != mutexName ||
+            String.IsNullOrWhiteSpace(Value(receipt, "token")) || String.IsNullOrWhiteSpace(Value(receipt, "jobName")) ||
+            !Int32.TryParse(Value(receipt, "hostPid"), out hostPid) || hostPid <= 0 || String.IsNullOrWhiteSpace(Value(receipt, "hostBirthId")) ||
+            Value(receipt, "activeProcesses") != "0" || !CompleteFinishedLaunchers(receipt, Value(receipt, "jobName"))) return false;
+        var cleanup = receipt.ContainsKey("cleanup") ? receipt["cleanup"] as Dictionary<string, object> : null;
+        var proof = receipt.ContainsKey("releaseProof") ? receipt["releaseProof"] as Dictionary<string, object> : null;
+        var proofCleanup = proof != null && proof.ContainsKey("cleanup") ? proof["cleanup"] as Dictionary<string, object> : null;
+        return proof != null && CompleteFinishedLaunchers(proof, Value(receipt, "jobName")) && SameLaunchers(receipt, proof) &&
+            Value(proof, "token") == Value(receipt, "token") && Value(proof, "mutexName") == mutexName &&
+            Value(proof, "jobName") == Value(receipt, "jobName") && Value(proof, "hostPid") == Value(receipt, "hostPid") && Value(proof, "hostBirthId") == Value(receipt, "hostBirthId") &&
+            Value(proof, "subtreeExitConfirmed") == "True" && Value(proof, "activeProcesses") == "0" && SameCleanupIdentity(cleanup, proofCleanup);
     }
 
     private static bool IndexedReceiptMatches(Dictionary<string, object> index, string indexPath, string mutexName)
@@ -491,11 +598,86 @@ internal static class WindowsJob
         Dictionary<string, object> historical;
         try { historical = ReadLeaseEvidence(fullPath); }
         catch { return false; }
-        return ExactReleasedReceipt(historical, mutexName) && Value(historical, "token") == token &&
+        return ExactReleasedReceipt(historical, mutexName) && Value(historical, "version") == Value(index, "version") &&
+            Value(historical, "mutexName") == Value(index, "mutexName") && Value(historical, "activeProcesses") == Value(index, "activeProcesses") &&
+            Value(historical, "token") == token &&
             Value(historical, "jobName") == Value(index, "jobName") && Value(historical, "hostPid") == Value(index, "hostPid") &&
             Value(historical, "hostBirthId") == Value(index, "hostBirthId") &&
+            SameLaunchers(historical, index) &&
             SameRunIdentity(historical.ContainsKey("run") ? historical["run"] as Dictionary<string, object> : null,
                 index.ContainsKey("run") ? index["run"] as Dictionary<string, object> : null);
+    }
+
+    private static bool IndexedCleanupReceiptMatches(Dictionary<string, object> index, string indexPath, string mutexName)
+    {
+        if (!ExactCleanupRelease(index, mutexName)) return false;
+        string receiptPath = Value(index, "receiptPath"); string token = Value(index, "token");
+        if (String.IsNullOrWhiteSpace(receiptPath) || String.IsNullOrWhiteSpace(token)) return false;
+        string directory = Path.GetFullPath(indexPath.Replace(".native-host.json", ".native-receipts"));
+        string fullPath = Path.GetFullPath(receiptPath);
+        if (!String.Equals(Path.GetDirectoryName(fullPath), directory, StringComparison.OrdinalIgnoreCase) ||
+            !String.Equals(Path.GetFileName(fullPath), token + ".json", StringComparison.OrdinalIgnoreCase)) return false;
+        Dictionary<string, object> historical;
+        try { historical = ReadLeaseEvidence(fullPath); } catch { return false; }
+        return ExactCleanupRelease(historical, mutexName) && Value(historical, "version") == Value(index, "version") &&
+            Value(historical, "mutexName") == Value(index, "mutexName") && Value(historical, "activeProcesses") == Value(index, "activeProcesses") &&
+            Value(historical, "token") == token &&
+            Value(historical, "jobName") == Value(index, "jobName") &&
+            Value(historical, "hostPid") == Value(index, "hostPid") && Value(historical, "hostBirthId") == Value(index, "hostBirthId") &&
+            SameLaunchers(historical, index) &&
+            SameCleanupIdentity(historical.ContainsKey("cleanup") ? historical["cleanup"] as Dictionary<string, object> : null,
+                index.ContainsKey("cleanup") ? index["cleanup"] as Dictionary<string, object> : null);
+    }
+
+    private static IList Launchers(Dictionary<string, object> receipt)
+    {
+        return receipt != null && receipt.ContainsKey("launchers") ? receipt["launchers"] as IList : null;
+    }
+
+    private static bool CompleteFinishedLaunchers(Dictionary<string, object> receipt, string jobName)
+    {
+        IList launchers = Launchers(receipt);
+        if (launchers == null || String.IsNullOrWhiteSpace(jobName)) return false;
+        foreach (object value in launchers)
+        {
+            var launcher = value as Dictionary<string, object>;
+            int pid;
+            Guid id;
+            string launcherId = Value(launcher, "id");
+            string prefix = Value(launcher, "prefix");
+            if (launcher == null || !Guid.TryParse(launcherId, out id) ||
+                String.IsNullOrWhiteSpace(prefix) || !Path.IsPathRooted(prefix) ||
+                Path.GetFileName(prefix) != "bridge-job-" + launcherId ||
+                Value(launcher, "jobName") != jobName || Value(launcher, "state") != "finished" ||
+                !Int32.TryParse(Value(launcher, "pid"), out pid) || pid <= 0 ||
+                String.IsNullOrWhiteSpace(Value(launcher, "birthId"))) return false;
+        }
+        return true;
+    }
+
+    private static bool SameLaunchers(Dictionary<string, object> left, Dictionary<string, object> right)
+    {
+        IList a = Launchers(left); IList b = Launchers(right);
+        if (a == null || b == null || a.Count != b.Count) return false;
+        var byId = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+        foreach (object value in a)
+        {
+            var launcher = value as Dictionary<string, object>;
+            string id = Value(launcher, "id");
+            if (launcher == null || String.IsNullOrWhiteSpace(id) || byId.ContainsKey(id)) return false;
+            byId[id] = launcher;
+        }
+        foreach (object value in b)
+        {
+            var launcher = value as Dictionary<string, object>;
+            string id = Value(launcher, "id");
+            Dictionary<string, object> original;
+            if (launcher == null || !byId.TryGetValue(id ?? "", out original) ||
+                Value(original, "prefix") != Value(launcher, "prefix") || Value(original, "state") != Value(launcher, "state") ||
+                Value(original, "pid") != Value(launcher, "pid") || Value(original, "birthId") != Value(launcher, "birthId") ||
+                Value(original, "jobName") != Value(launcher, "jobName")) return false;
+        }
+        return true;
     }
 
     private static object[] LauncherEvidence(Lease lease)
@@ -512,9 +694,11 @@ internal static class WindowsJob
             { "hostPid", lease.HostPid }, { "hostBirthId", lease.HostBirthId }, { "jobName", lease.JobName },
             { "launchers", LauncherEvidence(lease) }, { "receiptPath", lease.StatePath }, { "updatedAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) }
         };
+        if (state == "released") evidence["activeProcesses"] = 0;
         if (lease.AdmissionClosed) evidence["admissionClosed"] = true;
         if (lease.StopExitConfirmed) evidence["stopExitConfirmed"] = true;
         if (lease.Identity != null) evidence["run"] = lease.Identity;
+        if (lease.CleanupIdentity != null) evidence["cleanup"] = lease.CleanupIdentity;
         if (releaseProof != null) evidence["releaseProof"] = releaseProof;
         return evidence;
     }
@@ -523,7 +707,8 @@ internal static class WindowsJob
     {
         return new Dictionary<string, object> {
             { "token", lease.Token }, { "mutexName", name }, { "hostPid", lease.HostPid },
-            { "hostBirthId", lease.HostBirthId }, { "jobName", lease.JobName }, { "run", lease.Identity },
+            { "hostBirthId", lease.HostBirthId }, { "jobName", lease.JobName }, { "run", lease.Identity }, { "cleanup", lease.CleanupIdentity },
+            { "launchers", LauncherEvidence(lease) },
             { "activeProcesses", 0 }, { "subtreeExitConfirmed", true }, { "reason", reason },
             { "confirmedAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) },
         };
@@ -565,6 +750,11 @@ internal static class WindowsJob
         string requestPath = Value(request, "statePath");
         string token = Value(request, "token");
         var identity = request.ContainsKey("identity") ? request["identity"] as Dictionary<string, object> : null;
+        var cleanup = request.ContainsKey("identity") ? request["identity"] as Dictionary<string, object> : null;
+        if (lease != null && lease.IsCleanup)
+            return !lease.Quarantined && lease.Token == token &&
+                String.Equals(Path.GetFullPath(requestPath ?? ""), Path.GetFullPath(lease.StatePath), StringComparison.OrdinalIgnoreCase) &&
+                SameCleanupIdentity(lease.CleanupIdentity, cleanup);
         return lease != null && !lease.Quarantined && lease.Token == token &&
             String.Equals(Path.GetFullPath(requestPath ?? ""), Path.GetFullPath(lease.StatePath), StringComparison.OrdinalIgnoreCase) &&
             SameRunIdentity(lease.Identity, identity);
@@ -631,9 +821,15 @@ internal static class WindowsJob
                                 if (!ValidRunIdentity(identity) || !Path.IsPathRooted(statePath ?? ""))
                                 { mutex.Dispose(); reply["status"] = "error"; reply["error"] = "invalid_merge_run_identity"; }
                                 else if (!held) { mutex.Dispose(); reply["status"] = "busy"; }
-                                else if ((abandoned && prior == null) || (prior != null && !IndexedReceiptMatches(prior, indexPath, name)))
+                                else if ((abandoned && prior == null) || (prior != null && !IndexedReceiptMatches(prior, indexPath, name) && !IndexedCleanupReceiptMatches(prior, indexPath, name)))
                                 {
-                                    leases.Add(name, new Lease { Mutex = mutex, Token = token, StatePath = statePath, IndexPath = indexPath, HostPid = (int)GetCurrentProcessId(), HostBirthId = CurrentBirthId(), Identity = identity });
+                                    // A receipt marked released but whose immutable history disagrees
+                                    // must fail closed without stranding the mutex. No operation is
+                                    // admitted while the evidence is inconsistent, and restoring the
+                                    // exact durable receipt must permit a clean retry.
+                                    if (!abandoned && prior != null && Value(prior, "state") == "released")
+                                    { try { mutex.ReleaseMutex(); } catch { } mutex.Dispose(); }
+                                    else leases.Add(name, new Lease { Mutex = mutex, Token = token, StatePath = statePath, IndexPath = indexPath, HostPid = (int)GetCurrentProcessId(), HostBirthId = CurrentBirthId(), Identity = identity });
                                     reply["status"] = "unconfirmed"; reply["error"] = abandoned ? "abandoned_mutex_requires_recovery" : "prior_merge_host_receipt_unresolved";
                                 }
                                 else
@@ -654,6 +850,63 @@ internal static class WindowsJob
                                     {
                                         leases.Add(name, lease); reply["status"] = "unconfirmed"; reply["error"] = "merge_host_active_receipt_failed: " + error.Message;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    else if (operation == "cleanup-acquire")
+                    {
+                        if (leases.ContainsKey(name)) reply["status"] = "busy";
+                        else
+                        {
+                            if (!Path.IsPathRooted(statePath ?? "") || !Path.IsPathRooted(indexPath ?? "") || !TombstoneAuthorizesCleanup(identity, indexPath))
+                                throw new InvalidOperationException("invalid_cleanup_identity");
+                            var mutex = new Mutex(false, name); bool held = false; bool abandoned = false;
+                            try { held = mutex.WaitOne(0); } catch (AbandonedMutexException) { held = true; abandoned = true; }
+                            if (!held) { mutex.Dispose(); reply["status"] = "busy"; }
+                            else
+                            {
+                                Dictionary<string, object> prior = null;
+                                try { prior = ReadLeaseEvidence(indexPath); }
+                                catch (Exception error) { reply["status"] = "unconfirmed"; reply["error"] = "cleanup_host_state_unreadable: " + error.Message; }
+                                bool priorResolved = prior == null || (prior.ContainsKey("run")
+                                    ? IndexedReceiptMatches(prior, indexPath, name)
+                                    : IndexedCleanupReceiptMatches(prior, indexPath, name));
+                                if (!reply.ContainsKey("status") && (abandoned || !priorResolved))
+                                {
+                                    reply["status"] = "unconfirmed"; reply["error"] = "prior_cleanup_or_merge_receipt_unresolved";
+                                }
+                                if (!reply.ContainsKey("status"))
+                                {
+                                    if (!TombstoneAuthorizesCleanup(identity, indexPath))
+                                    { reply["status"] = "error"; reply["error"] = "cleanup_tombstone_or_owner_unverified"; }
+                                }
+                                if (!reply.ContainsKey("status"))
+                                {
+                                    IntPtr cleanupJob = IntPtr.Zero;
+                                    try
+                                    {
+                                        string jobName = "Local\\AgentMeshCleanupJob_" + Guid.NewGuid().ToString("N");
+                                        cleanupJob = CreateNamedJobObjectW(IntPtr.Zero, jobName);
+                                        Check(cleanupJob != IntPtr.Zero, "Create cleanup Job Object");
+                                        var cleanupLimits = new ExtendedLimits { Basic = new BasicLimits { Flags = KillOnClose } };
+                                        Check(SetInformationJobObject(cleanupJob, 9, ref cleanupLimits, Marshal.SizeOf(typeof(ExtendedLimits))), "Set cleanup Job Object limits");
+                                        var lease = new Lease { Mutex = mutex, Token = token, StatePath = statePath, IndexPath = indexPath,
+                                            Job = cleanupJob, JobName = jobName, HostPid = (int)GetCurrentProcessId(), HostBirthId = CurrentBirthId(), CleanupIdentity = identity, IsCleanup = true };
+                                        cleanupJob = IntPtr.Zero;
+                                        try { WriteLeaseEvidence(lease, LeaseEvidence(name, lease, "active")); leases.Add(name, lease); reply["status"] = "acquired"; reply["jobName"] = jobName; reply["hostPid"] = lease.HostPid; reply["hostBirthId"] = lease.HostBirthId; }
+                                        catch (Exception error) { leases.Add(name, lease); reply["status"] = "unconfirmed"; reply["error"] = "cleanup_active_receipt_failed: " + error.Message; }
+                                    }
+                                    catch (Exception error)
+                                    {
+                                        if (cleanupJob != IntPtr.Zero) CloseHandle(cleanupJob);
+                                        reply["status"] = "error"; reply["error"] = "cleanup_job_setup_failed: " + error.Message;
+                                    }
+                                }
+                                else
+                                {
+                                    try { mutex.ReleaseMutex(); } catch { }
+                                    mutex.Dispose();
                                 }
                             }
                         }
@@ -683,6 +936,14 @@ internal static class WindowsJob
                                     "; unfinishedLaunchers=" + String.Join(",", unfinished.ToArray());
                             }
                         }
+                    }
+                    else if (operation == "cleanup-release")
+                    {
+                        Lease lease;
+                        if (!leases.TryGetValue(name, out lease) || !RequestMatchesLease(request, lease) || !lease.IsCleanup)
+                        { reply["status"] = "error"; reply["error"] = "cleanup_identity_mismatch"; }
+                        else if (WriteReleaseAndUnlock(name, lease, "matched-cleanup-release")) { leases.Remove(name); reply["status"] = "released"; reply["activeProcesses"] = 0; reply["subtreeExitConfirmed"] = true; }
+                        else { reply["status"] = "unconfirmed"; reply["error"] = "cleanup_job_subtree_not_confirmed_empty"; reply["activeProcesses"] = lease.Job == IntPtr.Zero ? UInt32.MaxValue : ActiveProcesses(lease.Job); }
                     }
                     else if (operation == "stop")
                     {

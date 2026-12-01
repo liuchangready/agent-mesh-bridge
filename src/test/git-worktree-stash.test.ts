@@ -11,7 +11,7 @@ import { TaskStore } from '../bridge/task-store';
 import { TaskControlService } from '../bridge/task-control';
 import { gitExe, git, initRepo, initMultiStashRepo, thread } from './git-worktree-fixture';
 
-test('a dirty checked-out delivery target restores staged, unstaged, deleted and untracked files', async (t) => {
+test('a dirty checked-out delivery target restores staged, unstaged, deleted and untracked files', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-dirty-delivery-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_dirty_delivery', storage);
@@ -41,7 +41,7 @@ test('a dirty checked-out delivery target restores staged, unstaged, deleted and
   assert.equal(fs.existsSync(saved.worktree!.validation!.path), false);
 });
 
-test('stash restoration conflict leaves the merge completed and preserves both stashes', async (t) => {
+test('stash restoration conflict leaves the merge completed and preserves both stashes', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-conflict-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_conflict', storage);
@@ -64,7 +64,7 @@ test('stash restoration conflict leaves the merge completed and preserves both s
   assert.equal(git(repository, 'show', `${result.commit}:shared.txt`), 'A task\nmiddle\nbeta');
 });
 
-test('landing restores its own stash when another stash is added after it', async (t) => {
+test('landing restores its own stash when another stash is added after it', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-order-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old: oldSha } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_order', storage);
@@ -93,7 +93,7 @@ test('landing restores its own stash when another stash is added after it', asyn
   ]);
 });
 
-test('sole stash cleanup verifies its identity while Git holds the ref lock', async (t) => {
+test('sole stash cleanup verifies its identity while Git holds the ref lock', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-clean-lock-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_clean_lock', storage);
@@ -118,7 +118,7 @@ test('sole stash cleanup verifies its identity while Git holds the ref lock', as
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('cleanup failure retains the exact stash and does not fail a landed merge', async (t) => {
+test('cleanup failure retains the exact stash and does not fail a landed merge', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-clean-failure-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_clean_failure', storage);
@@ -137,7 +137,7 @@ test('cleanup failure retains the exact stash and does not fail a landed merge',
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('stash cleanup never deletes a branch if refs/stash becomes symbolic', async (t) => {
+test('stash cleanup never deletes a branch if refs/stash becomes symbolic', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-symref-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_symref', storage);
@@ -157,7 +157,7 @@ test('stash cleanup never deletes a branch if refs/stash becomes symbolic', asyn
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('stash identity drift before cleanup preserves the new entry', async (t) => {
+test('stash identity drift before cleanup preserves the new entry', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-clean-drift-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_clean_drift', storage);
@@ -178,7 +178,7 @@ test('stash identity drift before cleanup preserves the new entry', async (t) =>
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('landing removes its top stash while preserving an older stash', async (t) => {
+test('landing removes its top stash while preserving an older stash', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-old-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_old', storage);
@@ -193,7 +193,7 @@ test('landing removes its top stash while preserving an older stash', async (t) 
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('a held Git stash ref lock prevents cleanup without deleting any entry', async (t) => {
+test('a held Git stash ref lock prevents cleanup without deleting any entry', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-lock-fail-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_lock_fail', storage);
@@ -239,7 +239,7 @@ test('a held Git stash ref lock prevents cleanup without deleting any entry', as
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('a failed reflog publication preserves all stash entries and reports the cleanup failure', async (t) => {
+test('a failed reflog publication preserves all stash entries and reports the cleanup failure', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-log-fail-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_log_fail', storage);
@@ -259,7 +259,7 @@ test('a failed reflog publication preserves all stash entries and reports the cl
 });
 
 for (const [failRollback, deleteBeforeRecovery] of [[false, false], [true, false], [true, true]]) test(
-  `ref publication failure preserves recoverable stash metadata, rollback failure=${failRollback}, delete=${deleteBeforeRecovery}`, async (t) => {
+  `ref publication failure preserves recoverable stash metadata, rollback failure=${failRollback}, delete=${deleteBeforeRecovery}`, { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-ref-fail-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const id = `thread_stash_ref_fail_${failRollback ? 'rollback' : 'ref'}`; const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, id, storage);

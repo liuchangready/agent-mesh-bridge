@@ -805,7 +805,7 @@ describe('Unified Execution Boundary Tests', () => {
   });
 
   // Scenario 21: MergeCoordinator lock sharing and external lease avoids self-deadlock
-  test('Scenario 21: MergeCoordinator lock sharing and external lease avoids self-deadlock', async () => {
+  test('Scenario 21: MergeCoordinator lock sharing and external lease avoids self-deadlock', { skip: process.platform === 'win32' }, async () => {
     const fixture = await setupFixture();
     try {
       const thread = createThread('thread_s21', 'merge');

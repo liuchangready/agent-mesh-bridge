@@ -157,6 +157,7 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
   try {
     const state = JSON.parse(fs.readFileSync(nativeMergeHostState, 'utf8'));
     const run = state?.run;
+    const cleanup = state?.cleanup;
     const target = run?.deliveryTarget;
     const proof = state?.releaseProof;
     const matchingRun = (left: any, right: any) => !!left && !!right && left.threadId === right.threadId && left.runId === right.runId &&
@@ -167,22 +168,79 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
         typeof state.token !== 'string' || !['active', 'released'].includes(state.state) ||
         !Number.isSafeInteger(state.hostPid) || typeof state.hostBirthId !== 'string' ||
         typeof state.jobName !== 'string' || !state.jobName ||
-        typeof run?.threadId !== 'string' || typeof run?.runId !== 'string' || typeof run?.operationId !== 'string' ||
-        !Number.isSafeInteger(run?.generation) || !target || typeof target.branch !== 'string' ||
-        target.ref !== `refs/heads/${target.branch}` || typeof target.repositoryPath !== 'string' || !path.isAbsolute(target.repositoryPath)) {
+        (!!run === !!cleanup) ||
+        (run && (typeof run.threadId !== 'string' || typeof run.runId !== 'string' || typeof run.operationId !== 'string' ||
+          !Number.isSafeInteger(run.generation) || !target || typeof target.branch !== 'string' ||
+          target.ref !== `refs/heads/${target.branch}` || typeof target.repositoryPath !== 'string' || !path.isAbsolute(target.repositoryPath))) ||
+        (cleanup && (typeof cleanup.threadId !== 'string' || typeof cleanup.cleanupToken !== 'string' || !cleanup.cleanupToken ||
+          !Number.isSafeInteger(cleanup.ownerPid) || typeof cleanup.ownerBirthId !== 'string' || !cleanup.ownerBirthId ||
+          typeof cleanup.storageDir !== 'string' || path.resolve(cleanup.storageDir) !== path.resolve(storageDir) ||
+          typeof cleanup.tombstonePath !== 'string' || path.resolve(cleanup.tombstonePath) !== path.resolve(cleanup.storageDir, 'deleted_tasks.log')))) {
       throw new Error('native merge host receipt schema or mutex identity is invalid');
     }
-    if (state.state === 'released' && (proof?.token !== state.token || proof?.mutexName !== state.mutexName || proof?.jobName !== state.jobName ||
-        proof?.hostPid !== state.hostPid || proof?.hostBirthId !== state.hostBirthId || proof?.subtreeExitConfirmed !== true ||
-        proof?.activeProcesses !== 0 || !matchingRun(run, proof?.run) || !Array.isArray(state.launchers) ||
-        state.launchers.some((launcher: any) => launcher?.state !== 'finished' || !Number.isSafeInteger(launcher?.pid) ||
-          typeof launcher?.birthId !== 'string' || !launcher.birthId || launcher?.jobName !== state.jobName ||
-          typeof launcher?.id !== 'string' || typeof launcher?.prefix !== 'string' || !path.isAbsolute(launcher.prefix)))) {
-      throw new Error('native merge release receipt does not prove the matching host, Job subtree, and run identity');
+    const matchingCleanup = (left: any, right: any) => !!left && !!right && left.threadId === right.threadId &&
+      left.cleanupToken === right.cleanupToken && left.ownerPid === right.ownerPid && left.ownerBirthId === right.ownerBirthId &&
+      path.resolve(left.storageDir || '') === path.resolve(right.storageDir || '') &&
+      path.resolve(left.tombstonePath || '') === path.resolve(right.tombstonePath || '');
+    const validLaunchers = (launchers: any, jobName: string) => Array.isArray(launchers) && launchers.every((launcher: any) =>
+      launcher && launcher.state === 'finished' && Number.isSafeInteger(launcher.pid) && launcher.pid > 0 &&
+      typeof launcher.birthId === 'string' && !!launcher.birthId && launcher.jobName === jobName &&
+      typeof launcher.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(launcher.id) &&
+      typeof launcher.prefix === 'string' && path.isAbsolute(launcher.prefix) && path.basename(launcher.prefix) === `bridge-job-${launcher.id}`);
+    const sameLaunchers = (left: any, right: any) => Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
+      [...left].sort((a, b) => String(a?.id).localeCompare(String(b?.id))).every((launcher, index) => {
+        const other = [...right].sort((a, b) => String(a?.id).localeCompare(String(b?.id)))[index];
+        return launcher?.id === other?.id && launcher?.prefix === other?.prefix && launcher?.state === other?.state &&
+          launcher?.pid === other?.pid && launcher?.birthId === other?.birthId && launcher?.jobName === other?.jobName;
+      });
+    const proofLaunchersMatch = (record: any, required: boolean) => {
+      if (!Object.prototype.hasOwnProperty.call(record || {}, 'launchers')) return !required;
+      return validLaunchers(record.launchers, state.jobName) && sameLaunchers(state.launchers, record.launchers);
+    };
+    if (state.state === 'released') {
+      const receiptPath = typeof state.receiptPath === 'string' ? path.resolve(state.receiptPath) : '';
+      const expectedReceiptPath = path.resolve(path.join(`${mergeLockPath}.native-receipts`, `${state.token}.json`));
+      if (!receiptPath || receiptPath !== expectedReceiptPath) throw new Error('native merge release receipt path is not bound to its exact token');
+      let durableReceipt: any;
+      try { durableReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')); }
+      catch (error: any) { throw new Error(`native merge release receipt is missing or unreadable: ${error?.message || error}`); }
+      const exactProof = (record: any) => record?.token === state.token && record?.mutexName === state.mutexName &&
+        record?.jobName === state.jobName && record?.hostPid === state.hostPid && record?.hostBirthId === state.hostBirthId &&
+        record?.subtreeExitConfirmed === true && record?.activeProcesses === 0 &&
+        proofLaunchersMatch(record, !!cleanup) &&
+        (run ? matchingRun(run, record.run) : matchingCleanup(cleanup, record.cleanup));
+      if (!exactProof(proof) || !exactProof(durableReceipt?.releaseProof) ||
+          durableReceipt?.version !== state.version || durableReceipt?.mutexName !== state.mutexName ||
+          durableReceipt?.state !== 'released' || durableReceipt?.token !== state.token || durableReceipt?.jobName !== state.jobName ||
+          durableReceipt?.hostPid !== state.hostPid || durableReceipt?.hostBirthId !== state.hostBirthId ||
+          (cleanup ? state.activeProcesses !== 0 : Object.prototype.hasOwnProperty.call(state, 'activeProcesses') && state.activeProcesses !== 0) ||
+          (cleanup ? durableReceipt?.activeProcesses !== 0 : Object.prototype.hasOwnProperty.call(durableReceipt || {}, 'activeProcesses') && durableReceipt.activeProcesses !== 0) ||
+          state.activeProcesses !== durableReceipt?.activeProcesses ||
+          !validLaunchers(state.launchers, state.jobName) || !validLaunchers(durableReceipt?.launchers, state.jobName) ||
+          !sameLaunchers(state.launchers, durableReceipt?.launchers) ||
+          !(run ? matchingRun(run, durableReceipt.run) : matchingCleanup(cleanup, durableReceipt.cleanup)) ||
+          (cleanup && (!proofLaunchersMatch(proof, true) || !proofLaunchersMatch(durableReceipt?.releaseProof, true)))) {
+        throw new Error('native merge release receipt does not prove the matching host, Job subtree, and lease identity');
+      }
+      if (cleanup) {
+        const latest = [...tombstones].reverse().find((entry: any) => entry?.threadId === cleanup.threadId);
+        const manifest = latest?.cleanupManifest;
+        if (!latest || latest.cleanupToken !== cleanup.cleanupToken || manifest?.token !== cleanup.cleanupToken ||
+            !['pending', 'running', 'complete'].includes(manifest?.stage)) {
+          throw new Error(`native cleanup release receipt has no exact durable tombstone for ${cleanup.threadId}/${cleanup.cleanupToken}`);
+        }
+      }
+    } else if (state.state !== 'active') {
+      throw new Error('native merge host lease state is invalid');
     }
-    if (state.state !== 'released') owners.push({ pid: state.hostPid, birthId: state.hostBirthId,
-      threadId: typeof state.run?.threadId === 'string' ? state.run.threadId : undefined,
-      source: 'native merge host lease without release receipt' });
+    if (state.state !== 'released' && cleanup) {
+      owners.push({ pid: state.hostPid, birthId: state.hostBirthId, threadId: cleanup.threadId,
+        source: 'native cleanup host lease without exact release receipt' });
+    } else if (state.state !== 'released') {
+      owners.push({ pid: state.hostPid, birthId: state.hostBirthId,
+        threadId: typeof run?.threadId === 'string' ? run.threadId : undefined,
+        source: 'native merge host lease without release receipt' });
+    }
   } catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`merge.lock.native-host.json: ${error?.message || error}`); }
   const mergeOwner = `${mergeLockPath}.owner.json`;
   const readMergeChannel = (channelPath: string, source: string, owner?: any) => {
@@ -450,6 +508,14 @@ export function inspectShutdownPreflight(input: {
       evidence: `${source} PID ${pid}/${birthId} is ${state}.` });
   };
   for (const owner of input.owners || []) {
+    if (owner.source === 'native cleanup host lease without exact release receipt') {
+      // A dead host and a missing tombstone cannot prove that its protected
+      // Git subtree exited. Keep shutdown blocked until exact release proof
+      // has replaced the active native lease record.
+      blockers.push({ code: 'NATIVE_CLEANUP_LEASE_UNCONFIRMED', threadId: owner.threadId,
+        evidence: `Native cleanup host lease is still marked active for ${owner.pid || 'unknown PID'}/${owner.birthId || 'missing birthId'}; host exit alone does not prove its protected Git cleanup subtree exited.` });
+      continue;
+    }
     inspectIdentity(owner.pid, owner.birthId, owner.source || 'execution owner', owner.threadId);
     inspectIdentity(owner.childPid, owner.childBirthId, `${owner.source || 'execution owner'} child`, owner.threadId);
     inspectIdentity(owner.helperPid, owner.helperBirthId, `${owner.source || 'merge lock'} helper`, owner.threadId);
@@ -652,6 +718,14 @@ export function inspectV2RuntimeActivation(input: {
       // receipt is present, even when the ledger is empty or has no task row.
       blockers.push({ code: 'NATIVE_MERGE_LEASE_UNCONFIRMED', threadId: owner.threadId,
         evidence: `Native merge host lease is still marked active for ${owner.pid || 'unknown PID'}/${owner.birthId || 'missing birthId'}; host exit alone does not prove its protected job subtree exited.` });
+      continue;
+    }
+    if (owner.source === 'native cleanup host lease without exact release receipt') {
+      // A dead cleanup host is not proof that its Git child subtree exited.
+      // Keep both startup activation and shutdown blocked until the indexed
+      // and immutable cleanup receipts agree on the exact completed lease.
+      blockers.push({ code: 'NATIVE_CLEANUP_LEASE_UNCONFIRMED', threadId: owner.threadId,
+        evidence: `Native cleanup host lease is still marked active for ${owner.pid || 'unknown PID'}/${owner.birthId || 'missing birthId'}; host exit alone does not prove its protected Git cleanup subtree exited.` });
       continue;
     }
     const run = task?.execution?.run;

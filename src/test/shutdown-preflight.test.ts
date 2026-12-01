@@ -9,6 +9,7 @@ import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
 import { getProcessBirthId, probeProcessIdentity, setProcessBirthIdProvider } from '../bridge/platform';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { windowsMeshMutexName } from '../bridge/windows-process-helper';
+import { waitForWindowsMergeHostExit } from '../bridge/windows-merge-host';
 
 const mutableFs = require('node:fs') as typeof fs;
 const cliPackageVersion: string = require('../../package.json').version;
@@ -115,6 +116,171 @@ test('shutdown preflight treats an active native merge-host receipt as an owner 
     const invalid = loadShutdownPreflightSnapshot(storage);
     assert.ok(invalid.readErrors.some((error) => error.includes('native merge host receipt schema')));
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
+});
+
+test('Windows shutdown preflight accepts only the exact released native cleanup receipt and tombstone', { skip: process.platform !== 'win32' }, async (t) => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-native-cleanup-preflight-'));
+  const lockPath = path.join(storage, 'merge.lock');
+  const lock = new MeshFileLock(lockPath);
+  const threadId = 'preflight-cleanup-task'; const cleanupToken = 'preflight-cleanup-token';
+  const identity = { threadId, cleanupToken, ownerPid: process.pid, ownerBirthId: getProcessBirthId(process.pid)!,
+    storageDir: storage, tombstonePath: path.join(storage, 'deleted_tasks.log') };
+  const manifest = { token: cleanupToken, stage: 'pending', retainResources: true, execution: { version: 2, operationId: 'cleanup-op', generation: 1 },
+    thread: { threadId, worktree: { path: path.join(storage, 'worktree'), taskBranch: `mesh/task/${threadId}` } } };
+  const putTombstone = (token = cleanupToken) => fs.writeFileSync(identity.tombstonePath,
+    JSON.stringify({ threadId, cleanupToken: token, cleanupManifest: { ...manifest, token } }) + '\n');
+  t.after(() => { lock.dispose(); fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]'); putTombstone();
+  const release = await lock.acquireWindowsCleanupLock(identity); assert.ok(release);
+  await lock.runWindowsCleanupChild(identity, process.execPath, ['-e', 'require("child_process").execFileSync(process.env.MESH_GIT_PATH || "git", ["--version"], {stdio:"ignore"})'],
+    storage, path.join(storage, 'cleanup-launchers'));
+  await release();
+  const statePath = `${lockPath}.native-host.json`;
+  const released = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const valid = loadShutdownPreflightSnapshot(storage);
+  assert.equal(valid.readErrors.some(error => error.includes('native merge host')), false, JSON.stringify(valid.readErrors));
+  assert.equal(valid.owners.some(owner => owner.source.includes('native cleanup host')), false);
+  const packageRoot = path.resolve(__dirname, '../..');
+  const version = cliPackageVersion;
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+  const components = [
+    { component: 'extension-host', version, packageRoot, path: path.join(packageRoot, 'out', 'extension.js') },
+    { component: 'standalone-mcp', version, packageRoot, path: path.join(packageRoot, 'bin', 'agent-bridge-mcp.cjs') },
+  ];
+  const releasedActivation = inspectV2RuntimeActivation({ ...valid, storageDir: storage, components });
+  assert.equal(releasedActivation.ready, true, JSON.stringify(releasedActivation.blockers));
+
+  const immutablePath = released.receiptPath as string;
+  const immutableBytes = fs.readFileSync(immutablePath, 'utf8');
+  const indexBytes = fs.readFileSync(statePath, 'utf8');
+  const immutable = JSON.parse(immutableBytes);
+  const indexedRelease = JSON.parse(indexBytes);
+  const mergeIdentity = { threadId: 'cleanup-receipt-successor', runId: 'cleanup-receipt-successor-run', operationId: 'cleanup-receipt-successor-op', generation: 1,
+    deliveryTarget: { branch: 'main', ref: 'refs/heads/main', repositoryPath: storage, checkoutPath: storage, baseCommit: 'c'.repeat(40) } };
+  const expectNativeRefusal = async (acquire: (candidate: MeshFileLock) => Promise<unknown>) => {
+    const candidate = new MeshFileLock(lockPath);
+    try { await assert.rejects(acquire(candidate), /prior_(?:cleanup|merge)_host_receipt_unresolved|prior_cleanup_or_merge_receipt_unresolved|unconfirmed/i); }
+    finally { candidate.dispose(); }
+  };
+  const missingIndexActive = { ...indexedRelease }; delete missingIndexActive.activeProcesses;
+  const missingReceiptActive = { ...immutable }; delete missingReceiptActive.activeProcesses;
+  const missingIndexProofActive = { ...indexedRelease, releaseProof: { ...indexedRelease.releaseProof } }; delete missingIndexProofActive.releaseProof.activeProcesses;
+  const missingReceiptProofActive = { ...immutable, releaseProof: { ...immutable.releaseProof } }; delete missingReceiptProofActive.releaseProof.activeProcesses;
+  const badReceiptPairs = [
+    { index: indexedRelease, receipt: { ...immutable, mutexName: `${immutable.mutexName}-wrong` } },
+    { index: indexedRelease, receipt: { ...immutable, activeProcesses: 1 } },
+    { index: { ...indexedRelease, activeProcesses: 1 }, receipt: immutable },
+    { index: missingIndexActive, receipt: immutable },
+    { index: indexedRelease, receipt: missingReceiptActive },
+    { index: missingIndexProofActive, receipt: immutable },
+    { index: indexedRelease, receipt: missingReceiptProofActive },
+    { index: indexedRelease, receipt: { ...immutable, releaseProof: { ...immutable.releaseProof, activeProcesses: 1 } } },
+    { index: indexedRelease, receipt: { ...immutable, releaseProof: { ...immutable.releaseProof, launchers: [{ state: 'active' }] } } },
+    { index: indexedRelease, receipt: { ...immutable, releaseProof: { ...immutable.releaseProof, launchers: immutable.releaseProof.launchers.map((launcher: any) => ({ ...launcher, state: 'active' })) } } },
+    { index: indexedRelease, receipt: { ...immutable, releaseProof: { ...immutable.releaseProof, launchers: immutable.releaseProof.launchers.map((launcher: any) => ({ ...launcher, birthId: `${launcher.birthId}-mismatch` })) } } },
+  ];
+  for (const damaged of badReceiptPairs) {
+    fs.writeFileSync(statePath, JSON.stringify(damaged.index));
+    fs.writeFileSync(immutablePath, JSON.stringify(damaged.receipt));
+    const damagedSnapshot = loadShutdownPreflightSnapshot(storage);
+    assert.ok(damagedSnapshot.readErrors.some(error => error.includes('does not prove the matching host')),
+      'read-only shutdown preflight rejects incomplete or mismatched launcher proof');
+    const damagedActivation = inspectV2RuntimeActivation({ ...damagedSnapshot, storageDir: storage, components });
+    assert.equal(damagedActivation.ready, false, JSON.stringify(damagedActivation.blockers));
+    const damagedShutdown = inspectShutdownPreflight({ ...damagedSnapshot, expectedVersion: version, components: matchingVersions });
+    assert.equal(damagedShutdown.ready, false, JSON.stringify(damagedShutdown.blockers));
+    await expectNativeRefusal(candidate => candidate.acquire(undefined, undefined, 5_000, true, true, mergeIdentity));
+    await expectNativeRefusal(candidate => candidate.acquireWindowsCleanupLock(identity));
+  }
+  fs.writeFileSync(immutablePath, immutableBytes);
+  fs.writeFileSync(statePath, indexBytes);
+
+  const legacyStorage = path.join(storage, 'legacy-receipt-fixture');
+  fs.mkdirSync(path.join(legacyStorage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(legacyStorage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(legacyStorage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+  const legacyMergeLock = new MeshFileLock(path.join(legacyStorage, 'merge.lock'));
+  const legacyIdentity = { threadId: 'preflight-legacy-merge', runId: 'legacy-run', operationId: 'legacy-op', generation: 1,
+    deliveryTarget: { branch: 'main', ref: 'refs/heads/main', repositoryPath: legacyStorage, checkoutPath: legacyStorage, baseCommit: 'b'.repeat(40) } };
+  const legacyRelease = await legacyMergeLock.acquire(undefined, undefined, 5_000, true, true, legacyIdentity); assert.ok(legacyRelease);
+  assert.equal(await legacyMergeLock.releaseAndConfirm(legacyRelease), true);
+  const legacyIndexPath = `${legacyMergeLock.lockPath}.native-host.json`;
+  const legacyIndex = JSON.parse(fs.readFileSync(legacyIndexPath, 'utf8'));
+  const legacyReceipt = JSON.parse(fs.readFileSync(legacyIndex.receiptPath, 'utf8'));
+  delete legacyIndex.activeProcesses; delete legacyReceipt.activeProcesses;
+  delete legacyIndex.releaseProof.launchers; delete legacyReceipt.releaseProof.launchers;
+  fs.writeFileSync(legacyIndexPath, JSON.stringify(legacyIndex));
+  fs.writeFileSync(legacyIndex.receiptPath, JSON.stringify(legacyReceipt));
+  const oldReceiptSnapshot = loadShutdownPreflightSnapshot(legacyStorage);
+  assert.equal(oldReceiptSnapshot.readErrors.length, 0, JSON.stringify(oldReceiptSnapshot.readErrors));
+  assert.equal(fs.readFileSync(legacyIndex.receiptPath, 'utf8'), JSON.stringify(legacyReceipt), 'preflight reads old receipts without rewriting them');
+  const oldReceiptActivation = inspectV2RuntimeActivation({ ...oldReceiptSnapshot, storageDir: legacyStorage, components });
+  assert.equal(oldReceiptActivation.ready, true, JSON.stringify(oldReceiptActivation.blockers));
+  const oldReceiptShutdown = inspectShutdownPreflight({ ...oldReceiptSnapshot, expectedVersion: version, components });
+  assert.equal(oldReceiptShutdown.ready, true, JSON.stringify(oldReceiptShutdown.blockers));
+  assert.equal(fs.readFileSync(legacyIndex.receiptPath, 'utf8'), JSON.stringify(legacyReceipt), 'preflight leaves the deployed receipt bytes unchanged');
+  const successorIdentity = { ...legacyIdentity, threadId: 'preflight-legacy-merge-successor', runId: 'legacy-run-successor', operationId: 'legacy-op-successor' };
+  const successorRelease = await legacyMergeLock.acquire(undefined, undefined, 5_000, true, true, successorIdentity);
+  assert.ok(successorRelease, 'the current native merge host accepts the complete deployed v2 receipt as predecessor proof');
+  assert.equal(await legacyMergeLock.releaseAndConfirm(successorRelease), true);
+  assert.equal(fs.readFileSync(legacyIndex.receiptPath, 'utf8'), JSON.stringify(legacyReceipt), 'successor admission never rewrites the old immutable receipt');
+  legacyMergeLock.dispose();
+
+  fs.writeFileSync(statePath, JSON.stringify({ ...released, state: 'active', releaseProof: undefined }));
+  const active = loadShutdownPreflightSnapshot(storage);
+  assert.ok(active.owners.some(owner => owner.source.includes('native cleanup host')));
+
+  fs.writeFileSync(statePath, JSON.stringify(released)); putTombstone('wrong-cleanup-token');
+  const mismatch = loadShutdownPreflightSnapshot(storage);
+  assert.ok(mismatch.readErrors.some(error => error.includes('exact durable tombstone')));
+
+  putTombstone();
+  fs.unlinkSync(path.join(`${lockPath}.native-receipts`, `${released.token}.json`));
+  const missing = loadShutdownPreflightSnapshot(storage);
+  assert.ok(missing.readErrors.some(error => error.includes('receipt is missing')));
+});
+
+test('Windows startup admission blocks a real cleanup host crash until exact cleanup release proof exists', { skip: process.platform !== 'win32' }, async (t) => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-runtime-cleanup-host-loss-'));
+  const lockPath = path.join(storage, 'merge.lock');
+  const lock = new MeshFileLock(lockPath);
+  const threadId = 'runtime-cleanup-host-loss'; const cleanupToken = 'runtime-cleanup-host-loss-token';
+  const identity = { threadId, cleanupToken, ownerPid: process.pid, ownerBirthId: getProcessBirthId(process.pid)!,
+    storageDir: storage, tombstonePath: path.join(storage, 'deleted_tasks.log') };
+  const thread = { threadId, worktree: { path: path.join(storage, 'worktrees', threadId), taskBranch: `mesh/task/${threadId}` } };
+  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(path.resolve(__dirname, '../..'), cliPackageVersion)));
+  fs.writeFileSync(identity.tombstonePath, JSON.stringify({ threadId, cleanupToken, cleanupManifest: {
+    token: cleanupToken, stage: 'pending', retainResources: true, execution: { version: 2, operationId: 'cleanup-op', generation: 1 }, thread,
+  } }) + '\n');
+  t.after(() => { lock.dispose(); fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const release = await lock.acquireWindowsCleanupLock(identity); assert.ok(release);
+  const activeLease = JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8'));
+  fs.unlinkSync(identity.tombstonePath);
+  const killed = spawnSync('taskkill', ['/PID', String(activeLease.hostPid), '/F'], { windowsHide: true, encoding: 'utf8' });
+  assert.equal(killed.status, 0, killed.stderr || killed.stdout);
+  await waitForWindowsMergeHostExit(activeLease.hostPid, activeLease.hostBirthId, 10_000);
+  const snapshot = loadShutdownPreflightSnapshot(storage);
+  assert.equal(snapshot.readErrors.length, 0, JSON.stringify(snapshot.readErrors));
+  assert.ok(snapshot.owners.some(owner => owner.source.includes('native cleanup host')));
+  const packageRoot = path.resolve(__dirname, '../..');
+  const components = [
+    { component: 'extension-host', version: cliPackageVersion, packageRoot, path: path.join(packageRoot, 'out', 'extension.js') },
+    { component: 'standalone-mcp', version: cliPackageVersion, packageRoot, path: path.join(packageRoot, 'bin', 'agent-bridge-mcp.cjs') },
+  ];
+  const activation = inspectV2RuntimeActivation({ ...snapshot, storageDir: storage, components });
+  assert.equal(activation.ready, false);
+  assert.ok(activation.blockers.some(item => item.code === 'NATIVE_CLEANUP_LEASE_UNCONFIRMED' && item.threadId === threadId),
+    JSON.stringify(activation.blockers));
+  const shutdown = inspectShutdownPreflight({ ...snapshot, expectedVersion: cliPackageVersion, components: matchingVersions });
+  assert.equal(shutdown.ready, false);
+  assert.ok(shutdown.blockers.some(item => item.code === 'NATIVE_CLEANUP_LEASE_UNCONFIRMED' && item.threadId === threadId),
+    JSON.stringify(shutdown.blockers));
+  assert.equal(fs.existsSync(identity.tombstonePath), false, 'this regression removes the tombstone to isolate native lease blocking');
+  assert.equal(JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8')).state, 'active');
+  lock.dispose();
 });
 
 test('shutdown preflight identifies wait decision, pending wake, live terminal subtree, and unknown process identity', () => {
@@ -345,7 +511,7 @@ test('standalone preflight blocks unpublished helper channels, missing helper bi
   }
 });
 
-test('standalone preflight blocks the real MeshFileLock helper before owner publication', async () => {
+test('standalone preflight blocks the real MeshFileLock helper before owner publication', { skip: process.platform === 'win32' }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-preflight-real-helper-'));
   const storage = path.join(home, '.agent-mesh-bridge');
   fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });

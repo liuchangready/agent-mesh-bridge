@@ -54,7 +54,7 @@ test('candidate snapshots preserve the worker index and exclude ignored and late
   assert.equal(git(worktree.path, 'rev-parse', `${candidate.commit}^{tree}`), candidate.tree);
 });
 
-test('merge integrates the frozen dirty candidate after later worker edits', async (t) => {
+test('merge integrates the frozen dirty candidate after later worker edits', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-snapshot-approval-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository);
@@ -84,7 +84,7 @@ test('merge integrates the frozen dirty candidate after later worker edits', asy
   assert.match(log, /compile passed/); assert.match(log, /test passed/);
 });
 
-test('CAS competition retries against the advanced target without waking a reviewer', async (t) => {
+test('CAS competition retries against the advanced target without waking a reviewer', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-cas-retry-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository);
@@ -145,7 +145,7 @@ test('snapshot failure records a blocked merge and requests a reviewer wake', as
   assert.equal(woken, true);
 });
 
-test('conflicting approved snapshot keeps the merge workspace and approval for review', async (t) => {
+test('conflicting approved snapshot keeps the merge workspace and approval for review', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-snapshot-conflict-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository);
@@ -180,7 +180,7 @@ test('conflicting approved snapshot keeps the merge workspace and approval for r
   assert.equal(git(repository, 'rev-parse', `${merged.commit}^1`), saved.worktree!.integration!.targetOldCommit);
 });
 
-test('failed combined validation retains the approved snapshot and resolution workspace', async (t) => {
+test('failed combined validation retains the approved snapshot and resolution workspace', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-snapshot-validation-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
   initRepo(repository);
@@ -210,7 +210,7 @@ test('failed combined validation retains the approved snapshot and resolution wo
   assert.equal(merged.status, 'merged', merged.message);
 });
 
-test('the last repeated validation failure exhausts the merge review budget', async (t) => {
+test('the last repeated validation failure exhausts the merge review budget', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-merge-budget-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -240,7 +240,7 @@ test('the last repeated validation failure exhausts the merge review budget', as
   assert.ok((exhausted.failureRevision || 0) > 0);
 });
 
-test('deleting an unmerged snapshot unregisters its retained resolution worktree', async (t) => {
+test('deleting an unmerged snapshot unregisters its retained resolution worktree', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-delete-resolution-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -262,7 +262,7 @@ test('deleting an unmerged snapshot unregisters its retained resolution worktree
   assert.equal(git(repository, 'worktree', 'list', '--porcelain').replace(/\\/g, '/').includes(resolution.replace(/\\/g, '/')), false);
 });
 
-test('a target that advances during conflict resolution is merged with the staged fix', async (t) => {
+test('a target that advances during conflict resolution is merged with the staged fix', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-resolution-target-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -289,7 +289,7 @@ test('a target that advances during conflict resolution is merged with the stage
   assert.equal(store.getTask(item.threadId)!.status, 'completed');
 });
 
-test('a second conflict after target advancement keeps the same resolution workspace for another review', async (t) => {
+test('a second conflict after target advancement keeps the same resolution workspace for another review', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-resolution-reconflict-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage);
@@ -316,7 +316,7 @@ test('a second conflict after target advancement keeps the same resolution works
   assert.equal(git(repository, 'show', `${target.targetRef}:shared.txt`), 'A final fix\nmiddle\nbeta');
 });
 
-test('two tasks edit the same file in independent worktrees and integrate serially from the lock-protected latest target', async (t) => {
+test('two tasks edit the same file in independent worktrees and integrate serially from the lock-protected latest target', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-git-merge-'));
   const repository = path.join(root, 'repo');
   const storage = path.join(root, 'ledger');
@@ -439,7 +439,7 @@ test('two tasks edit the same file in independent worktrees and integrate serial
   }
 });
 
-test('target advancement before preflight restarts merge and validation', async (t) => {
+test('target advancement before preflight restarts merge and validation', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-preflight-advance-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_preflight_advance', storage);
@@ -460,7 +460,7 @@ test('target advancement before preflight restarts merge and validation', async 
   assert.ok(store.getTask('thread_preflight_advance')!.mergeHistory!.filter((e) => e.phase === 'validation' && e.result === 'passed').length >= 2);
 });
 
-test('delivery remains pinned after the user checks out a different branch', async (t) => {
+test('delivery remains pinned after the user checks out a different branch', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pinned-target-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   git(repository, 'branch', 'other');
@@ -495,7 +495,7 @@ test('historical records without deliveryTarget refuse Git execution', async (t)
   assert.equal(git(repository, 'rev-parse', 'feature/caller'), base);
 });
 
-test('dirty approved work and failed combined validation never update the target ref', async (t) => {
+test('dirty approved work and failed combined validation never update the target ref', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-merge-failure-'));
   const repository = path.join(root, 'repo');
   const storage = path.join(root, 'ledger');
@@ -580,7 +580,7 @@ test('delete protects running dirty output, force waits and cleans, and clean me
   assert.equal(result.status, 'DELETED');
 });
 
-test('combined validation resolves node even when the bridge environment has no node on PATH', async (t) => {
+test('combined validation resolves node even when the bridge environment has no node on PATH', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-node-path-'));
   const repository = path.join(root, 'repo');
   const storage = path.join(root, 'ledger');

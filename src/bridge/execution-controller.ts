@@ -942,13 +942,11 @@ export class ExecutionController {
         }
       }
       try {
-        // A merge run may be claimed as starting while the bounded OS-lock
-        // handshake runs, but it is never advertised as merging until the
-        // helper has confirmed acquisition.
+        // A merge run may be claimed as starting while native admission runs,
+        // but it is never advertised as merging until the native host confirms it.
         const deliveryTarget = thread.worktree?.deliveryTarget;
-        // The native host journal requires the pinned real target. Historical
-        // and unit fixtures without one stay on the legacy lock protocol; the
-        // MergeCoordinator still refuses Git writes without deliveryTarget.
+        // Windows has no helper fallback: without the fixed real target the
+        // run stays out of Git and fails closed.
         mergeRelease = await this.mergeLock.acquire(undefined, () => this.isDisposed, 2_000, true, Boolean(deliveryTarget), deliveryTarget ? {
           threadId, runId: finalRunId, operationId: finalOperationId, generation: finalGeneration, deliveryTarget,
         } : undefined);

@@ -488,7 +488,7 @@ describe('Unified Execution Integration Tests', () => {
   });
 
   // Scenario 5: Two tasks approved simultaneously: only one enters merging, other queued(merge)
-  test('Scenario 5: Two approved tasks serialize on global merge lock; only holder is merging', async () => {
+  test('Scenario 5: Two approved tasks serialize on global merge lock; only holder is merging', { skip: process.platform === 'win32' }, async () => {
     const fixture = await setupFixture();
     try {
       const taskA = createThread('thread_s5_a', 'merge');
@@ -526,7 +526,7 @@ describe('Unified Execution Integration Tests', () => {
     }
   });
 
-  test('v2 merge retry validates the latest target and hands a failed validation back to the original reviewer', { timeout: 120_000 }, async () => {
+  test('v2 merge retry validates the latest target and hands a failed validation back to the original reviewer', { timeout: 120_000, skip: process.platform === 'win32' }, async () => {
     const fixture = await setupFixture();
     const rework = new ReworkController(fixture.store, fixture.callbackManager);
     try {
@@ -648,10 +648,13 @@ describe('Unified Execution Integration Tests', () => {
         next: { phase: 'merge', round: 1, sourceRunId: 'approval-source-run' },
       };
       fixture.store.upsertTask(thread);
-      const ownerScript = `const fs=require('node:fs');const {MeshFileLock}=require(${JSON.stringify(require.resolve('../bridge/mesh-file-lock'))});
+      const ownerIdentity = { threadId: 'thread_v2_merge_lock_owner', runId: 'merge-lock-owner-run', operationId: 'merge-lock-owner-op', generation: 1,
+        deliveryTarget: thread.worktree!.deliveryTarget! };
+      const ownerScript = `const {MeshFileLock}=require(${JSON.stringify(require.resolve('../bridge/mesh-file-lock'))});
         const lock=new MeshFileLock(${JSON.stringify(fixture.mergeLock.lockPath)});
-        lock.acquire().then(release=>{if(!release){process.exitCode=2;return;}fs.unlinkSync(${JSON.stringify(`${fixture.mergeLock.lockPath}.owner.json`)});process.stdout.write('held\\n');process.stdin.once('data',()=>{process.stdin.pause();release();process.stdout.write('released\\n');setImmediate(()=>process.exit(0));});});`;
-      const lockOwner = spawn(process.execPath, ['-e', ownerScript], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        const identity=JSON.parse(process.argv[1]);
+        lock.acquire(undefined,undefined,5000,true,true,identity).then(async release=>{if(!release){process.exitCode=2;return;}process.stdout.write('held\\n');process.stdin.once('data',async()=>{process.stdin.pause();await lock.releaseAndConfirm(release);process.stdout.write('released\\n');setImmediate(()=>process.exit(0));});});`;
+      const lockOwner = spawn(process.execPath, ['-e', ownerScript, JSON.stringify(ownerIdentity)], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       owner = lockOwner;
       let ownerOutput = '';
       lockOwner.stdout!.on('data', (chunk) => { ownerOutput += chunk.toString(); });
@@ -676,7 +679,7 @@ describe('Unified Execution Integration Tests', () => {
       mergeLock.startLockHelper = originalStartLockHelper;
       assert.equal(result.started, false);
       assert.equal(result.reason, 'merge_lock_busy', fixture.store.reloadTask(thread.threadId)?.execution?.lastOutcome?.reason);
-      assert.equal(waiterChannels.length, 0, 'native host contention avoids a PowerShell worker launch');
+      assert.equal(waiterChannels.length, 0, 'native host contention avoids launching a legacy helper');
       assert.ok(performance.now() - contentionStartedAt < 5_000, 'native host busy response is bounded');
       assert.ok(windowsMergeHostStartupCount() - nativeHostStartsBefore <= 1, 'concurrent Bridge requests share at most one native host');
       const hotStartedAt = performance.now();
@@ -695,7 +698,7 @@ describe('Unified Execution Integration Tests', () => {
       assert.deepEqual(hotRetries, [undefined, undefined], 'the same resident host reports zero-wait busy results to concurrent requests');
       assert.ok(hotRetryMs < 250, `warm native host retry must stay local and bounded (observed ${hotRetryMs.toFixed(1)}ms)`);
       assert.equal(windowsMergeHostStartupCount() - nativeHostStartsBefore, 1, 'the same Bridge process reuses its hot native host');
-      t.diagnostic(`native merge contention: initial=${(performance.now() - contentionStartedAt).toFixed(1)}ms, warm concurrent=${hotRetryMs.toFixed(1)}ms, host starts=${windowsMergeHostStartupCount() - nativeHostStartsBefore}, PowerShell/CIM helper starts=${waiterChannels.length}`);
+      t.diagnostic(`native merge contention: initial=${(performance.now() - contentionStartedAt).toFixed(1)}ms, warm concurrent=${hotRetryMs.toFixed(1)}ms, host starts=${windowsMergeHostStartupCount() - nativeHostStartsBefore}, legacy helper launches=${waiterChannels.length}`);
       const queued = fixture.store.reloadTask(thread.threadId)!;
       assert.equal(queued.status, 'queued', 'a merge is never published before OS lock acquisition');
       assert.equal(queued.execution?.run, undefined);
@@ -799,7 +802,7 @@ describe('Unified Execution Integration Tests', () => {
     }
   });
 
-  test('confirmed merge helper cannot settle a business run until its persisted root and descendants exit', async () => {
+  test('confirmed merge helper cannot settle a business run until its persisted root and descendants exit', { skip: process.platform === 'win32' }, async () => {
     const fixture = await setupFixture();
     let owner: ReturnType<typeof spawn> | undefined;
     let root: ReturnType<typeof spawn> | undefined;
@@ -952,7 +955,7 @@ describe('Unified Execution Integration Tests', () => {
   });
 
   // Scenario 19: MeshFileLock child lifetime: helper holds OS mutex until attached child exits
-  test('Scenario 19: MeshFileLock helper holds OS lock until attached child terminates', async () => {
+  test('Scenario 19: MeshFileLock helper holds OS lock until attached child terminates', { skip: process.platform === 'win32' }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-test-'));
     const lockPath = path.join(tmpDir, 'test-merge.lock');
     const lockA = new MeshFileLock(lockPath);

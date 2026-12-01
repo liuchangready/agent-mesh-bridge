@@ -359,7 +359,13 @@ describe('MCPServer Protocol Tests', () => {
         'the validation command starts only after both v2 run binding and merge lock helper acknowledgement');
       recordProcessEvent('merge_helper_active');
       const competingMergeLock = new MeshFileLock(meshMergeLockPath(tempDir));
-      const stolenMergeLock = await competingMergeLock.acquire(undefined, undefined, 10_000, true);
+      const mergeTask = taskStore.reloadTask(threadId)!;
+      const mergeIdentity = mergeRun?.mergeLockHelper?.native?.identity;
+      assert.ok(mergeIdentity, 'merge run persists its exact native host identity');
+      const stolenMergeLock = await competingMergeLock.acquire(undefined, undefined, 10_000, true, true, {
+        ...mergeIdentity,
+        deliveryTarget: mergeTask.worktree!.deliveryTarget!,
+      });
       assert.equal(stolenMergeLock, undefined, 'the global merge lock remains unavailable while the real Git hook child is alive');
       competingMergeLock.dispose();
       fs.writeFileSync(mergeReleaseMarker, 'release', 'utf8');
@@ -378,11 +384,7 @@ describe('MCPServer Protocol Tests', () => {
       const secondDeveloperIndex = processEvents.findIndex((event) => event.event === 'developer_runner_start' && event.detail === 'round=2');
       assert.ok(reworkIndex >= 0 && reworkIndex < reworkExitAckIndex && reworkExitAckIndex < secondDeveloperIndex,
         `rework was not consumed after confirmed child close/exit callback: ${JSON.stringify(processEvents)}`);
-      const mergeLock = new MeshFileLock(meshMergeLockPath(tempDir));
-      const release = await mergeLock.acquire(undefined, undefined, 10_000);
-      assert.ok(release, 'global merge lock helper acknowledged release');
-      release();
-      mergeLock.dispose();
+      assert.equal(completed.status, 'completed', 'the MCP flow reaches terminal status only after native merge release is confirmed');
     } finally {
       clearInterval(residentScan);
       try { fs.writeFileSync(mergeReleaseMarker, 'failure cleanup release', 'utf8'); } catch {}
