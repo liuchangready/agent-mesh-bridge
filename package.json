@@ -111,6 +111,11 @@
         "icon": "$(play)"
       },
       {
+        "command": "agent-mesh-bridge.retryFailedRound",
+        "title": "Retry Failed Task / 重试失败任务",
+        "icon": "$(refresh)"
+      },
+      {
         "command": "agent-mesh-bridge.pauseTask",
         "title": "Pause Task / 暂停任务",
         "icon": "$(debug-pause)"
@@ -229,6 +234,11 @@
         {
           "command": "agent-mesh-bridge.resumeTask",
           "when": "viewItem != historical_task && (viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != failed_bootstrap && viewItem != wait_decision))",
+          "group": "1_actions"
+        },
+        {
+          "command": "agent-mesh-bridge.retryFailedRound",
+          "when": "(view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && (viewItem == failed_bootstrap || viewItem == failed_execution || viewItem == failed_review || viewItem == failed_merge)",
           "group": "1_actions"
         },
         {

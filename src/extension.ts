@@ -1209,20 +1209,22 @@ export function activate(context: vscode.ExtensionContext) {
 
         if (!threadId) {
           const input = await vscode.window.showInputBox({
-            prompt: '输入要重试失败轮次的 Thread ID:',
+            prompt: '输入要重试的失败任务 Thread ID:',
           });
           if (!input) return;
           threadId = input.trim();
         }
 
         try {
-          const retried = await reworkController.retryTask(threadId);
-          vscode.window.showInformationMessage(
-            `已请求重新执行任务 ${threadId} 第 ${retried.execution?.round ?? retried.currentRound} 轮。`,
-          );
+          const task = taskStore.reloadTask(threadId);
+          if (task?.status !== 'failed') {
+            throw new Error(task ? `任务 ${threadId} 当前状态为 ${task.status}。` : `未找到任务 ${threadId}。`);
+          }
+          await reworkController.retryTask(threadId);
+          vscode.window.showInformationMessage(`已提交任务 ${threadId} 的重试请求。`);
           TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
         } catch (e: any) {
-          vscode.window.showErrorMessage(`重试失败轮次失败: ${e.message}`);
+          vscode.window.showErrorMessage(`无法重试任务: ${e.message}`);
         }
       },
     ),

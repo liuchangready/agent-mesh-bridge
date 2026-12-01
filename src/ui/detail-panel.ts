@@ -23,7 +23,7 @@ import {
 import { aggregateThreadTokenUsage, formatTokenCount } from '../bridge/token-usage-collector';
 import { nativeCompactionCapability } from '../bridge/native-session-compactor';
 import { renderWorktreeDetails } from './worktree-details';
-import { renderStashRecoveryAction } from './detail-actions';
+import { renderFailedTaskRetryAction, renderStashRecoveryAction } from './detail-actions';
 
 export class TaskDetailPanel {
   public static currentPanel: TaskDetailPanel | undefined;
@@ -109,7 +109,7 @@ export class TaskDetailPanel {
             this.update();
             break;
           case 'retryFailedRound':
-            await this.handleRetryFailedRound();
+            await vscode.commands.executeCommand('agent-mesh-bridge.retryFailedRound', this.currentThreadId);
             break;
           case 'wakeUpCaller':
             await vscode.commands.executeCommand(
@@ -300,18 +300,6 @@ export class TaskDetailPanel {
     }
   }
 
-  private async handleRetryFailedRound() {
-    try {
-      const retried = await this.reworkController.retryTask(this.currentThreadId);
-      vscode.window.showInformationMessage(
-        `正在重新执行任务 ${this.currentThreadId} 第 ${retried.execution?.round ?? retried.currentRound} 轮（保留原反馈与指令）...`,
-      );
-      this.update();
-    } catch (err: any) {
-      vscode.window.showErrorMessage(`重试失败轮次出错: ${err.message}`);
-    }
-  }
-
   public update() {
     const thread = this.taskStore.getTask(this.currentThreadId);
     if (!thread) {
@@ -464,6 +452,8 @@ export class TaskDetailPanel {
     };
 
     const historical = thread.reviewFlow !== 'dedicated';
+    const mergeFailed = thread.status === 'failed' && thread.failure?.stage === 'merge';
+    const retryFailed = renderFailedTaskRetryAction(thread);
     const safeMrUrl =
       thread.mergeRequest?.url && /^https?:\/\//i.test(thread.mergeRequest.url)
         ? thread.mergeRequest.url
@@ -1182,10 +1172,10 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
       : ''
   }
 
-  ${(!historical && thread.status === 'failed' && thread.failure?.stage === 'merge') ? `<div class="action-bar"><button onclick="retryMerge()">重试合并</button><button onclick="deleteTask()">删除任务</button></div>` : ''}
+  ${!historical && mergeFailed ? `<div class="action-bar">${retryFailed}<button onclick="deleteTask()">删除任务</button></div>` : ''}
   ${renderStashRecoveryAction(thread, historical)}
   <div class="action-bar" ${(historical || thread.status === 'failed' && thread.failure?.stage === 'merge') ? 'style="display:none"' : ''}>
-    ${thread.status === 'failed' && thread.failure?.stage === 'execution' ? `<button class="retry-btn" style="background: #dc2626; color: white;" onclick="retryFailedRound()">🔄 重试失败轮次 (Retry Failed)</button>` : ''}
+    ${mergeFailed ? '' : retryFailed}
     ${thread.status === 'failed' && thread.failure?.stage === 'review' ? `<button class="notify-btn" onclick="wakeUpCaller()">🔁 重新检视下发者</button>` : ''}
     ${(['running', 'queued', 'merging', 'wait_decision'].includes(thread.status) || !!thread.execution?.run || !!thread.execution?.next || !!thread.execution?.queue || (thread.status === 'reviewing' && thread.worktree?.mergePending && ['blocked', 'conflict', 'validation_failed'].includes(thread.worktree.integration?.phase || ''))) ? `<button style="background:#ea580c;color:white;" onclick="pauseTask()">⏸ 暂停任务 (Pause)</button>` : ''}
     ${thread.status === 'paused' ? `<button class="resume-btn" onclick="resumeTask()">▶ 恢复执行 (Resume)</button>` : ''}

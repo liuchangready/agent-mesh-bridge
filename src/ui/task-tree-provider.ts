@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread, describeModelRouting, getModelRouting, findInFlightRound } from '../bridge/types';
 import { formatTaskTreeStatus } from './task-status-formatter';
+import { canRetryFailedTask } from './detail-actions';
 import { aggregateThreadTokenUsage, formatTokenCount } from '../bridge/token-usage-collector';
 import { groupWorkspaceTasks } from '../bridge/workspace';
 
@@ -189,7 +190,8 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
     item.id = thread.threadId;
     item.description = description;
     item.iconPath = new vscode.ThemeIcon(iconName);
-    item.contextValue = thread.reviewFlow !== 'dedicated' ? 'historical_task' :
+    item.contextValue = thread.reviewFlow !== 'dedicated' || (thread.status === 'failed' && !canRetryFailedTask(thread))
+      ? 'historical_task' :
       thread.status === 'failed' && thread.failure?.stage === 'merge'
         ? 'failed_merge'
         : thread.status === 'wait_decision'
