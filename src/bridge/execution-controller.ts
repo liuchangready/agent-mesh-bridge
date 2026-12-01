@@ -106,6 +106,7 @@ function mergeQueueTime(task: DelegationThread): number {
 export interface ExecutionControllerOptions {
   storageDir?: string;
   admissionEnabled?: boolean;
+  pendingMergeRecovery?: (threadId: string, phase: ExecutionPhase) => boolean;
   ownsRuns?: boolean;
   defaultBudgetLimitMs?: number;
   streamSyncIntervalMs?: number;
@@ -126,6 +127,7 @@ export class ExecutionController {
   private readonly storageDir: string;
   private readonly defaultBudgetLimitMs: number;
   private readonly admissionEnabled: boolean;
+  private readonly pendingMergeRecovery?: ExecutionControllerOptions['pendingMergeRecovery'];
   public readonly ownsRuns: boolean;
   private readonly checkpointIntervalMs: number;
   private readonly retryBackoffsMs: number[];
@@ -156,6 +158,7 @@ export class ExecutionController {
     this.storageDir = options?.storageDir || path.dirname(taskStore.getStoragePath());
     this.defaultBudgetLimitMs = options?.defaultBudgetLimitMs ?? DEFAULT_EXECUTION_BUDGET_MS;
     this.admissionEnabled = options?.admissionEnabled !== false;
+    this.pendingMergeRecovery = options?.pendingMergeRecovery;
     this.ownsRuns = options?.ownsRuns !== false;
     this.checkpointIntervalMs = options?.streamSyncIntervalMs ?? 5_000;
     this.retryBackoffsMs = options?.retryBackoffsMs ?? AUTO_RETRY_BACKOFFS_MS;
@@ -654,6 +657,7 @@ export class ExecutionController {
     const role: 'developer' | 'reviewer' = phase === 'develop' ? 'developer' : 'reviewer';
 
     if (options?.onMergeAdmission && phase !== 'merge') return { started: false, reason: 'candidate_changed' };
+    if (this.pendingMergeRecovery?.(threadId, phase)) return { started: false, reason: 'merge_recovery_pending' };
     const blocker = this.v2StartBlocker(thread, phase);
     if (blocker) return { started: false, reason: blocker };
 
@@ -1062,13 +1066,11 @@ export class ExecutionController {
         }
       }
       try {
-        // A merge run may be claimed as starting while the bounded OS-lock
-        // handshake runs, but it is never advertised as merging until the
-        // helper has confirmed acquisition.
+        // A merge run may be claimed as starting while native admission runs,
+        // but it is never advertised as merging until the native host confirms it.
         const deliveryTarget = thread.worktree?.deliveryTarget;
-        // The native host journal requires the pinned real target. Historical
-        // and unit fixtures without one stay on the legacy lock protocol; the
-        // MergeCoordinator still refuses Git writes without deliveryTarget.
+        // Windows has no helper fallback: without the fixed real target the
+        // run stays out of Git and fails closed.
         mergeRelease = await this.mergeLock.acquire(undefined, () => this.isDisposed, 2_000, true, Boolean(deliveryTarget), deliveryTarget ? {
           threadId, runId: finalRunId, operationId: finalOperationId, generation: finalGeneration, deliveryTarget,
         } : undefined);
@@ -3652,7 +3654,8 @@ export class ExecutionController {
       // Skip a task that changed or was blocked on its own prerequisites.
       // Once global-lock admission was attempted, wait for a release or next scan.
       if (attempted || result.started || result.reason === 'merge_lock_busy' ||
-          result.reason === 'merge_lock_error' || result.reason === 'merge_lock_unconfirmed') break;
+          result.reason === 'merge_lock_error' || result.reason === 'merge_lock_unconfirmed' ||
+          result.reason === 'merge_recovery_pending') break;
       if (result.reason === 'run_busy') {
         const current = this.taskStore.getTask(candidate.threadId)?.execution;
         const run = current?.run;

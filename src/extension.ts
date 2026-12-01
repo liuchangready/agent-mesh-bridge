@@ -11,7 +11,7 @@ import { AgentDetector } from './bridge/agent-detector';
 import { ActiveAgentResolver, applyConfiguredAgentDefault } from './bridge/active-agent-resolver';
 import { AutonomousRunner } from './bridge/autonomous-runner';
 import { CallbackManager } from './bridge/callback-manager';
-import { inspectV2RuntimeActivation, prepareRuntimePreflightSnapshot } from './bridge/shutdown-preflight';
+import { createMergeRecoveryCheck, inspectV2RuntimeActivation, prepareRuntimePreflightSnapshot } from './bridge/shutdown-preflight';
 import { ReworkController } from './bridge/rework-controller';
 import { ExecutionController } from './bridge/execution-controller';
 import { ConfigSyncService } from './config/config-sync';
@@ -427,7 +427,10 @@ export function activate(context: vscode.ExtensionContext) {
     callbackManager,
     reworkController.getMergeCoordinator(),
     executionRegistry,
-    { admissionEnabled: runtimeAdmission.ready },
+    {
+      admissionEnabled: runtimeAdmission.ready,
+      pendingMergeRecovery: createMergeRecoveryCheck(storageDir, runtimeAdmission.mergeBlockers),
+    },
   );
   context.subscriptions.push({ dispose: () => executionController.dispose() });
   const taskControl = new TaskControlService(taskStore, runner);

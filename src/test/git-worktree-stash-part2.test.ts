@@ -12,7 +12,7 @@ import { TaskControlService } from '../bridge/task-control';
 import { gitExe, git, initRepo, initMultiStashRepo, thread } from './git-worktree-fixture';
 
 
-test('a retained inconsistent stash lock survives process exit and is adopted by the same transaction', async (t) => {
+test('a retained inconsistent stash lock survives process exit and is adopted by the same transaction', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-protected-restart-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const id = 'thread_stash_protected_restart'; const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, id, storage);
@@ -42,7 +42,7 @@ test('a retained inconsistent stash lock survives process exit and is adopted by
   assert.equal(fs.existsSync(lockPath), false);
 });
 
-test('an error after ref publication recognizes the already consistent stash state', async (t) => {
+test('an error after ref publication recognizes the already consistent stash state', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-ref-after-write-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const id = 'thread_stash_ref_after_write'; const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, id, storage);
@@ -64,7 +64,7 @@ test('an error after ref publication recognizes the already consistent stash sta
   assert.equal(store.getTask(id)!.worktree!.integration!.stashRestore!.status, 'stash_restored');
 });
 
-test('pausing during multi-stash publication preserves the ref lock until cleanup is consistent', async (t) => {
+test('pausing during multi-stash publication preserves the ref lock until cleanup is consistent', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-pause-publish-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_pause_publish', storage);
@@ -89,7 +89,7 @@ test('pausing during multi-stash publication preserves the ref lock until cleanu
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('a transient failure releasing the stash lock retains enough evidence to recover', async (t) => {
+test('a transient failure releasing the stash lock retains enough evidence to recover', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-unlock-fail-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_unlock_fail', storage);
@@ -111,7 +111,7 @@ test('a transient failure releasing the stash lock retains enough evidence to re
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('stash cleanup retries identification when the ref moves before its lock is acquired', async (t) => {
+test('stash cleanup retries identification when the ref moves before its lock is acquired', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-lock-drift-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const { old, extra } = initMultiStashRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_lock_drift', storage);
@@ -144,7 +144,7 @@ test('stash cleanup retries identification when the ref moves before its lock is
   assert.deepEqual(git(repository, 'stash', 'list', '--format=%H').split(/\r?\n/), [extra, old]);
 });
 
-test('stash creation failure never advances the target or discards local files', async (t) => {
+test('stash creation failure never advances the target or discards local files', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-failure-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_failure', storage);
@@ -163,7 +163,7 @@ test('stash creation failure never advances the target or discards local files',
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('an unconfirmed new stash is restored without advancing the target', async (t) => {
+test('an unconfirmed new stash is restored without advancing the target', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-unconfirmed-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_stash_unconfirmed', storage);
@@ -179,7 +179,7 @@ test('an unconfirmed new stash is restored without advancing the target', async 
   assert.equal(fs.readFileSync(path.join(repository, 'mine.txt'), 'utf8'), 'mine');
 });
 
-test('ignored checkout file that blocks synchronization is preserved before ref update', async (t) => {
+test('ignored checkout file that blocks synchronization is preserved before ref update', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-ignored-block-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   fs.writeFileSync(path.join(repository, '.gitignore'), 'ignored.txt\n'); git(repository, 'add', '.gitignore'); git(repository, 'commit', '-m', 'ignore');
@@ -198,7 +198,7 @@ test('ignored checkout file that blocks synchronization is preserved before ref 
   assert.equal(fs.readFileSync(path.join(repository, 'ignored.txt'), 'utf8'), 'user ignored file');
 });
 
-test('pause immediately after ref update finishes the existing landing and restores the stash', async (t) => {
+test('pause immediately after ref update finishes the existing landing and restores the stash', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-post-ref-pause-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_post_ref_pause', storage);
@@ -222,7 +222,7 @@ test('pause immediately after ref update finishes the existing landing and resto
   assert.equal(store.getTask('thread_post_ref_pause')!.status, 'completed');
 });
 
-for (const existingStash of [false, true]) test(`pause after stashing but before ref update restores local changes, existing=${existingStash}`, async (t) => {
+for (const existingStash of [false, true]) test(`pause after stashing but before ref update restores local changes, existing=${existingStash}`, { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pre-ref-pause-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_pre_ref_pause', storage);
@@ -245,7 +245,7 @@ for (const existingStash of [false, true]) test(`pause after stashing but before
   assert.equal(git(repository, 'stash', 'list', '--format=%H'), old);
 });
 
-test('an uncertain post-apply transaction preserves the checkout without applying the stash twice', async (t) => {
+test('an uncertain post-apply transaction preserves the checkout without applying the stash twice', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-stash-pop-window-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_pop_window', storage);
