@@ -20,7 +20,6 @@ import { CancellationRegistry } from '../bridge/cancellation-registry';
 import { TaskControlService } from '../bridge/task-control';
 import { ReworkController } from '../bridge/rework-controller';
 import { DelegationThread } from '../bridge/types';
-import { TaskRoleLock } from '../bridge/task-role-lock';
 import { MeshFileLock } from '../bridge/merge-coordinator';
 import { inspectShutdownPreflight, loadShutdownPreflightSnapshot } from '../bridge/shutdown-preflight';
 import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
@@ -955,20 +954,6 @@ describe('TaskControlService - pause/delete reasons', () => {
     assert.strictEqual(result.nativeSessions, undefined);
     const record = fs.readFileSync(path.join(tempDir, 'deleted_tasks.log'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line)).filter((entry) => entry.threadId === 'thread_control_1').slice(-1)[0];
     assert.strictEqual(record.reason, 'cleanup failed on purpose');
-  });
-
-  test('deleting a task stops and waits for its live reviewer child before removing it', async () => {
-    const thread = makeThread({ status: 'reviewing', rounds: [{ round: 1, type: 'initial', prompt: 'p', output: 'o', durationMs: 1, status: 'completed', timestamp: new Date().toISOString() }] });
-    taskStore.upsertTask(thread);
-    const roles = new TaskRoleLock(tempDir); const lease = roles.tryAcquire(thread.threadId, 'reviewer'); assert.ok(lease);
-    const reviewer = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
-    roles.attachChild(lease, reviewer.pid);
-    const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir);
-    const deleting = control.deleteTask(thread.threadId, 'remove reviewed task', 'user', true);
-    await new Promise<void>((resolve) => reviewer.once('exit', () => resolve()));
-    const result = await deleting;
-    assert.equal(result.status, 'DELETED');
-    assert.equal(taskStore.getTask(thread.threadId), undefined);
   });
 
   test('forced deletion retains the ledger until the registered developer process exits', async () => {

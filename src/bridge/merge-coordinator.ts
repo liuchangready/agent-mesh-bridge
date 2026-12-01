@@ -7,7 +7,6 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawn } from 'child_process';
-import { TaskRoleLock } from './task-role-lock';
 import { TaskStore } from './task-store';
 import { DelegationThread, isMergeReview } from './types';
 import { gitOutput, gitExecutable } from './git-worktree';
@@ -422,31 +421,12 @@ export class MergeCoordinator {
     const interruptionCount = thread.interruptions?.length || 0;
     const stillCurrent = () => this.isMergeStillAllowed(threadId, sourceCommit) &&
       (this.store.getTask(threadId)?.interruptions?.length || 0) === interruptionCount;
-    // A v2 caller holds the unique durable run through this merge. Reviewer
-    // exit was already proven before the merge run was admitted, so do not
-    // consult or create a legacy task-role lease on this production path.
-    if (!externalLease) await this.waitForReviewerExit(thread, stillCurrent);
-    if (!stillCurrent()) return { status: 'stale', message: 'Task was paused or deleted before integration started.' };
-    const mergeRole = externalLease ? undefined : new TaskRoleLock(this.storageDir);
-    let roleLease = mergeRole?.tryAcquire(threadId, 'reviewer', thread.reviewFlow === 'dedicated' ? thread.reviewerSessionId : undefined) || null;
-    while (mergeRole && !roleLease && stillCurrent()) {
-      await sleep(250);
-      if (stillCurrent()) roleLease = mergeRole.tryAcquire(threadId, 'reviewer', thread.reviewFlow === 'dedicated' ? thread.reviewerSessionId : undefined);
-    }
-    if (mergeRole && !roleLease) return { status: 'stale', message: 'Task was paused or deleted while waiting for its role.' };
-    if (!stillCurrent()) { if (roleLease) mergeRole?.release(roleLease); return { status: 'stale', message: 'Task was paused before acquiring its role.' }; }
-    let release: (() => void) | undefined;
-    if (externalLease) {
-      release = () => {};
-    } else {
-      try { release = await this.lock.acquire(undefined, () => !this.isMergeStillAllowed(threadId, sourceCommit)); }
-      catch (error) { if (roleLease) mergeRole?.release(roleLease); throw error; }
-    }
-    if (!release) { if (roleLease) mergeRole?.release(roleLease); return { status: 'stale', message: 'Task was paused or deleted while waiting for local integration.' }; }
+    const release = externalLease ? undefined : await this.lock.acquire(undefined, () => !stillCurrent());
+    if (!externalLease && !release) return { status: 'stale', message: 'Task was paused or deleted while waiting for local integration.' };
     let startedTargetCommit = '';
     try {
       // This is intentionally the first target read in the critical section.
-      if (!this.isMergeStillAllowed(threadId, sourceCommit)) return { status: 'stale', message: 'Task was paused or deleted before integration started.' };
+      if (!stillCurrent()) return { status: 'stale', message: 'Task was paused or deleted before integration started.' };
       {
         const latest = structuredClone(this.store.getTask(threadId)!);
         const number = (latest.mergeHistory?.length || 0) + 1;
@@ -854,7 +834,7 @@ export class MergeCoordinator {
           this.store.upsertTask(updated);
         }
       } catch (error) { console.error(`[MergeCoordinator] Could not record cancellation for ${threadId}:`, error); }
-      this.attemptLogs.delete(threadId); release(); if (roleLease) mergeRole?.release(roleLease);
+      this.attemptLogs.delete(threadId); release?.();
     }
   }
 
@@ -1407,17 +1387,6 @@ export class MergeCoordinator {
         if (latest?.status === 'reviewing' && latest.worktree?.integration?.phase === 'blocked') this.requestReview?.(latest);
       }, 0);
       timer.unref();
-    }
-  }
-
-  private async waitForReviewerExit(thread: DelegationThread, stillCurrent: () => boolean): Promise<void> {
-    const roles = new TaskRoleLock(this.storageDir);
-    while (true) {
-      if (!stillCurrent()) return;
-      const owner = roles.getOwner(thread.threadId);
-      if (!owner || owner.role !== 'reviewer') return;
-      try { process.kill(owner.childPid || owner.pid, 0); } catch { return; }
-      await sleep(250);
     }
   }
 

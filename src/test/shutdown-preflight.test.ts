@@ -379,16 +379,16 @@ test('shutdown preflight reports old pending wake, bootstrap credential, and Bri
     fs.writeFileSync(path.join(pending, 'review.json'), '{}');
     fs.mkdirSync(path.join(storage, 'bootstrap'));
     fs.writeFileSync(path.join(storage, 'bootstrap', 'thread.json'), '{}');
-    fs.mkdirSync(path.join(storage, 'roles'));
-    fs.writeFileSync(path.join(storage, 'roles', 'thread.json'), JSON.stringify({ pid: 23 }));
+    fs.mkdirSync(path.join(storage, 'native-sessions'));
+    fs.writeFileSync(path.join(storage, 'native-sessions', 'session.json'), JSON.stringify({ pid: 23 }));
     const report = inspectShutdownPreflight({
       ...loadShutdownPreflightSnapshot(storage), expectedVersion: '1.2.36', components: matchingVersions,
       probe: () => 'unknown',
     });
     assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('wakes/caller/pending/review.json')));
     assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('bootstrap/thread.json')));
-    assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('roles/thread.json')));
-    assert.ok(report.blockers.some((item) => item.code === 'PROCESS_IDENTITY_UNVERIFIED' && item.evidence.includes('roles/thread.json')));
+    assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('native-sessions/session.json')));
+    assert.ok(report.blockers.some((item) => item.code === 'PROCESS_IDENTITY_UNVERIFIED' && item.evidence.includes('native-sessions/session.json')));
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
@@ -814,10 +814,7 @@ test('runtime activation admits valid v2 recovery but requires exact component p
     const v2Task = { threadId: 'v2-daily-recovery', status: 'running', execution: { version: 2, run: {
       id: 'run-survives-v2-restart', owner: { pid: process.pid, birthId: getProcessBirthId(process.pid) }, state: 'active', step: 'develop',
     }, next: { phase: 'review', round: 1, sourceRunId: 'run-survives-v2-restart' } }, rounds: [], summary: {} } as any;
-    const v2RoleSource = 'roles/v2-daily-recovery.json';
-    const valid = inspectV2RuntimeActivation({ tasks: [v2Task], owners: [
-      { pid: process.pid, birthId: getProcessBirthId(process.pid), threadId: v2Task.threadId, source: v2RoleSource },
-    ], readErrors: [], pendingCoordination: [v2RoleSource],
+    const valid = inspectV2RuntimeActivation({ tasks: [v2Task], owners: [], readErrors: [], pendingCoordination: [],
       pendingMergeTransactions: [{ threadId: v2Task.threadId, path: 'merge-transactions/v2-daily-recovery.json', phase: 'stash_created' }],
       storageDir: storage, components });
     assert.equal(valid.ready, true, JSON.stringify(valid.blockers));

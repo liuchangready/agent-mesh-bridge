@@ -387,28 +387,26 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
       } catch (error: any) { readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
     }
   }
-  // Role/session leases must be drained, but are never used as new-version
-  // admission. Unknown schemas fail closed instead of being silently ignored.
-  for (const directory of ['roles', 'native-sessions']) {
-    const root = path.join(storageDir, directory);
-    let names: string[] = [];
-    try { names = fs.readdirSync(root).filter((name) => directory === 'native-sessions' || name.endsWith('.json') || name.endsWith('.lock')); }
-    catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`${directory}/: ${error?.message || error}`); }
-    for (const name of names) {
-      const file = path.join(root, name);
-      try {
-        const item = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (item && typeof item === 'object') owners.push({
-          pid: Number.isSafeInteger(item.pid) ? item.pid : undefined,
-          birthId: typeof item.birthId === 'string' ? item.birthId : undefined,
-          childPid: Number.isSafeInteger(item.childPid) ? item.childPid : undefined,
-          childBirthId: typeof item.childBirthId === 'string' ? item.childBirthId : undefined,
-          threadId: typeof item.threadId === 'string' ? item.threadId : undefined,
-          source: path.relative(storageDir, file).replace(/\\/g, '/'),
-        });
-        pendingCoordination.push(path.relative(storageDir, file).replace(/\\/g, '/'));
-      } catch (error: any) { readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
-    }
+  // Existing native session leases are read as shutdown evidence.
+  const directory = 'native-sessions';
+  const root = path.join(storageDir, directory);
+  let names: string[] = [];
+  try { names = fs.readdirSync(root); }
+  catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`${directory}/: ${error?.message || error}`); }
+  for (const name of names) {
+    const file = path.join(root, name);
+    try {
+      const item = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (item && typeof item === 'object') owners.push({
+        pid: Number.isSafeInteger(item.pid) ? item.pid : undefined,
+        birthId: typeof item.birthId === 'string' ? item.birthId : undefined,
+        childPid: Number.isSafeInteger(item.childPid) ? item.childPid : undefined,
+        childBirthId: typeof item.childBirthId === 'string' ? item.childBirthId : undefined,
+        threadId: typeof item.threadId === 'string' ? item.threadId : undefined,
+        source: path.relative(storageDir, file).replace(/\\/g, '/'),
+      });
+      pendingCoordination.push(path.relative(storageDir, file).replace(/\\/g, '/'));
+    } catch (error: any) { readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
   }
   let emptyLedgerNeedsInitialization = false;
   if (missingLedger.length) {
@@ -748,7 +746,7 @@ export function inspectV2RuntimeActivation(input: {
     const matches = (pid?: number, birthId?: string) => !pid || identities.some((identity) => identity.pid === pid &&
       !!birthId && identity.birthId === birthId);
     const source = owner.source || '';
-    const leaseOwner = /^(roles|native-sessions|executions|leases)\//.test(source) && !!owner.pid && !!owner.birthId && matches(owner.pid, owner.birthId) &&
+    const leaseOwner = /^(native-sessions|executions|leases)\//.test(source) && !!owner.pid && !!owner.birthId && matches(owner.pid, owner.birthId) &&
       (!owner.childPid || !!owner.childBirthId && matches(owner.childPid, owner.childBirthId));
     const helper = run.mergeLockHelper;
     const exactChannel = !!helper && !!owner.mergeToken && !!owner.helperChannelPath &&
@@ -767,11 +765,6 @@ export function inspectV2RuntimeActivation(input: {
     if (v2BootstrapPaths.has(absolute)) continue;
     const normalized = coordination.replace(/\\/g, '/');
     if (protectedV2OwnerSources.has(normalized)) continue;
-    const roleMatch = normalized.match(/^roles\/([^/]+)\.(?:json|lock)$/);
-    if (roleMatch) {
-      const threadId = path.basename(roleMatch[1], path.extname(roleMatch[1]));
-      if (protectedV2OwnerSources.has(`roles/${safeThreadName(threadId)}.json`) || protectedV2OwnerSources.has(`roles/${safeThreadName(threadId)}.lock`)) continue;
-    }
     blockers.push({ code: 'LEGACY_COORDINATION_REMAINS', evidence: `${coordination} must be consumed or safely dispositioned before v2 activation.` });
   }
   const inspectRuntimeIdentity = (pid: number | undefined, birthId: string | undefined, label: string, threadId: string) => {

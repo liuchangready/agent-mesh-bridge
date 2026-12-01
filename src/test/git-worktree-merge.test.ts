@@ -6,7 +6,6 @@ import * as path from 'path';
 import { resolveGitRepository, createTaskWorktree, commitTaskChanges, gitOutput, removeTaskWorktree, snapshotTaskWorktree } from '../bridge/git-worktree';
 import * as gitWorktree from '../bridge/git-worktree';
 import { MergeCoordinator, MeshFileLock, validationNodeDirs } from '../bridge/merge-coordinator';
-import { TaskRoleLock } from '../bridge/task-role-lock';
 import { TaskStore } from '../bridge/task-store';
 import { TaskControlService } from '../bridge/task-control';
 import { AsyncDispatcher } from '../bridge/async-dispatcher';
@@ -384,7 +383,6 @@ test('two tasks edit the same file in independent worktrees and integrate serial
   const releaseA = () => fs.writeFileSync(path.join(signals, 'thread_merge_A.release'), 'go');
   try {
   await waitForValidationStart(path.join(signals, 'thread_merge_A.entered'), mergePromiseA);
-  assert.equal(new TaskRoleLock(storage).tryAcquire('thread_merge_A', 'reviewer'), null, 'reviewer cannot overlap merge validation');
 
   // A is inside its real combined verification while holding the mesh mutex.
   // A third task must still be admitted and receive its own worktree.

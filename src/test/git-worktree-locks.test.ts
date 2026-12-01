@@ -7,17 +7,12 @@ import { spawn, spawnSync } from 'child_process';
 import { createRequire } from 'module';
 import { resolveGitRepository, createTaskWorktree, commitTaskChanges, gitOutput } from '../bridge/git-worktree';
 import { buildPosixLockHelperCommand, MergeCoordinator, MeshFileLock, type MergeResult } from '../bridge/merge-coordinator';
-import { TaskRoleLock } from '../bridge/task-role-lock';
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { TaskControlService } from '../bridge/task-control';
 import { MeshLockAcquisitionError, type MeshLockHelperEvidence } from '../bridge/mesh-file-lock';
 import { windowsMeshMutexName } from '../bridge/windows-process-helper';
-import { AgentDetector } from '../bridge/agent-detector';
-import { AutonomousRunner } from '../bridge/autonomous-runner';
-import { CallbackManager } from '../bridge/callback-manager';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
-import { ReworkController } from '../bridge/rework-controller';
 import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
 import { bindWindowsMergeJob, openWindowsMergeJob, spawnWindowsMergeJob } from '../bridge/windows-job';
 import { requestWindowsMergeHost, windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
@@ -946,61 +941,6 @@ test('forced deletion cancels a queued merge before the global lock is released'
   assert.equal(gitOutput(repository, ['rev-parse', target.targetRef]), target.baseCommit);
 });
 
-test('an approved task cannot integrate until its reviewer process releases the task role', { skip: process.platform === 'win32' }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-reviewer-exit-'));
-  const repository = path.join(root, 'repo');
-  const storage = path.join(root, 'ledger');
-  initRepo(repository);
-  const target = resolveGitRepository(repository, storage);
-  const worktree = createTaskWorktree(target, 'thread_reviewer_exit', storage);
-  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A reviewed\nmiddle\nbeta\n', 'utf8');
-  worktree.headCommit = commitTaskChanges(worktree, 'approved');
-  const store = new TaskStore(storage);
-  let helperPid: number | undefined;
-  t.after(async () => { store.dispose(); if (helperPid) await waitForProcessExit(helperPid); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
-  store.upsertTask(thread('thread_reviewer_exit', worktree));
-  const roles = new TaskRoleLock(storage);
-  const lease = roles.tryAcquire('thread_reviewer_exit', 'reviewer');
-  assert.ok(lease);
-  const lock = new MeshFileLock(path.join(root, 'merge.lock'));
-  const attachChildPid = lock.attachChildPid.bind(lock);
-  lock.attachChildPid = async (pid, cancelled) => {
-    helperPid = (lock as unknown as { activeLease: { helperPid: number } }).activeLease.helperPid;
-    return attachChildPid(pid, cancelled);
-  };
-  const coordinator = new MergeCoordinator(store, storage, lock);
-  const pending = coordinator.mergeApproved('thread_reviewer_exit');
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.strictEqual(fs.existsSync(path.join(storage, 'merge-transactions', 'thread_reviewer_exit.json')), false);
-  assert.strictEqual(gitOutput(repository, ['rev-parse', target.targetRef]), target.baseCommit);
-  roles.release(lease!);
-  assert.strictEqual((await pending).status, 'merged');
-});
-
-test('a dead reviewer launcher does not permit merge while its native child lives', { skip: process.platform === 'win32' }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-reviewer-child-live-'));
-  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
-  initRepo(repository);
-  const target = resolveGitRepository(repository, storage);
-  const worktree = createTaskWorktree(target, 'thread_reviewer_child_live', storage);
-  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A approved\nmiddle\nbeta\n');
-  worktree.headCommit = commitTaskChanges(worktree, 'approved');
-  const store = new TaskStore(storage); t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
-  store.upsertTask(thread('thread_reviewer_child_live', worktree));
-  const roles = new TaskRoleLock(storage); const lease = roles.tryAcquire('thread_reviewer_child_live', 'reviewer'); assert.ok(lease);
-  const liveReviewer = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
-  roles.attachChild(lease, liveReviewer.pid);
-  const roleFile = roles.getLockFilePath('thread_reviewer_child_live');
-  const owner = JSON.parse(fs.readFileSync(roleFile, 'utf8')); owner.pid = 2147483000; owner.updatedAt = 1; fs.writeFileSync(roleFile, JSON.stringify(owner));
-  const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'merge.lock')));
-  const pending = coordinator.mergeApproved('thread_reviewer_child_live');
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.equal(fs.existsSync(path.join(storage, 'merge-transactions', 'thread_reviewer_child_live.json')), false);
-  liveReviewer.kill(); await new Promise<void>((resolve) => liveReviewer.once('exit', () => resolve()));
-  const merged = await pending;
-  assert.equal(merged.status, 'merged', store.getTask('thread_reviewer_child_live')?.worktree?.integration?.error || merged.message);
-});
-
 test('a dead lock worker rejects child registration, stops validation, and leaves the target unchanged', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-dead-lock-worker-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const signals = path.join(root, 'signals');
@@ -1167,25 +1107,4 @@ test('pause and delete terminate a running Git process tree and record cancelled
     assert.equal(git(repository, 'rev-parse', target.targetRef), target.baseCommit);
     (childProcess as any).spawn = originalSpawn;
   }
-});
-
-test('historical merge waiters cannot resume through a retired controller path', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pause-merge-waiter-'));
-  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
-  const target = resolveGitRepository(repository, storage); const source = createTaskWorktree(target, 'thread_waiter_pause', storage);
-  fs.writeFileSync(path.join(source.path, 'shared.txt'), 'A waiter\nmiddle\nbeta\n'); source.headCommit = commitTaskChanges(source, 'candidate');
-  const store = new TaskStore(storage); const detector = new AgentDetector(); const runner = new AutonomousRunner(detector);
-  const controller = new ReworkController(store, new CallbackManager(detector, storage));
-  const roles = new TaskRoleLock(storage); const role = roles.tryAcquire('thread_waiter_pause', 'reviewer')!;
-  const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'merge.lock')));
-  const control = new TaskControlService(store, runner, undefined, storage);
-  t.after(() => { roles.release(role); controller.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); });
-  store.upsertTask(thread('thread_waiter_pause', source));
-  const oldMerge = coordinator.mergeApproved('thread_waiter_pause');
-  control.pauseTask('thread_waiter_pause', 'pause', 'test'); roles.release(role);
-  await assert.rejects(controller.resumePausedTask('thread_waiter_pause'), /HISTORICAL_TASK_READ_ONLY/);
-  assert.equal((await oldMerge).status, 'stale');
-  assert.equal(git(repository, 'rev-parse', target.targetRef), target.baseCommit);
-  assert.equal(store.getTask('thread_waiter_pause')!.status, 'paused');
-  assert.equal(store.getTask('thread_waiter_pause')!.mergeHistory, undefined);
 });

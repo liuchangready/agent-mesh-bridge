@@ -18,9 +18,8 @@ import { changedFiles, currentHead } from './git-worktree';
 import { gitOutput } from './git-worktree';
 import { MeshFileLock } from './merge-coordinator';
 import { meshMergeLockPath } from './mesh-file-lock';
-import { TaskRoleLock } from './task-role-lock';
 import { ExecutionController } from './execution-controller';
-import { getProcessBirthId, killPidTree } from './platform';
+import { getProcessBirthId } from './platform';
 import { probeProcessIdentity } from './platform';
 import { assessRunLaunchEvidence } from './process-binding';
 import { windowsJobFinished } from './windows-job';
@@ -241,10 +240,6 @@ export class TaskControlService {
     this.cancellationRegistry.request(threadId, 'pause', normalizedReason, by);
     this.runner?.cancelThread(threadId, 'pause', normalizedReason, by);
     this.executionRegistry.killOrphanChild(threadId, true);
-    if (pausingMerge) {
-      const reviewerChild = new TaskRoleLock(this.storageDir).getOwner(threadId)?.childPid;
-      if (reviewerChild && reviewerChild !== process.pid) { try { killPidTree(reviewerChild); } catch {} }
-    }
 
     return {
       threadId,
@@ -344,7 +339,6 @@ export class TaskControlService {
       thread.status === 'merging' ||
       !!thread.execution?.run ||
       !!findInFlightRound(thread) ||
-      !!new TaskRoleLock(this.storageDir).getOwner(threadId)?.childPid ||
       this.executionRegistry.listOwners().some((owner) => owner.threadId === threadId && !!owner.childPid);
 
     let legacyStopUnconfirmed = false;
@@ -354,8 +348,6 @@ export class TaskControlService {
       this.cancellationRegistry.request(threadId, 'delete', normalizedReason, by);
       this.runner?.cancelThread(threadId, 'delete', normalizedReason, by);
       this.executionRegistry.killOrphanChild(threadId, true);
-      const reviewerChild = new TaskRoleLock(this.storageDir).getOwner(threadId)?.childPid;
-      if (reviewerChild) { try { killPidTree(reviewerChild); } catch {} }
       thread.status = 'paused';
       thread.updatedAt = new Date().toISOString();
       appendInterruption(thread, { kind: 'deleted', reason: normalizedReason, at: thread.updatedAt, by });
@@ -383,14 +375,13 @@ export class TaskControlService {
       manifest.previousCleanup = latest.cleanup;
       if (legacyStopUnconfirmed) {
         const registryOwners = this.executionRegistry.listOwners().filter((owner) => owner.threadId === threadId);
-        const roleOwner = new TaskRoleLock(this.storageDir).getOwner(threadId);
         const identities = registryOwners.flatMap((owner) => [
           owner.birthId ? { pid: owner.pid, birthId: owner.birthId } : undefined,
           owner.childPid && owner.childBirthId ? { pid: owner.childPid, birthId: owner.childBirthId } : undefined,
         ].filter(Boolean));
         manifest.legacyStopPending = true;
         manifest.legacyStopIdentities = identities;
-        manifest.legacyStopIdentityUnknown = !identities.length || !!roleOwner ||
+        manifest.legacyStopIdentityUnknown = !identities.length ||
           registryOwners.some((owner) => !owner.birthId || (!!owner.childPid && !owner.childBirthId));
       }
       legacyStopCleanupManifest = manifest;
@@ -563,17 +554,10 @@ export class TaskControlService {
   }
 
   private async waitForThreadChildren(threadId: string): Promise<void> {
-    const roles = new TaskRoleLock(this.storageDir);
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       this.executionRegistry.killOrphanChild(threadId, true);
-      const executionLive = this.executionRegistry.listOwners().some((owner) => owner.threadId === threadId);
-      const roleChild = roles.getOwner(threadId)?.childPid;
-      let roleLive = false;
-      if (roleChild) {
-        try { process.kill(roleChild, 0); roleLive = true; } catch (error) { roleLive = (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
-      }
-      if (!executionLive && !roleLive) return;
+      if (!this.executionRegistry.listOwners().some((owner) => owner.threadId === threadId)) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     throw new Error(`Timed out waiting for task ${threadId} processes to exit; its worktree and ledger were retained.`);

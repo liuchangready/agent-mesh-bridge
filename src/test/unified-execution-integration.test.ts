@@ -25,7 +25,7 @@ import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { readRecentTaskLogs, roundExecutionLogPath } from '../bridge/round-log';
 import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
 import { commitTaskChanges, createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
-import { git, initMultiStashRepo, initRepo, thread as createGitThread } from './git-worktree-fixture';
+import { git, initMultiStashRepo, initRepo, thread as createGitThread, waitFor, waitForExit } from './git-worktree-fixture';
 import { MergeCoordinator } from '../bridge/merge-coordinator';
 import { renderStashRecoveryAction } from '../ui/detail-actions';
 import {
@@ -1077,6 +1077,98 @@ describe('Unified Execution Integration Tests', () => {
       setKillPidTreeProvider(undefined);
       setProcessProbeProvider(undefined);
       setProcessBirthIdProvider(undefined);
+      await fixture.cleanup();
+    }
+  });
+
+  test('v2 approval recovers merge only after the reviewer and its recorded descendant exit', { timeout: 90_000 }, async () => {
+    const fixture = await setupFixture();
+    const rework = new ReworkController(fixture.store, fixture.callbackManager);
+    const descendantFile = path.join(fixture.dir, 'reviewer-descendant.pid');
+    const hold = 'setTimeout(() => {}, 90000)';
+    const owner = spawn(process.execPath, ['-e', hold], { stdio: 'ignore', windowsHide: true });
+    const reviewer = spawn(process.execPath, ['-e', [
+      "const { spawn } = require('node:child_process');",
+      "const fs = require('node:fs');",
+      "const child = spawn(process.execPath, ['-e', process.argv[2]], { detached: true, stdio: 'ignore', windowsHide: true });",
+      'child.unref();',
+      'fs.writeFileSync(process.argv[1], String(child.pid));',
+      hold,
+    ].join('\n'), descendantFile, hold], { stdio: 'ignore', windowsHide: true });
+    let descendant: { pid: number; birthId: string } | undefined;
+    const stop = async (child: ReturnType<typeof spawn>) => {
+      child.kill();
+      await waitForExit(child);
+    };
+    try {
+      const repo = path.join(fixture.dir, 'repository');
+      initRepo(repo);
+      const target = resolveGitRepository(repo, fixture.dir);
+      const thread = createThread('thread_review_merge_tree', 'review');
+      const worktree = createTaskWorktree(target, thread.threadId, fixture.dir);
+      fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'Approved change\n');
+      worktree.headCommit = commitTaskChanges(worktree, 'Candidate for review');
+      thread.worktree = worktree;
+      thread.artifactDir = path.dirname(worktree.path);
+      thread.workspace = testWorkspace(worktree.path);
+      thread.rounds[0].status = 'completed';
+
+      await waitFor(descendantFile, 500);
+      const descendantPid = Number(fs.readFileSync(descendantFile, 'utf8'));
+      const descendantBirthId = getProcessBirthId(descendantPid);
+      assert.ok(descendantBirthId);
+      descendant = { pid: descendantPid, birthId: descendantBirthId };
+      const ownerIdentity = { pid: owner.pid!, birthId: getProcessBirthId(owner.pid!)! };
+      const reviewerIdentity = { pid: reviewer.pid!, birthId: getProcessBirthId(reviewer.pid!)! };
+      assert.ok(ownerIdentity.birthId && reviewerIdentity.birthId);
+      const reviewRunId = 'review-before-merge';
+      const now = new Date().toISOString();
+      thread.execution!.run = {
+        id: reviewRunId, role: 'reviewer', owner: ownerIdentity, child: reviewerIdentity,
+        subtrees: [{ root: reviewerIdentity, descendants: [descendant] }],
+        state: 'active', step: 'executing', startedAt: now, spawnIntentAt: now, registeredAt: now,
+      };
+      fixture.addRunnableThread(thread);
+
+      assert.equal((await rework.approveTask({ threadId: thread.threadId })).status, 'QUEUED');
+      const assertMergeBlocked = async () => {
+        const result = await fixture.controller.startExecution(thread.threadId, 'merge');
+        assert.equal(result.started, false);
+        assert.equal(result.reason, 'run_busy');
+        const task = fixture.store.reloadTask(thread.threadId)!;
+        assert.equal(task.execution?.run?.id, reviewRunId);
+        assert.equal(task.execution?.phase, 'review');
+        assert.equal(task.execution?.next?.phase, 'merge');
+        assert.equal(task.execution?.next?.sourceRunId, reviewRunId);
+        assert.equal(task.mergeHistory?.length ?? 0, 0, 'the merge worker was never admitted');
+        assert.equal(git(repo, 'rev-parse', target.targetRef), target.baseCommit);
+      };
+
+      await stop(owner);
+      assert.equal(probeProcessIdentity(reviewerIdentity.pid, reviewerIdentity.birthId), 'alive');
+      await assertMergeBlocked();
+
+      await stop(reviewer);
+      assert.equal(probeProcessIdentity(reviewerIdentity.pid, reviewerIdentity.birthId), 'exited');
+      assert.equal(probeProcessIdentity(descendant.pid, descendant.birthId), 'alive');
+      await assertMergeBlocked();
+
+      process.kill(descendant.pid);
+      const deadline = Date.now() + 10_000;
+      while (probeProcessIdentity(descendant.pid, descendant.birthId) !== 'exited' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(probeProcessIdentity(descendant.pid, descendant.birthId), 'exited');
+      const started = await fixture.controller.startExecution(thread.threadId, 'merge');
+      assert.equal(started.started, true, started.reason);
+      const final = await waitForTask(fixture, thread.threadId, (task) => task.status === 'completed' && !task.execution?.run);
+      assert.equal(final.execution?.next, undefined);
+      assert.equal(final.mergeHistory?.filter((entry) => entry.result === 'merged').length, 1);
+      assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8').replace(/\r\n/g, '\n'), 'Approved change\n');
+    } finally {
+      if (descendant && probeProcessIdentity(descendant.pid, descendant.birthId) === 'alive') process.kill(descendant.pid);
+      await Promise.all([reviewer, owner].filter((child) => child.exitCode === null && child.signalCode === null).map(stop));
+      rework.dispose();
       await fixture.cleanup();
     }
   });
