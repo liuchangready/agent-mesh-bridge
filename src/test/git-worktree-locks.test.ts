@@ -422,7 +422,24 @@ test('Windows acquire timeout reconciles late response without retaining host ha
     `const pending=a.acquire(undefined,undefined,1,true,true,id);report('acquire-request-written');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,250);report('event-loop-unblocked');\n` +
     `let certainty='',timeoutMessage='';try{await pending}catch(e){certainty=e.certainty;timeoutMessage=String(e.message)}if(certainty!=='unconfirmed')throw Error('request did not take the timeout path: '+JSON.stringify({certainty,timeoutMessage}));report('caller-timeout-observed',{certainty,timeoutMessage});\n` +
     `const deadline=Date.now()+8000;let lateReceipt;while(Date.now()<deadline&&!lateReceipt){try{for(const n of fs.readdirSync(lockPath+'.native-receipts')){const r=JSON.parse(fs.readFileSync(path.join(lockPath+'.native-receipts',n),'utf8'));if(r.run?.runId==='timeout-run'&&r.run?.operationId==='timeout-op'&&r.mutexName){lateReceipt=r;break}}}catch{}if(!lateReceipt)await new Promise(r=>setTimeout(r,10))}if(!lateReceipt)throw Error('no receipt observed after timeout');\n` +
-    `const releaseDeadline=Date.now()+8000;while(lateReceipt.state!=='released'&&Date.now()<releaseDeadline){await new Promise(r=>setTimeout(r,10));lateReceipt=JSON.parse(fs.readFileSync(path.join(lockPath+'.native-receipts',lateReceipt.token+'.json'),'utf8'))}if(lateReceipt.state!=='released'||lateReceipt.releaseProof?.reason!=='matched-release'||lateReceipt.releaseProof?.token!==lateReceipt.token)throw Error('late acquire response was not reconciled by exact release: '+JSON.stringify(lateReceipt));report('late-reply-release-confirmed',{token:lateReceipt.token,hostPid:lateReceipt.hostPid,hostBirthId:lateReceipt.hostBirthId,jobName:lateReceipt.jobName});\n` +
+    `const receiptPath = path.join(lockPath + '.native-receipts', lateReceipt.token + '.json');
+const releaseDeadline = Date.now() + 8000;
+while (lateReceipt.state !== 'released' && Date.now() < releaseDeadline) {
+  await new Promise(resolve => setTimeout(resolve, 10));
+  try {
+    lateReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  } catch (error) {
+    // The native host can hold the destination while replacing the receipt.
+    if (error.code !== 'EBUSY') throw error;
+  }
+}
+if (lateReceipt.state !== 'released' || lateReceipt.releaseProof?.reason !== 'matched-release' ||
+    lateReceipt.releaseProof?.token !== lateReceipt.token) {
+  throw Error('late acquire response was not reconciled by exact release: ' + JSON.stringify(lateReceipt));
+}
+report('late-reply-release-confirmed', {
+  token: lateReceipt.token, hostPid: lateReceipt.hostPid, hostBirthId: lateReceipt.hostBirthId, jobName: lateReceipt.jobName,
+});\n` +
     `const next=await b.acquire(undefined,undefined,5000,true,true,id);if(!next)throw Error('successor did not acquire after exact late-response release');const nextLease=b.getNativeJobLease();if(!nextLease)throw Error('successor lease identity missing');report('successor-acquired',{token:nextLease.token,hostPid:nextLease.hostPid,hostBirthId:nextLease.hostBirthId});if(!await b.releaseAndConfirm(next))throw Error('successor release was not confirmed');await waitForWindowsMergeHostExit(nextLease.hostPid,nextLease.hostBirthId,8000);report('host-exit-confirmed',{hostPid:nextLease.hostPid,hostBirthId:nextLease.hostBirthId});a.dispose();b.dispose();report('finished');})().catch(e=>{report('failed',{message:String(e.stack||e)});console.error(e);process.exitCode=5});`;
   const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stdout = ''; let stderr = '';
