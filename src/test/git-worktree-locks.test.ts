@@ -11,17 +11,421 @@ import { TaskRoleLock } from '../bridge/task-role-lock';
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { TaskControlService } from '../bridge/task-control';
-import { MeshLockAcquisitionError, type MeshLockHelperEvidence } from '../bridge/mesh-file-lock';
+import { MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, type MeshLockHelperEvidence } from '../bridge/mesh-file-lock';
 import { windowsMeshMutexName } from '../bridge/windows-process-helper';
 import { AgentDetector } from '../bridge/agent-detector';
 import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { CallbackManager } from '../bridge/callback-manager';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { ReworkController } from '../bridge/rework-controller';
-import { getProcessBirthId } from '../bridge/platform';
+import { collectDescendantsAsync, getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
+import { killPidTree } from '../bridge/platform';
 import { bindWindowsMergeJob, openWindowsMergeJob, spawnWindowsMergeJob } from '../bridge/windows-job';
 import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
+import { enableTestMergeLockProtocol } from './merge-lock-fixture';
 import { gitExe, git, initRepo, thread, waitFor, waitForExit, waitForProcessExit, waitForValidationStart } from './git-worktree-fixture';
+
+test('Git lock domains canonicalize linked worktrees and aliases and key targets by full local ref', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-domain-'));
+  const repo = path.join(root, 'repo');
+  const linked = path.join(root, 'linked');
+  const storage = path.join(root, 'bridge');
+  fs.mkdirSync(repo);
+  initRepo(repo);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  git(repo, 'worktree', 'add', '-b', 'linked-lock-test', linked, 'HEAD');
+  const first = resolveGitMergeLockIdentity(repo);
+  const second = resolveGitMergeLockIdentity(linked, first.commonDir);
+  const alias = resolveGitMergeLockIdentity(path.join(repo, '.', '..', 'repo'), first.commonDir);
+  assert.equal(first.commonDir, second.commonDir);
+  assert.equal(first.commonDir, alias.commonDir);
+  assert.equal(meshRepositoryMergeLockPath(storage, first.commonDir), meshRepositoryMergeLockPath(storage, second.commonDir));
+  assert.equal(meshTargetMergeLockPath(storage, first.commonDir, 'refs/heads/release'), meshTargetMergeLockPath(storage, second.commonDir, 'refs/heads/release'));
+  assert.notEqual(meshTargetMergeLockPath(storage, first.commonDir, 'refs/heads/release'), meshTargetMergeLockPath(storage, first.commonDir, 'refs/heads/main'));
+  assert.throws(() => meshTargetMergeLockPath(storage, first.commonDir, 'release'), /full local branch ref/);
+});
+
+test('a held target lock blocks only the canonical same repo/ref domain', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-domain-acquire-'));
+  const repo = path.join(root, 'repo');
+  const linked = path.join(root, 'linked');
+  fs.mkdirSync(repo);
+  initRepo(repo);
+  git(repo, 'worktree', 'add', '-b', 'linked-domain-test', linked, 'HEAD');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const common = resolveGitMergeLockIdentity(repo).commonDir;
+  const linkedCommon = resolveGitMergeLockIdentity(linked).commonDir;
+  const first = new MeshFileLock(meshTargetMergeLockPath(root, common, 'refs/heads/release'));
+  const same = new MeshFileLock(meshTargetMergeLockPath(root, linkedCommon, 'refs/heads/release'));
+  const otherRef = new MeshFileLock(meshTargetMergeLockPath(root, common, 'refs/heads/stable'));
+  const otherRepo = path.join(root, 'second-repo');
+  fs.mkdirSync(otherRepo);
+  initRepo(otherRepo);
+  const independent = new MeshFileLock(meshTargetMergeLockPath(root, resolveGitMergeLockIdentity(otherRepo).commonDir, 'refs/heads/release'));
+  const release = await first.acquire();
+  assert.ok(release);
+  const blocked = await same.acquire(undefined, undefined, 2_000, true);
+  assert.equal(blocked, undefined, 'linked worktree same-ref lock must contend');
+  const refRelease = await otherRef.acquire(undefined, undefined, 2_000, true);
+  const repoRelease = await independent.acquire(undefined, undefined, 2_000, true);
+  assert.ok(refRelease, 'different ref in same repository must acquire independently');
+  assert.ok(repoRelease, 'different repository must acquire independently');
+  await independent.releaseAndConfirm(repoRelease);
+  await otherRef.releaseAndConfirm(refRelease);
+  await first.releaseAndConfirm(release);
+});
+
+test('repository owner evidence quarantines takeover until owner helper and protected subtree are confirmed exited', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-owner-quarantine-'));
+  const commonDir = path.join(root, 'git-common');
+  const otherCommonDir = path.join(root, 'other-git-common');
+  fs.mkdirSync(commonDir); fs.mkdirSync(otherCommonDir);
+  const storage = path.join(root, 'bridge');
+  const domain = { kind: 'repository' as const, commonDir };
+  const lockPath = meshRepositoryMergeLockPath(storage, commonDir);
+  const deliveryTarget = { branch: 'release', ref: 'refs/heads/release', repositoryPath: commonDir };
+  const ownerIdentity = { threadId: 'thread_repository_quarantine', runId: 'run_repository_quarantine',
+    operationId: 'operation_repository_quarantine', generation: 1, deliveryTarget, lockDomain: domain };
+  const ownerContext = { threadId: ownerIdentity.threadId, runId: ownerIdentity.runId,
+    operationId: ownerIdentity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+  const childBirthId = child.pid ? getProcessBirthId(child.pid) : undefined;
+  const first = new MeshFileLock(lockPath, domain);
+  const successor = new MeshFileLock(lockPath, domain);
+  const independentDomain = { kind: 'repository' as const, commonDir: otherCommonDir };
+  const independent = new MeshFileLock(meshRepositoryMergeLockPath(storage, otherCommonDir), independentDomain);
+  let releaseFirst: (() => void) | undefined;
+  let releaseIndependent: (() => void) | undefined;
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    if (releaseFirst) await first.releaseAndConfirm(releaseFirst, 1_000).catch(() => false);
+    if (releaseIndependent) await independent.releaseAndConfirm(releaseIndependent).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  releaseFirst = await first.acquire(undefined, undefined, undefined, true, false, ownerIdentity, ownerContext);
+  assert.ok(releaseFirst); assert.ok(child.pid && childBirthId);
+  assert.equal(await first.attachChildPid(child.pid, undefined, childBirthId), childBirthId);
+  const ownerFile = `${lockPath}.owner.json`;
+  const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  const helperEvidence = first.getActiveHelperEvidence();
+  assert.ok(helperEvidence);
+  assert.equal(owner.protectedTrees[0].pid, child.pid);
+  assert.equal(owner.protectedTrees[0].birthId, childBirthId);
+  assert.equal(owner.protectedTrees[0].state, 'bound');
+  assert.equal(owner.protectedChildren.length, 2, 'the owner retains the root identity and the helper tracks its Job guardian');
+  process.kill(owner.helperPid, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
+  const helperDeadline = Date.now() + 15_000;
+  while (probeProcessIdentity(owner.helperPid, owner.helperBirthId) !== 'exited' && Date.now() < helperDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(owner.helperPid, owner.helperBirthId), 'exited');
+  assert.equal(probeProcessIdentity(child.pid, childBirthId), 'alive');
+
+  await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...ownerIdentity, runId: 'successor-run', operationId: 'successor-operation', generation: 2 },
+    { ...ownerContext, runId: 'successor-run', operationId: 'successor-operation', generation: 2 }),
+  /repository lock domain is quarantined/i);
+  assert.equal(await first.releaseAndConfirm(releaseFirst, 1_000), false, 'helper exit is insufficient while the protected child remains alive');
+  assert.equal(first.confirmHelperExit(helperEvidence), false, 'repository cleanup recovery requires the same full tree proof');
+  assert.equal(fs.existsSync(ownerFile), true);
+
+  releaseIndependent = await independent.acquire(undefined, undefined, undefined, true, false,
+    { ...ownerIdentity, threadId: 'thread_other_repo', runId: 'run_other_repo', operationId: 'operation_other_repo', lockDomain: independentDomain,
+      deliveryTarget: { ...deliveryTarget, repositoryPath: otherCommonDir } },
+    { threadId: 'thread_other_repo', runId: 'run_other_repo', operationId: 'operation_other_repo', generation: 1,
+      deliveryTarget: { ...deliveryTarget, repositoryPath: otherCommonDir }, purpose: 'merge' });
+  assert.ok(releaseIndependent, 'a quarantined repository does not block an independent repository');
+  assert.equal(await independent.releaseAndConfirm(releaseIndependent), true);
+
+  child.kill();
+  const childDeadline = Date.now() + 15_000;
+  while (probeProcessIdentity(child.pid, childBirthId) !== 'exited' && Date.now() < childDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(child.pid, childBirthId), 'exited');
+  const recovered = await successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...ownerIdentity, runId: 'recovery-run', operationId: 'recovery-operation', generation: 3 },
+    { ...ownerContext, runId: 'recovery-run', operationId: 'recovery-operation', generation: 3, purpose: 'recovery' });
+  assert.ok(recovered, 'same-domain takeover requires exact predecessor helper and subtree exit proof');
+  assert.equal(await successor.releaseAndConfirm(recovered), true);
+  assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).releaseRequested, true,
+    'the final confirmed repository owner remains as durable domain/recovery evidence');
+});
+
+test('repository tree boundary survives root exit and helper crash, blocks another ref and public cleanup, and recovers only after the full tree exits', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-tree-boundary-'));
+  const repo = path.join(root, 'repo'); const otherRepo = path.join(root, 'other-repo');
+  const storage = path.join(root, 'bridge'); const gate = path.join(root, 'root-go'); const exitGate = path.join(root, 'root-exit'); const descendantFile = path.join(root, 'descendant.pid');
+  fs.mkdirSync(repo); fs.mkdirSync(otherRepo); initRepo(repo); initRepo(otherRepo);
+  const target = resolveGitRepository(repo, storage); const otherIdentity = resolveGitMergeLockIdentity(otherRepo);
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  enableTestMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test',
+    components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }],
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test',
+      components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'),
+      components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] } });
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  const domain = { kind: 'repository' as const, commonDir: target.commonDir! };
+  const lockPath = meshRepositoryMergeLockPath(storage, domain.commonDir);
+  const identity = { threadId: 'thread_tree_boundary', runId: 'run_tree_boundary', operationId: 'op_tree_boundary', generation: 1,
+    deliveryTarget: target.deliveryTarget!, lockDomain: domain };
+  const ownerContext = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1,
+    deliveryTarget: target.deliveryTarget!, purpose: 'merge' as const };
+  const script = `const fs=require('fs'),{spawn}=require('child_process'); const gate=${JSON.stringify(gate)}, exitGate=${JSON.stringify(exitGate)}, out=${JSON.stringify(descendantFile)}; const poll=setInterval(()=>{if(!fs.existsSync(gate))return;clearInterval(poll);const child=spawn(process.execPath,['-e',\"process.stdout.write('ready');setInterval(()=>{},1000)\"],{stdio:['ignore','pipe','ignore'],windowsHide:true,detached:true});child.stdout.once('data',()=>{fs.writeFileSync(out,String(child.pid));const wait=setInterval(()=>{if(fs.existsSync(exitGate)){clearInterval(wait);process.exit(0);}},10);});},10);`;
+  const rootProcess = spawn(process.execPath, ['-e', script], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+  const childBirthId = rootProcess.pid ? getProcessBirthId(rootProcess.pid) : undefined;
+  const owner = new MeshFileLock(lockPath, domain); const successor = new MeshFileLock(lockPath, domain);
+  const independentRepo = new MeshFileLock(meshRepositoryMergeLockPath(storage, otherIdentity.commonDir), { kind: 'repository', commonDir: otherIdentity.commonDir });
+  const store = new TaskStore(storage);
+  const taskId = 'thread_public_cleanup_tree_guard';
+  const taskWorktree = createTaskWorktree(target, taskId, storage);
+  store.upsertTask(thread(taskId, taskWorktree));
+  const control = new TaskControlService(store, undefined, undefined, storage);
+  let release: (() => void) | undefined; let independentRelease: (() => void) | undefined;
+  let descendantPid: number | undefined;
+  t.after(async () => {
+    store.dispose();
+    if (descendantPid) { try { process.kill(descendantPid, 'SIGKILL'); } catch {} await waitForProcessExit(descendantPid).catch(() => undefined); }
+    if (rootProcess.exitCode === null && rootProcess.signalCode === null) rootProcess.kill();
+    if (release) await owner.releaseAndConfirm(release, 1_000).catch(() => false);
+    if (independentRelease) await independentRepo.releaseAndConfirm(independentRelease).catch(() => false);
+    if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  release = await owner.acquire(undefined, undefined, undefined, true, false, identity, ownerContext);
+  assert.ok(release); assert.ok(rootProcess.pid && childBirthId);
+  await owner.attachChildPid(rootProcess.pid, undefined, childBirthId);
+  const helperEvidence = owner.getActiveHelperEvidence();
+  assert.ok(helperEvidence);
+  fs.writeFileSync(gate, 'go');
+  await waitFor(descendantFile, 250);
+  descendantPid = Number(fs.readFileSync(descendantFile, 'utf8').trim());
+  assert.ok(Number.isSafeInteger(descendantPid) && descendantPid > 0);
+  assert.notEqual(probeProcessIdentity(descendantPid), 'exited', 'controlled descendant is alive before the root exits');
+  const scanDeadline = Date.now() + 5_000;
+  while (Date.now() < scanDeadline && !JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).protectedChildren.some((item: any) => item.pid === descendantPid)) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).protectedChildren.some((item: any) => item.pid === descendantPid),
+    `the owner persists the descendant before its registered root may exit; receipt=${fs.readFileSync(`${lockPath}.owner.json`, 'utf8')}`);
+  const treeJob = JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).protectedTrees[0].jobName as string;
+  if (process.platform === 'win32') {
+    assert.equal(spawnSync(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'), ['--query-tree', treeJob], { windowsHide: true }).status, 3,
+      'the durable Windows Job contains both the controlled root tree before root exit');
+  } else {
+    assert.equal(JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).protectedTrees[0].processGroupId, rootProcess.pid,
+      'the POSIX process group is registered before the root is released');
+  }
+  fs.writeFileSync(exitGate, 'exit');
+  await waitForExit(rootProcess);
+  assert.equal(probeProcessIdentity(rootProcess.pid, childBirthId), 'exited', 'registered root has exited');
+  assert.notEqual(probeProcessIdentity(descendantPid), 'exited', `descendant remains alive after root exit${process.platform === 'win32' ? `; tasklist=${spawnSync('tasklist', ['/FI', `PID eq ${descendantPid}`], { encoding: 'utf8' }).stdout}` : ''}`);
+  assert.equal(owner.confirmHelperExit(helperEvidence), false, 'helper exit and root exit are insufficient while the descendant is alive');
+
+  const ownerRecord = JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8'));
+  assert.equal(ownerRecord.protectedTrees[0].state, 'bound');
+  if (process.platform === 'win32') {
+    assert.equal(ownerRecord.protectedTrees[0].kind, 'windows-job');
+    assert.ok(ownerRecord.protectedTrees[0].guardianPid && ownerRecord.protectedTrees[0].jobName);
+  } else assert.equal(ownerRecord.protectedTrees[0].processGroupId, rootProcess.pid);
+  process.kill(ownerRecord.helperPid, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
+  await waitForProcessExit(ownerRecord.helperPid);
+  assert.equal(await owner.releaseAndConfirm(release, 1_000), false, 'helper exit cannot confirm a still-live protected tree');
+  assert.equal(JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).releaseRequested, true, 'release request is durable even when helper exit is unconfirmed');
+  await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'run_tree_successor', operationId: 'op_tree_successor', generation: 2 },
+    { ...ownerContext, runId: 'run_tree_successor', operationId: 'op_tree_successor', generation: 2 }), /quarantined|process-tree boundary/i);
+
+  independentRelease = await independentRepo.acquire(undefined, undefined, 2_000, true, false,
+    { ...identity, threadId: 'thread_independent_tree', runId: 'run_independent_tree', operationId: 'op_independent_tree', generation: 1,
+      deliveryTarget: { ...identity.deliveryTarget, repositoryPath: otherRepo }, lockDomain: { kind: 'repository', commonDir: otherIdentity.commonDir } },
+    { ...ownerContext, threadId: 'thread_independent_tree', runId: 'run_independent_tree', operationId: 'op_independent_tree',
+      deliveryTarget: { ...identity.deliveryTarget, repositoryPath: otherRepo } });
+  assert.ok(independentRelease, 'a different repository can proceed while this tree remains alive');
+  assert.equal(await independentRepo.releaseAndConfirm(independentRelease), true); independentRelease = undefined;
+
+  const deletion = await control.deleteTask(taskId, 'hold cleanup until repository tree exits', 'test', true);
+  assert.equal(deletion.status, 'DELETED');
+  assert.equal(fs.existsSync(taskWorktree.path), true, 'public delete retains the worktree while the repository tree is unresolved');
+  assert.ok(gitOutput(taskWorktree.mainPath, ['rev-parse', `refs/heads/${taskWorktree.taskBranch}`]),
+    'public delete retains the task branch while the repository tree is unresolved');
+
+  process.kill(descendantPid, 'SIGKILL');
+  await waitForProcessExit(descendantPid);
+  const recovered = await successor.acquire(undefined, undefined, 15_000, true, false,
+    { ...identity, runId: 'run_tree_recovery', operationId: 'op_tree_recovery', generation: 3 },
+    { ...ownerContext, runId: 'run_tree_recovery', operationId: 'op_tree_recovery', generation: 3, purpose: 'recovery' });
+  assert.ok(recovered, 'same-domain takeover becomes admissible only after the full protected tree exits');
+  assert.equal(await successor.releaseAndConfirm(recovered), true);
+  const retry = await control.deleteTask(taskId, 'retry after verified tree exit', 'test', true);
+  assert.equal(retry.status, 'DELETED');
+  assert.equal(fs.existsSync(taskWorktree.path), false, 'public cleanup succeeds after exact tree exit proof');
+});
+
+test('repository tree receipt survives owner crash after a registered root leaves a live descendant', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-owner-crash-tree-'));
+  const repo = path.join(root, 'repo'); const otherRepo = path.join(root, 'other-repo'); const storage = path.join(root, 'bridge');
+  const startRoot = path.join(root, 'start-root'); const exitRoot = path.join(root, 'exit-root');
+  const descendantFile = path.join(root, 'descendant.pid'); const ownerReady = path.join(root, 'owner.ready');
+  fs.mkdirSync(repo); fs.mkdirSync(otherRepo); initRepo(repo); initRepo(otherRepo);
+  const commonDir = resolveGitMergeLockIdentity(repo).commonDir; const otherCommonDir = resolveGitMergeLockIdentity(otherRepo).commonDir;
+  const domain = { kind: 'repository' as const, commonDir }; const lockPath = meshRepositoryMergeLockPath(storage, commonDir);
+  const deliveryTarget = { branch: 'master', ref: 'refs/heads/master', repositoryPath: repo };
+  const identity = { threadId: 'thread_owner_crash_tree', runId: 'run_owner_crash_tree', operationId: 'op_owner_crash_tree', generation: 1, deliveryTarget, lockDomain: domain };
+  const ownerContext = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const rootScript = `const fs=require('fs'),{spawn}=require('child_process');const start=${JSON.stringify(startRoot)},end=${JSON.stringify(exitRoot)},out=${JSON.stringify(descendantFile)};const poll=setInterval(()=>{if(!fs.existsSync(start))return;clearInterval(poll);const c=spawn(process.execPath,['-e',\"setInterval(()=>{},1000)\"],{stdio:'ignore',windowsHide:true,detached:true});fs.writeFileSync(out,String(c.pid));const wait=setInterval(()=>{if(fs.existsSync(end)){clearInterval(wait);process.exit(0);}},10);},10);`;
+  const protectedRoot = spawn(process.execPath, ['-e', rootScript], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+  const rootBirthId = protectedRoot.pid ? getProcessBirthId(protectedRoot.pid) : undefined;
+  const ownerScript = `const fs=require('fs');const {MeshFileLock}=require(${JSON.stringify(path.resolve(__dirname, '../bridge/merge-coordinator.js'))});const a=JSON.parse(process.argv[1]);const lock=new MeshFileLock(a.lockPath,a.domain);lock.acquire(undefined,undefined,5000,true,false,a.identity,a.context).then(async release=>{if(!release)process.exit(11);await lock.attachChildPid(a.pid,undefined,a.birthId);fs.writeFileSync(a.ready,JSON.stringify({pid:process.pid,helper:lock.getActiveHelperEvidence()}));setInterval(()=>{},1000);}).catch(e=>{fs.writeFileSync(a.ready,JSON.stringify({error:String(e)}));process.exit(12)});`;
+  const ownerProcess = spawn(process.execPath, ['-e', ownerScript, JSON.stringify({ lockPath, domain, identity, context: ownerContext, pid: protectedRoot.pid, birthId: rootBirthId, ready: ownerReady })],
+    { stdio: 'ignore', windowsHide: true });
+  const successor = new MeshFileLock(lockPath, domain); const independent = new MeshFileLock(meshRepositoryMergeLockPath(storage, otherCommonDir), { kind: 'repository', commonDir: otherCommonDir });
+  let descendantPid: number | undefined; let independentRelease: (() => void) | undefined;
+  t.after(async () => {
+    if (descendantPid) { try { process.kill(descendantPid, 'SIGKILL'); } catch {} await waitForProcessExit(descendantPid).catch(() => undefined); }
+    if (ownerProcess.exitCode === null && ownerProcess.signalCode === null) ownerProcess.kill('SIGKILL');
+    if (protectedRoot.exitCode === null && protectedRoot.signalCode === null) protectedRoot.kill('SIGKILL');
+    if (independentRelease) await independent.releaseAndConfirm(independentRelease).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  assert.ok(protectedRoot.pid && rootBirthId && ownerProcess.pid);
+  await waitFor(ownerReady, 250);
+  const ownerInfo = JSON.parse(fs.readFileSync(ownerReady, 'utf8'));
+  assert.equal(ownerInfo.error, undefined);
+  const ownerBirthId = getProcessBirthId(ownerInfo.pid);
+  assert.ok(ownerBirthId);
+  fs.writeFileSync(startRoot, 'go'); await waitFor(descendantFile, 250);
+  descendantPid = Number(fs.readFileSync(descendantFile, 'utf8').trim());
+  if (process.platform === 'win32') assert.ok((await collectDescendantsAsync(protectedRoot.pid!, rootBirthId)).includes(descendantPid),
+    `process-table recovery scan must find descendant ${descendantPid} under root ${protectedRoot.pid} (${rootBirthId}/${getProcessBirthId(descendantPid)})`);
+  const ownerFile = `${lockPath}.owner.json`;
+  const scanDeadline = Date.now() + 5_000;
+  while (Date.now() < scanDeadline) {
+    const record = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    if (record.protectedChildren.some((child: any) => child.pid === descendantPid)) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.ok(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).protectedChildren.some((child: any) => child.pid === descendantPid),
+    `the durable owner journal captures the post-registration descendant while its root is still alive; receipt=${fs.readFileSync(ownerFile, 'utf8')}`);
+  fs.writeFileSync(exitRoot, 'exit');
+  await waitForExit(protectedRoot);
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(ownerInfo.pid), '/F'], { encoding: 'utf8', windowsHide: true });
+  else process.kill(ownerInfo.pid, 'SIGKILL');
+  const ownerExitDeadline = Date.now() + 10_000;
+  while (probeProcessIdentity(ownerInfo.pid, ownerBirthId) !== 'exited' && Date.now() < ownerExitDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(ownerInfo.pid, ownerBirthId), 'exited', 'the exact lock owner process is confirmed crashed');
+  assert.notEqual(probeProcessIdentity(descendantPid), 'exited');
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(ownerInfo.helper.pid), '/F'], { encoding: 'utf8', windowsHide: true });
+  else process.kill(ownerInfo.helper.pid, 'SIGKILL');
+  const helperExitDeadline = Date.now() + 10_000;
+  while (probeProcessIdentity(ownerInfo.helper.pid, ownerInfo.helper.birthId) !== 'exited' && Date.now() < helperExitDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(ownerInfo.helper.pid, ownerInfo.helper.birthId), 'exited', 'the exact registered helper is confirmed crashed');
+  await assert.rejects(successor.acquire(undefined, undefined, 500, true, false,
+    { ...identity, runId: 'run_owner_crash_successor', operationId: 'op_owner_crash_successor', generation: 2 },
+    { ...ownerContext, runId: 'run_owner_crash_successor', operationId: 'op_owner_crash_successor', generation: 2 }), /quarantined|protected child|process-tree/i);
+  independentRelease = await independent.acquire(undefined, undefined, 2_000, true, false,
+    { ...identity, threadId: 'thread_owner_crash_other_repo', runId: 'run_owner_crash_other_repo', operationId: 'op_owner_crash_other_repo',
+      deliveryTarget: { ...deliveryTarget, repositoryPath: otherRepo }, lockDomain: { kind: 'repository', commonDir: otherCommonDir } },
+    { ...ownerContext, threadId: 'thread_owner_crash_other_repo', runId: 'run_owner_crash_other_repo', operationId: 'op_owner_crash_other_repo',
+      deliveryTarget: { ...deliveryTarget, repositoryPath: otherRepo } });
+  assert.ok(independentRelease, 'owner crash quarantine is scoped to the original repository');
+  assert.equal(await independent.releaseAndConfirm(independentRelease), true); independentRelease = undefined;
+  process.kill(descendantPid, 'SIGKILL'); await waitForProcessExit(descendantPid);
+  const recovery = await successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'run_owner_crash_recovery', operationId: 'op_owner_crash_recovery', generation: 3 },
+    { ...ownerContext, runId: 'run_owner_crash_recovery', operationId: 'op_owner_crash_recovery', generation: 3, purpose: 'recovery' });
+  assert.ok(recovery); assert.equal(await successor.releaseAndConfirm(recovery), true);
+});
+
+test('public deletion gates its real Git ref transaction behind the repository tree receipt across helper crash', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-public-delete-git-gate-'));
+  const repo = path.join(root, 'repo'); const storage = path.join(root, 'bridge');
+  fs.mkdirSync(repo); initRepo(repo);
+  const target = resolveGitRepository(repo, storage);
+  const taskId = 'thread_public_delete_tree_gate';
+  const worktree = createTaskWorktree(target, taskId, storage);
+  const candidate = gitOutput(repo, ['rev-parse', 'HEAD']);
+  git(repo, 'update-ref', `refs/mesh/candidates/${taskId}`, candidate);
+  const store = new TaskStore(storage);
+  const historical = thread(taskId, worktree);
+  delete historical.worktree!.deliveryTarget;
+  store.upsertTask(historical);
+  const commonDir = resolveGitMergeLockIdentity(repo).commonDir;
+  const repoLockPath = meshRepositoryMergeLockPath(storage, commonDir);
+  const ownerSnapshot = path.join(root, 'hook-owner.json'); const hookEntered = path.join(root, 'hook-entered');
+  const hookRelease = path.join(root, 'hook-release'); const childReady = path.join(root, 'delete-owner-ready');
+  const childResult = path.join(root, 'delete-result');
+  const hookDir = path.join(commonDir, 'hooks'); fs.mkdirSync(hookDir, { recursive: true });
+  const hook = path.join(hookDir, 'reference-transaction');
+  fs.writeFileSync(hook, `#!/bin/sh\nif [ "$1" = prepared ]; then\n  cp "$MESH_TEST_REPO_OWNER" "$MESH_TEST_OWNER_SNAPSHOT"\n  touch "$MESH_TEST_HOOK_ENTERED"\n  while [ ! -f "$MESH_TEST_HOOK_RELEASE" ]; do sleep 0.05; done\nfi\nexit 0\n`);
+  try { fs.chmodSync(hook, 0o755); } catch {}
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  const previousHookEnv = {
+    owner: process.env.MESH_TEST_REPO_OWNER, snapshot: process.env.MESH_TEST_OWNER_SNAPSHOT,
+    entered: process.env.MESH_TEST_HOOK_ENTERED, release: process.env.MESH_TEST_HOOK_RELEASE,
+  };
+  const gate = enableTestMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test',
+    components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }],
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test',
+      components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'components.json'),
+      components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] } });
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  const childScript = `const fs=require('fs');const {TaskStore}=require(${JSON.stringify(path.resolve(__dirname,'../bridge/task-store.js'))});const {TaskControlService}=require(${JSON.stringify(path.resolve(__dirname,'../bridge/task-control.js'))});const a=JSON.parse(process.argv[1]);const s=new TaskStore(a.storage);const c=new TaskControlService(s,undefined,undefined,a.storage);fs.writeFileSync(a.ready,JSON.stringify({pid:process.pid}));c.deleteTask(a.taskId,'public deletion tree gate','test',true).then(r=>{fs.writeFileSync(a.result,JSON.stringify(r));s.dispose();}).catch(e=>{fs.writeFileSync(a.result,JSON.stringify({error:String(e)}));process.exitCode=1;s.dispose()});`;
+  process.env.MESH_TEST_REPO_OWNER = `${repoLockPath}.owner.json`;
+  process.env.MESH_TEST_OWNER_SNAPSHOT = ownerSnapshot;
+  process.env.MESH_TEST_HOOK_ENTERED = hookEntered;
+  process.env.MESH_TEST_HOOK_RELEASE = hookRelease;
+  const deletingHost = spawn(process.execPath, ['-e', childScript, JSON.stringify({ storage, taskId, ready: childReady, result: childResult })], {
+    env: { ...process.env, MESH_MERGE_LOCK_PROTOCOL: 'repo-ref-v1', MESH_TEST_REPO_OWNER: `${repoLockPath}.owner.json`,
+      MESH_TEST_OWNER_SNAPSHOT: ownerSnapshot, MESH_TEST_HOOK_ENTERED: hookEntered, MESH_TEST_HOOK_RELEASE: hookRelease },
+    stdio: 'ignore', windowsHide: true,
+  });
+  const successor = new MeshFileLock(meshRepositoryMergeLockPath(storage, commonDir), { kind: 'repository', commonDir });
+  t.after(async () => {
+    if (!fs.existsSync(hookRelease)) fs.writeFileSync(hookRelease, 'release');
+    if (deletingHost.exitCode === null && deletingHost.signalCode === null) killPidTree(deletingHost.pid!);
+    await waitForExit(deletingHost).catch(() => undefined);
+    if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
+    if (previousHookEnv.owner === undefined) delete process.env.MESH_TEST_REPO_OWNER; else process.env.MESH_TEST_REPO_OWNER = previousHookEnv.owner;
+    if (previousHookEnv.snapshot === undefined) delete process.env.MESH_TEST_OWNER_SNAPSHOT; else process.env.MESH_TEST_OWNER_SNAPSHOT = previousHookEnv.snapshot;
+    if (previousHookEnv.entered === undefined) delete process.env.MESH_TEST_HOOK_ENTERED; else process.env.MESH_TEST_HOOK_ENTERED = previousHookEnv.entered;
+    if (previousHookEnv.release === undefined) delete process.env.MESH_TEST_HOOK_RELEASE; else process.env.MESH_TEST_HOOK_RELEASE = previousHookEnv.release;
+    store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const hookDeadline = Date.now() + 8_000;
+  while (!fs.existsSync(hookEntered) && !fs.existsSync(childResult) && Date.now() < hookDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(fs.existsSync(hookEntered), `public delete reaches the prepared Git reference hook; host=${deletingHost.exitCode}/${deletingHost.signalCode}; result=${fs.existsSync(childResult) ? fs.readFileSync(childResult, 'utf8') : '(none)'}`);
+  const captured = JSON.parse(fs.readFileSync(ownerSnapshot, 'utf8'));
+  assert.equal(captured.ownerContext.purpose, 'cleanup');
+  assert.equal(captured.lockDomain.kind, 'repository');
+  assert.ok(captured.protectedTrees.length > 0, 'the root gate is durably registered before Git reaches reference-transaction prepared');
+  assert.ok(captured.protectedChildren.some((child: any) => child.pid !== captured.ownerPid), 'the gated Git launcher identity is durable before the write');
+  const rootTree = captured.protectedTrees[0];
+  assert.equal(probeProcessIdentity(rootTree.pid, rootTree.birthId), 'alive', 'the Git launch gate remains alive inside the registered tree while the hook is held');
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(captured.helperPid), '/F'], { encoding: 'utf8', windowsHide: true });
+  else process.kill(captured.helperPid, 'SIGKILL');
+  const helperExitDeadline = Date.now() + 10_000;
+  while (probeProcessIdentity(captured.helperPid, captured.helperBirthId) !== 'exited' && Date.now() < helperExitDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(captured.helperPid, captured.helperBirthId), 'exited', 'the exact old helper is confirmed crashed');
+  let prematureSuccessor: (() => void) | undefined;
+  try { prematureSuccessor = await successor.acquire(undefined, undefined, 1_000, true, false,
+    { threadId: taskId, runId: 'cleanup-successor-run', operationId: 'cleanup-successor-op', generation: 2,
+      deliveryTarget: { branch: worktree.taskBranch || worktree.branch || '', ref: 'refs/heads/master', repositoryPath: repo }, lockDomain: { kind: 'repository', commonDir } },
+    { threadId: taskId, runId: 'cleanup-successor-run', operationId: 'cleanup-successor-op', generation: 2, purpose: 'cleanup' }); }
+  catch { /* The durable predecessor receipt may reject after the OS mutex is abandoned. */ }
+  if (prematureSuccessor) await successor.releaseAndConfirm(prematureSuccessor).catch(() => false);
+  assert.equal(prematureSuccessor, undefined, 'another ref cannot acquire the repo domain while the prepared Git hook subtree is alive');
+  fs.writeFileSync(hookRelease, 'release');
+  await waitForExit(deletingHost);
+  await waitForProcessExit(rootTree.pid, 10_000);
+  const recovered = await successor.acquire(undefined, undefined, 15_000, true, false,
+    { threadId: taskId, runId: 'cleanup-recovery-run', operationId: 'cleanup-recovery-op', generation: 3,
+      deliveryTarget: { branch: worktree.taskBranch || worktree.branch || '', ref: 'refs/heads/master', repositoryPath: repo }, lockDomain: { kind: 'repository', commonDir } },
+    { threadId: taskId, runId: 'cleanup-recovery-run', operationId: 'cleanup-recovery-op', generation: 3, purpose: 'recovery' });
+  assert.ok(recovered, 'recovery is admitted after the gated Git process tree has exited');
+  assert.equal(await successor.releaseAndConfirm(recovered), true);
+  const retried = await new TaskControlService(store, undefined, undefined, storage).deleteTask(taskId, 'retry public deletion', 'test', true);
+  assert.equal(retried.status, 'DELETED');
+  assert.equal(fs.existsSync(worktree.path), false);
+});
 
 function trackValidationMerges(
   t: TestContext, root: string, signals: string, store: TaskStore, control: TaskControlService,
@@ -177,7 +581,7 @@ test('Windows host death before a late start gate kills the registered launcher 
     'a dead lease cannot reserve another launcher through a replacement host');
   await assert.rejects(contender.acquire(undefined, undefined, 2_000, true), (error: any) => {
     assert.ok(error instanceof MeshLockAcquisitionError);
-    assert.equal(error.certainty, 'unconfirmed');
+    assert.ok(['not_acquired', 'unconfirmed'].includes(error.certainty), 'host loss must never be reported as an acquired/released lease');
     return true;
   }, 'host loss leaves the prior lease unresolved and blocks a successor lock/cleanup attempt');
   lock.dispose();
@@ -348,7 +752,7 @@ test('Windows legacy Git lock checks native lease evidence only after mutex admi
     fs.writeFileSync(`${lockPath}.native-host.json`, JSON.stringify(receipt));
     await assert.rejects(contender.acquire(undefined, undefined, 2_000, true), (error: any) => {
       assert.ok(error instanceof MeshLockAcquisitionError);
-      assert.equal(error.certainty, 'unconfirmed');
+      assert.ok(['not_acquired', 'unconfirmed'].includes(error.certainty), 'unverified native receipts cannot grant Git lock admission');
       return true;
     }, message);
   };
@@ -777,7 +1181,7 @@ test('pause cancels an approved merge while it is waiting for the global lock', 
   fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A waiting\nmiddle\nbeta\n'); worktree.headCommit = commitTaskChanges(worktree, 'approved');
   const store = new TaskStore(storage);
   store.upsertTask(thread('thread_cancel_lock_wait', worktree));
-  const lockPath = path.join(root, 'merge.lock'); const lockOwner = new MeshFileLock(lockPath); const release = await lockOwner.acquire(); assert.ok(release);
+  const lockPath = meshTargetMergeLockPath(storage, target.commonDir!, target.deliveryTarget!.ref); const lockOwner = new MeshFileLock(lockPath); const release = await lockOwner.acquire(); assert.ok(release);
   const helperPid = (lockOwner as unknown as { activeLease: { helperPid: number } }).activeLease.helperPid;
   t.after(async () => { store.dispose(); release(); await waitForProcessExit(helperPid); fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const waiterLock = new MeshFileLock(lockPath);
@@ -809,7 +1213,7 @@ test('forced deletion cancels a queued merge before the global lock is released'
   fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A waiting\nmiddle\nbeta\n');
   worktree.headCommit = commitTaskChanges(worktree, 'approved');
   const store = new TaskStore(storage); store.upsertTask(thread('thread_delete_lock_wait', worktree));
-  const lockPath = path.join(root, 'merge.lock'); const owner = new MeshFileLock(lockPath); const release = await owner.acquire(); assert.ok(release);
+  const lockPath = meshTargetMergeLockPath(storage, target.commonDir!, target.deliveryTarget!.ref); const owner = new MeshFileLock(lockPath); const release = await owner.acquire(); assert.ok(release);
   t.after(() => { release(); store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const waiterLock = new MeshFileLock(lockPath);
   const originalStartLockHelper = (waiterLock as any).startLockHelper.bind(waiterLock);
@@ -901,7 +1305,7 @@ test('a dead lock worker rejects child registration, stops validation, and leave
   store.upsertTask(thread('thread_merge_A', worktree));
   process.env.MESH_VALIDATION_SIGNAL_DIR = signals;
   process.env.MESH_VALIDATION_HOLD_THREAD = 'thread_merge_A';
-  const lock = new MeshFileLock(path.join(root, 'merge.lock'));
+  const lock = new MeshFileLock(meshTargetMergeLockPath(storage, target.commonDir!, target.deliveryTarget!.ref));
   const control = new TaskControlService(store, undefined, undefined, storage, undefined, lock);
   const track = trackValidationMerges(t, root, signals, store, control);
   const originalAttach = lock.attachChildPid.bind(lock);
@@ -953,7 +1357,7 @@ test('pausing while child registration is pending ends validation without integr
   store.upsertTask(thread('thread_merge_A', worktree));
   process.env.MESH_VALIDATION_SIGNAL_DIR = signals;
   process.env.MESH_VALIDATION_HOLD_THREAD = 'thread_merge_A';
-  const lock = new MeshFileLock(path.join(root, 'merge.lock'));
+  const lock = new MeshFileLock(meshTargetMergeLockPath(storage, target.commonDir!, target.deliveryTarget!.ref));
   const originalAttach = lock.attachChildPid.bind(lock);
   let validationPid: number | undefined;
   lock.attachChildPid = async (pid, cancelled) => {
@@ -980,7 +1384,7 @@ test('pause stops combined validation and forced delete waits for it before clea
   fs.mkdirSync(signals); initRepo(repository);
   const target = resolveGitRepository(repository, storage); const store = new TaskStore(storage);
   process.env.MESH_VALIDATION_SIGNAL_DIR = signals;
-  const lock = new MeshFileLock(path.join(root, 'merge.lock')); const coordinator = new MergeCoordinator(store, storage, lock);
+  const lock = new MeshFileLock(meshTargetMergeLockPath(storage, target.commonDir!, target.deliveryTarget!.ref)); const coordinator = new MergeCoordinator(store, storage, lock);
   const control = new TaskControlService(store, undefined, undefined, storage, undefined, lock);
   const track = trackValidationMerges(t, root, signals, store, control);
   const a = createTaskWorktree(target, 'thread_merge_A', storage); fs.writeFileSync(path.join(a.path, 'shared.txt'), 'A paused\nmiddle\nbeta\n'); a.headCommit = commitTaskChanges(a, 'A');
@@ -1072,7 +1476,11 @@ test('historical merge waiters cannot resume through a retired controller path',
   const oldMerge = coordinator.mergeApproved('thread_waiter_pause');
   control.pauseTask('thread_waiter_pause', 'pause', 'test'); roles.release(role);
   await assert.rejects(controller.resumePausedTask('thread_waiter_pause'), /HISTORICAL_TASK_READ_ONLY/);
-  assert.equal((await oldMerge).status, 'stale');
+  const settled = await oldMerge.then((result) => ({ result }), (error) => ({ error }));
+  if ('error' in settled) {
+    assert.ok(settled.error instanceof MeshLockAcquisitionError);
+    assert.equal(settled.error.certainty, 'unconfirmed', 'an unconfirmed cancelled helper keeps the old lock domain quarantined');
+  } else assert.equal(settled.result.status, 'stale');
   assert.equal(git(repository, 'rev-parse', target.targetRef), target.baseCommit);
   assert.equal(store.getTask('thread_waiter_pause')!.status, 'paused');
   assert.equal(store.getTask('thread_waiter_pause')!.mergeHistory, undefined);

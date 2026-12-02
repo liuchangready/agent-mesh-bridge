@@ -75,6 +75,9 @@ export interface ExecutionRun {
     pid?: number;
     birthId?: string;
     channelPath: string;
+    lockPath?: string;
+    /** The exact lock domain whose helper exit is still unconfirmed. */
+    lockDomain?: { kind: 'target'; commonDir: string; ref: string } | { kind: 'repository'; commonDir: string };
     native?: {
       mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string;
       identity: { threadId: string; runId: string; operationId: string; generation: number; deliveryTarget: { branch: string; ref: string; repositoryPath: string; checkoutPath?: string; baseCommit?: string } };

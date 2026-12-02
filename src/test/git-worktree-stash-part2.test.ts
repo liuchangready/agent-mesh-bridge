@@ -25,7 +25,7 @@ test('a retained inconsistent stash lock survives process exit and is adopted by
     const publish=c.writeLockedGitFile.bind(c);let logs=0;c.writeLockedGitFile=(file,data)=>{if(file.includes(path.sep+'logs'+path.sep)){if(++logs>1)throw Error('rollback failure');return publish(file,data)}throw Error('ref failure')};
     c.mergeApproved('thread_stash_protected_restart').then(r=>process.exit(r.status==='merged'?71:2)).catch(e=>{console.error(e);process.exit(3)});`;
   const child = spawnSync(process.execPath, ['-e', script, require.resolve('../bridge/task-store'), require.resolve('../bridge/merge-coordinator'), storage, path.join(root, 'merge.lock')], { encoding: 'utf8', timeout: 60000, windowsHide: true });
-  assert.equal(child.status, 71, child.stderr);
+  assert.equal(child.status, 71, `${child.stderr}\n${child.stdout}\n${child.error?.message || ''}`);
   const lockPath = path.join(repository, '.git', 'refs', 'stash.lock'); assert.ok(fs.existsSync(lockPath));
   const txFile = path.join(storage, 'merge-transactions', `${id}.json`);
   const tx = JSON.parse(fs.readFileSync(txFile, 'utf8')); assert.equal(tx.phase, 'stash_cleanup_needs_recovery'); assert.ok(tx.stashCleanupLock);
