@@ -124,7 +124,7 @@ export class CallbackManager extends EventEmitter {
     const resumeReviewerSession = thread.reviewerSessionCaptured === true && !!thread.reviewerSessionId;
     const preassigned = resumeReviewerSession ? thread.reviewerSessionId! : thread.reviewerSessionId || crypto.randomUUID();
     const prompt = buildReviewerBootstrapPrompt(thread, tokenRecord.token);
-    const runner = this.runner || new AutonomousRunner(this.detector);
+    const runner = this.runner || new AutonomousRunner(this.detector, undefined, undefined, this.taskStore);
     const reviewerLog = createReviewerLogWriter(thread.threadId, 0, {
       agent: thread.initiatorAgent,
       sessionId: resumeReviewerSession ? preassigned : undefined,

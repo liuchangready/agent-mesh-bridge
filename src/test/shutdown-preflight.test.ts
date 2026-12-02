@@ -387,8 +387,8 @@ test('shutdown preflight reports old pending wake, bootstrap credential, and Bri
     });
     assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('wakes/caller/pending/review.json')));
     assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('bootstrap/thread.json')));
-    assert.ok(report.blockers.some((item) => item.code === 'LEGACY_COORDINATION_REMAINS' && item.evidence.includes('native-sessions/session.json')));
-    assert.ok(report.blockers.some((item) => item.code === 'PROCESS_IDENTITY_UNVERIFIED' && item.evidence.includes('native-sessions/session.json')));
+    assert.ok(!report.blockers.some((item) => item.evidence.includes('native-sessions/session.json')),
+      'startup preflight no longer scans native session files');
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 

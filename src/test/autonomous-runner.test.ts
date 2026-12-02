@@ -18,6 +18,60 @@ import { RateLimitTracker } from '../bridge/rate-limit-tracker';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
+import { windowsJobProcessScope } from '../bridge/process-scope';
+
+function createManagedRunner(threadId: string, detector: AgentDetector, cancellationRegistry?: CancellationRegistry) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-managed-runner-'));
+  const store = new TaskStore(dir);
+  const runner = new AutonomousRunner(detector, undefined, cancellationRegistry || new CancellationRegistry(dir), store);
+  const now = new Date().toISOString();
+  const runId = `${threadId}-run`;
+  const operationId = `${threadId}-operation`;
+  const artifactDir = path.join(dir, threadId);
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const task: DelegationThread = {
+    threadId, title: 'managed runner cancellation', initiatorAgent: 'codex', targetAgent: 'antigravity',
+    reviewFlow: 'dedicated', reviewBootstrap: { phase: 'confirmed', attempts: 1 },
+    reviewerSessionCaptured: true, reviewerSessionId: `${threadId}-reviewer`, callerSessionId: `${threadId}-reviewer`,
+    status: 'running', currentRound: 1, createdAt: now, updatedAt: now, receiverSessionId: '',
+    workspace: testWorkspace(process.cwd()), artifactDir,
+    summary: { lastPromptSnippet: '', lastOutputSnippet: '', totalDurationMs: 0 },
+    rounds: [{ round: 1, type: 'initial', prompt: 'managed cancellation', status: 'running', durationMs: 0, timestamp: now }],
+    execution: {
+      version: 2, revision: 1, operationId, phase: 'develop', round: 1, generation: 1,
+      attempt: 1, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 0 },
+      run: { id: runId, threadId, operationId, generation: 1, owner: { pid: process.pid }, role: 'developer', step: 'develop', state: 'active', startedAt: now },
+    },
+  };
+  store.upsertTask(task);
+  const onProcessScopeReserved = async (scope: import('../bridge/process-scope').ProcessScopeRef) => {
+    store.loadFromDisk();
+    const fresh = store.getTask(threadId);
+    assert.ok(fresh?.execution);
+    await store.transitionExecution(threadId, fresh.execution.revision, (current) => {
+      const run = current.execution?.run;
+      if (!run || run.id !== runId) throw new Error('Test process scope lost its active v2 run.');
+      run.processScopes ||= [];
+      run.processScopes.push(scope);
+    });
+  };
+  let resolveChildBound!: () => void;
+  const childBound = new Promise<void>((resolve) => { resolveChildBound = resolve; });
+  const onChildPid = async (pid: number | undefined, child?: import('child_process').ChildProcess) => {
+    if (pid && child) {
+      windowsJobProcessScope.allowStart(child);
+      resolveChildBound();
+    }
+  };
+  return {
+    dir, store, runner, task,
+    executionIdentity: { runId, operationId, generation: 1, phase: 'develop' as const, round: 1, role: 'developer' as const },
+    onProcessScopeReserved,
+    onChildPid,
+    childBound,
+    dispose: () => { store.dispose(); fs.rmSync(dir, { recursive: true, force: true }); },
+  };
+}
 
 describe('AutonomousRunner Tests', () => {
   // The runner refuses to spawn an agent it cannot resolve, so a test that only
@@ -57,7 +111,7 @@ describe('AutonomousRunner Tests', () => {
   });
 
   test('detects provider rate-limit signals in structured output and stderr text', () => {
-    // Claude Code stream-json retry event — the exact shape that kept a round
+    // Claude Code stream-json retry event �?the exact shape that kept a round
     // burning quota for minutes.
     assert.ok(
       detectRateLimitSignal(
@@ -887,7 +941,8 @@ describe('AutonomousRunner Tests', () => {
   });
 
   test('cancelThread kills the child and reports a paused interruption', async () => {
-    const runner = new AutonomousRunner(detector);
+    const managed = createManagedRunner('thread_cancel_local', detector);
+    const runner = managed.runner;
     runner.buildCommand = () => ({
       command: process.execPath,
       args: ['-e', 'setInterval(() => {}, 1000)'],
@@ -901,22 +956,28 @@ describe('AutonomousRunner Tests', () => {
       receiverSessionId: 'session-cancel-local',
       taskThreadId: 'thread_cancel_local',
       taskRound: 1,
+      executionIdentity: managed.executionIdentity,
+      artifactDir: managed.task.artifactDir,
+      onChildPid: managed.onChildPid,
+      onProcessScopeReserved: managed.onProcessScopeReserved,
     });
 
-    await new Promise((r) => setTimeout(r, 350));
+    await managed.childBound;
     const canceled = runner.cancelThread('thread_cancel_local', 'pause', 'pause from test', 'test');
     assert.strictEqual(canceled, true);
 
     const result = await execution;
-    assert.strictEqual(result.interruption?.kind, 'paused');
+    assert.strictEqual(result.interruption?.kind, 'paused', JSON.stringify(result));
     assert.match(result.error || '', /pause from test/);
     assert.notStrictEqual(result.exitCode, 0);
+    managed.dispose();
   });
 
   test('a cancellation file from another process stops the child', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-cancel-'));
     const registry = new CancellationRegistry(tempDir);
-    const runner = new AutonomousRunner(detector, undefined, registry);
+    const managed = createManagedRunner('thread_cancel_external', detector, registry);
+    const runner = managed.runner;
     runner.buildCommand = () => ({
       command: process.execPath,
       args: ['-e', 'setInterval(() => {}, 1000)'],
@@ -931,9 +992,13 @@ describe('AutonomousRunner Tests', () => {
         receiverSessionId: 'session-cancel-external',
         taskThreadId: 'thread_cancel_external',
         taskRound: 1,
+        executionIdentity: managed.executionIdentity,
+        artifactDir: managed.task.artifactDir,
+        onChildPid: managed.onChildPid,
+        onProcessScopeReserved: managed.onProcessScopeReserved,
       });
 
-      await new Promise((r) => setTimeout(r, 300));
+      await managed.childBound;
       registry.request('thread_cancel_external', 'pause', 'external pause', 'other-process');
 
       const result = await execution;
@@ -944,6 +1009,7 @@ describe('AutonomousRunner Tests', () => {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true });
       } catch {}
+      managed.store.dispose();
     }
   });
 
@@ -1271,7 +1337,8 @@ describe('AutonomousRunner Tests', () => {
   });
 
   test('execute aborts retry loop and does not spawn subsequent attempts when cancelled during backoff sleep', async () => {
-    const retryRunner = new AutonomousRunner(detector);
+    const managed = createManagedRunner('thread_cancel_sleep', detector);
+    const retryRunner = managed.runner;
     let attempts = 0;
     retryRunner.executeOnce = async () => {
       attempts++;
@@ -1293,6 +1360,10 @@ describe('AutonomousRunner Tests', () => {
       taskThreadId: 'thread_cancel_sleep',
       maxRetries: 3,
       retryBackoffMs: 500,
+      executionIdentity: managed.executionIdentity,
+      artifactDir: managed.task.artifactDir,
+      onChildPid: managed.onChildPid,
+      onProcessScopeReserved: managed.onProcessScopeReserved,
     });
 
     // Wait until attempt 1 fails and enters cancellable backoff sleep
@@ -1303,10 +1374,12 @@ describe('AutonomousRunner Tests', () => {
     assert.strictEqual(result.interruption?.kind, 'deleted');
     assert.strictEqual(result.interruption?.reason, 'user deleted task');
     assert.strictEqual(attempts, 1, 'retry runner must never spawn attempt 2 after cancellation');
+    managed.dispose();
   });
 
   test('pre-spawn cancellation check prevents any process from being spawned', async () => {
-    const runner = new AutonomousRunner(detector);
+    const managed = createManagedRunner('thread_precancel', detector);
+    const runner = managed.runner;
     let spawned = false;
     runner.buildCommand = () => {
       spawned = true;
@@ -1323,15 +1396,21 @@ describe('AutonomousRunner Tests', () => {
       receiverSessionId: '',
       taskThreadId: 'thread_precancel',
       taskRound: 1,
+      executionIdentity: managed.executionIdentity,
+      artifactDir: managed.task.artifactDir,
+      onChildPid: managed.onChildPid,
+      onProcessScopeReserved: managed.onProcessScopeReserved,
     });
 
     assert.strictEqual(result.interruption?.kind, 'paused');
     assert.strictEqual(result.interruption?.reason, 'pre-spawn pause');
     assert.strictEqual(spawned, false, 'process must never be spawned when cancelled upfront');
+    managed.dispose();
   });
 
   test('a pause remembered without a child must be cleared before a resume can run', async () => {
-    const resumeRunner = new AutonomousRunner(detector);
+    const managed = createManagedRunner('thread_remembered_pause', detector);
+    const resumeRunner = managed.runner;
     let spawns = 0;
     resumeRunner.buildCommand = () => {
       spawns++;
@@ -1339,6 +1418,16 @@ describe('AutonomousRunner Tests', () => {
         command: process.execPath,
         args: ['-e', 'console.log("resumed")'],
         useShell: false,
+      };
+    };
+    resumeRunner.executeOnce = async () => {
+      spawns++;
+      return {
+        exitCode: 0, stdout: 'resumed', stderr: '', extractedOutput: 'resumed', durationMs: 1,
+        assessment: { success: true, errorCode: 'OK', exitCode: 0,
+          stream: { chunkCount: 1, stdoutBytes: 7, stderrBytes: 0, firstOutputAtMs: 0, lastOutputAtMs: 0,
+            maxGapMs: 0, rawMaxGapMs: 0, excludedSuspensionMs: 0, suspensionCount: 0, gapThresholdMs: 600_000,
+            hasActualOutput: true, continuous: true, gapExceeded: false } },
       };
     };
 
@@ -1354,6 +1443,10 @@ describe('AutonomousRunner Tests', () => {
       taskThreadId: 'thread_remembered_pause',
       taskRound: 1,
       maxRetries: 0,
+      executionIdentity: managed.executionIdentity,
+      artifactDir: managed.task.artifactDir,
+      onChildPid: managed.onChildPid,
+      onProcessScopeReserved: managed.onProcessScopeReserved,
     });
     assert.strictEqual(blocked.interruption?.kind, 'paused');
     assert.strictEqual(spawns, 0, 'a remembered pause must still stop the run it was raised for');
@@ -1368,11 +1461,16 @@ describe('AutonomousRunner Tests', () => {
       taskThreadId: 'thread_remembered_pause',
       taskRound: 1,
       maxRetries: 0,
+      executionIdentity: managed.executionIdentity,
+      artifactDir: managed.task.artifactDir,
+      onChildPid: managed.onChildPid,
+      onProcessScopeReserved: managed.onProcessScopeReserved,
     });
 
     assert.strictEqual(resumed.interruption, undefined, 'the resumed round must actually run');
     assert.strictEqual(resumed.exitCode, 0);
     assert.strictEqual(spawns, 1);
+    managed.dispose();
   });
 
   test('a runner holding the task store reports a paused or deleted task as cancelled', () => {

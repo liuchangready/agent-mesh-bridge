@@ -7,7 +7,7 @@ import { killPidTree, probeProcessIdentity } from './platform';
 
 /**
  * Observation record for a task execution. These files describe work that was
- * admitted by TaskRoleLock; they do not reserve a process, workspace, or slot.
+ * admitted by the v2 execution ledger; they do not reserve a workspace or slot.
  */
 export interface TaskExecutionOwner {
   token: string;

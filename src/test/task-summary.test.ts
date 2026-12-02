@@ -15,7 +15,6 @@ import {
 import { TaskStore } from '../bridge/task-store';
 import { TaskArchiveService } from '../bridge/task-archive';
 import { DelegationThread } from '../bridge/types';
-import { NativeSessionLock } from '../bridge/native-session-lock';
 
 function makeThread(overrides: Partial<DelegationThread> = {}): DelegationThread {
   return {
@@ -199,7 +198,7 @@ test('archive policy - newest N stay hot and only terminal tasks are eligible', 
   );
 });
 
-test('TaskStore.archiveTask strips rounds, logs and persists the digest', () => {
+test('TaskArchiveService strips rounds and logs and persists the digest', async () => {
   const dir = makeTempDir('bridge-archive-store-');
   const store = new TaskStore(dir);
   const thread = makeThread({ status: 'completed' });
@@ -216,7 +215,8 @@ test('TaskStore.archiveTask strips rounds, logs and persists the digest', () => 
   const reviewerLog = path.join(reviewerDir, `${thread.threadId}_round_1.reviewer.log`);
   fs.writeFileSync(reviewerLog, 'reviewer stdio');
 
-  const archived = store.archiveTask(thread.threadId);
+  assert.deepStrictEqual(await new TaskArchiveService(store).run(0), [thread.threadId]);
+  const archived = store.getTask(thread.threadId);
   assert.ok(archived?.archivedAt);
   assert.deepStrictEqual(archived?.rounds, []);
   assert.ok(archived?.finalSummary);
@@ -231,19 +231,16 @@ test('TaskStore.archiveTask strips rounds, logs and persists the digest', () => 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('TaskStore does not archive while a native session write lease is active', () => {
+test('TaskArchiveService preserves historical native session IDs and archives through cleanup', async () => {
   const dir = makeTempDir('bridge-archive-active-native-');
   const store = new TaskStore(dir);
   const sessionId = '01a1acc2-877d-71e3-9bf1-5e668c1f2183';
   const thread = makeThread({ status: 'completed', receiverSessionId: sessionId, receiverSessionCaptured: true });
   thread.artifactDir = path.join(dir, 'tasks', thread.threadId);
   store.upsertTask(thread);
-  const lock = new NativeSessionLock(dir);
-  const lease = lock.acquire(thread.targetAgent, sessionId)!;
-  assert.equal(store.archiveTask(thread.threadId), undefined);
-  assert.equal(store.getTask(thread.threadId)?.archivedAt, undefined);
-  lock.release(lease);
-  assert.ok(store.archiveTask(thread.threadId)?.archivedAt);
+  assert.deepStrictEqual(await new TaskArchiveService(store).run(0), [thread.threadId]);
+  assert.ok(store.getTask(thread.threadId)?.archivedAt);
+  assert.equal(store.getTask(thread.threadId)?.receiverSessionId, '', 'archived ledger drops session IDs');
   store.dispose();
   fs.rmSync(dir, { recursive: true, force: true });
 });

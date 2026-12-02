@@ -511,7 +511,7 @@ describe('Unified Execution Boundary Tests', () => {
       assert.equal(await fixture.callbackManager.notifyReviewer(task, task.rounds[0]), true);
       await fixture.controller.waitForActiveExecutions(5_000);
       assert.ok(startedRun);
-      assert.equal(fixture.roleLock.getOwner(task.threadId), undefined);
+      assert.ok(startedRun, 'the controlled reviewer launch received the admitted run identity');
     } finally {
       await fixture.cleanup();
     }

@@ -32,7 +32,6 @@ import {
 import type { TaskStore } from './task-store';
 import { assertCanExecute } from './agent-capabilities';
 import { NativeSessionCompactor } from './native-session-compactor';
-import { NativeSessionLock, NativeSessionLease } from './native-session-lock';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
 import { SessionOwnershipStore, nativeSessionNamespace } from './session-ownership';
 import { captureCodexUsageBaseline, extractCodexThreadId, measureCodexUsageSince } from './codex-session';
@@ -301,7 +300,6 @@ export interface RunOptions {
   cwd?: string;
   timeoutMs?: number; // Overall process timeout, default 2 hours (120 mins)
   silenceTimeoutMs?: number; // Output gap warning threshold
-  sessionLease?: NativeSessionLease;
   /** The durable v2 run that owns every native process started for this turn. */
   executionIdentity?: {
     runId: string;
@@ -847,6 +845,8 @@ export class AutonomousRunner {
     const baseBackoffMs = options.retryBackoffMs ?? 2000;
     const authBackoffMs = options.authBackoffMs ?? 5000;
     const taskThreadId = options.taskThreadId;
+    if (taskThreadId && !this.taskStore) throw new Error('Managed task execution requires its TaskStore.');
+    if (taskThreadId && !options.executionIdentity) throw new Error('Managed task execution requires a v2 run identity.');
     if (taskThreadId && this.taskStore) {
       const task = this.taskStore.getTask(taskThreadId);
       if (task) assertDedicatedTask(task);
@@ -856,9 +856,7 @@ export class AutonomousRunner {
       taskThreadId && this.taskStore ? Boolean(this.taskStore.getTask(taskThreadId)) : false;
     const compactor = this.taskStore ? new NativeSessionCompactor(this.taskStore, this.detector) : undefined;
     let nativeSessionId: string | undefined;
-    let nativeLease: NativeSessionLease | undefined;
     let recoveryVersion: string | undefined;
-    let preparationExecution: { registry: TaskExecutionRegistry; registration: TaskExecutionRegistration; owned: boolean } | undefined;
     let sessionCaptureChain: Promise<void> = Promise.resolve();
     let sessionCaptureError: string | undefined;
     const runId = `${taskThreadId || 'run'}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -869,48 +867,28 @@ export class AutonomousRunner {
 
     try {
       let runOptions = options;
-      if (taskThreadId && compactor && this.taskStore) {
-        let prepared;
-        for (;;) {
-          const pending = this.checkPendingCancellation(taskThreadId, initialTaskExisted);
-          if (pending) {
-            this.consumeCancellation(taskThreadId);
-            return this.buildInterruptedResult(pending);
-          }
-          try {
-            prepared = await compactor.prepareBeforeResume(
-              taskThreadId, nativeRole, options.model, nativeRole === 'reviewer' && options.taskRound === 0,
-              options.sessionLease,
-              options.executionIdentity ? { ...options.executionIdentity, onChildPid: options.onChildPid } : undefined,
-            );
-            break;
-          } catch (error: any) {
-            if (!String(error?.message || error).includes('already owned by another Bridge process')) throw error;
-            const cancelled = await this.cancellableSleep(250, taskThreadId, initialTaskExisted);
-            if (cancelled) {
-              this.consumeCancellation(taskThreadId);
-              return this.buildInterruptedResult(cancelled);
-            }
-          }
-        }
+      if (taskThreadId) {
+        if (!compactor || !this.taskStore || !options.executionIdentity) throw new Error('Managed task execution requires its TaskStore, compactor, and v2 run identity.');
+        const pending = this.checkPendingCancellation(taskThreadId, initialTaskExisted);
+        if (pending) { this.consumeCancellation(taskThreadId); return this.buildInterruptedResult(pending); }
+        const prepared = await compactor.prepareBeforeResume(taskThreadId, nativeRole, options.model,
+          nativeRole === 'reviewer' && options.taskRound === 0,
+          { ...options.executionIdentity, onChildPid: options.onChildPid, onProcessScopeReserved: options.onProcessScopeReserved });
         if (prepared.pauseReason) {
           return this.buildInterruptedResult({
             action: 'pause', reason: prepared.pauseReason, at: new Date().toISOString(), by: 'native_session_compaction',
           });
         }
         nativeSessionId = prepared.sessionId;
-        nativeLease = prepared.lease;
-        preparationExecution = prepared.executionLease;
         recoveryVersion = prepared.recoveryVersion;
         if (prepared.warning) console.warn(`[AutonomousRunner] ${prepared.warning}`);
-        const sessionLock = options.executionIdentity ? undefined : new NativeSessionLock(path.dirname(this.taskStore.getStoragePath()));
         const originalOnChildPid = options.onChildPid;
         const originalOnNativeSessionId = options.onNativeSessionId;
         let businessChild: child_process.ChildProcess | undefined;
         const captureSession = (sessionId: string, childPid?: number) => {
           if (!isValidSessionId(sessionId)) throw new Error('Agent emitted an invalid native session id.');
           if (nativeSessionId && nativeSessionId !== sessionId) throw new Error('Native session id changed during one task execution.');
-          if (options.executionIdentity) {
+          {
             sessionCaptureChain = sessionCaptureChain.then(async () => {
               this.taskStore!.loadFromDisk();
               const current = this.taskStore!.getTask(taskThreadId);
@@ -953,45 +931,6 @@ export class AutonomousRunner {
             originalOnNativeSessionId?.(sessionId, childPid);
             return;
           }
-          this.taskStore!.loadFromDisk();
-          const boundAgent = nativeRole === 'developer' ? options.agent : this.taskStore!.getTask(taskThreadId)?.initiatorAgent;
-          if (!boundAgent) throw new Error('Task disappeared before the first native session id could be bound.');
-          if (!nativeLease) {
-            nativeLease = sessionLock!.acquire(boundAgent, sessionId, childPid);
-            if (!nativeLease) throw new Error(`Native session ${sessionId} is already owned by another Bridge process.`);
-            nativeSessionId = sessionId;
-            this.taskStore!.loadFromDisk();
-            const current = this.taskStore!.getTask(taskThreadId);
-            const cancel = this.checkPendingCancellation(taskThreadId, initialTaskExisted);
-            const currentAgent = current && (nativeRole === 'developer' ? current.targetAgent : current.initiatorAgent);
-            const currentModel = current && (nativeRole === 'developer' ? current.targetModel : current.reviewerModel);
-            const currentSession = current && (nativeRole === 'developer' ? current.receiverSessionId : current.reviewerSessionId);
-            const currentCaptured = current && (nativeRole === 'developer' ? current.receiverSessionCaptured : current.reviewerSessionCaptured);
-            const allowedStatus = current && (nativeRole === 'developer'
-              ? !['paused', 'completed', 'failed', 'archived'].includes(current.status)
-              : current.status === 'queued' || current.status === 'reviewing');
-            if (cancel || !current || current.archivedAt || currentAgent !== boundAgent ||
-                currentModel !== options.model || !allowedStatus || (currentCaptured && currentSession !== sessionId)) {
-              if (!options.executionIdentity && !options.sessionLease && nativeLease) {
-                sessionLock!.release(nativeLease);
-              }
-              nativeLease = undefined;
-              throw new Error('Task binding or state changed before the first native session id could be published.');
-            }
-            if (nativeRole === 'developer') {
-              current.receiverSessionId = sessionId;
-              current.receiverSessionCaptured = true;
-              this.taskStore!.upsertTask(current);
-            } else {
-              current.reviewerSessionId = sessionId;
-              current.reviewerSessionCaptured = true;
-              current.callerSessionId = sessionId;
-              this.taskStore!.upsertTask(current);
-            }
-          } else if (nativeLease) {
-            sessionLock!.attachChild(nativeLease, childPid);
-          }
-          originalOnNativeSessionId?.(sessionId, childPid);
         };
         runOptions = {
           ...options,
@@ -1000,8 +939,6 @@ export class AutonomousRunner {
             : options.prompt,
           onChildPid: async (pid, childProc, childBirthId) => {
             businessChild = childProc;
-            if (!options.executionIdentity && nativeLease && pid) sessionLock!.attachChild(nativeLease, pid);
-            if (preparationExecution && pid) preparationExecution.registry.attachChildPid(pid, preparationExecution.registration);
             if (originalOnChildPid) await originalOnChildPid(pid, childProc, childBirthId);
           },
           onNativeSessionId: captureSession,
@@ -1048,7 +985,9 @@ export class AutonomousRunner {
         }
         const eventSessionId = result.actualSessionId || nativeSessionId;
         if (taskThreadId && compactor && eventSessionId && !(nativeRole === 'reviewer' && options.taskRound === 0)) {
-          compactor.recordNativeAutoCompactionEvents(taskThreadId, nativeRole, eventSessionId, result.stdout || '');
+          if (!options.executionIdentity) throw new Error('Native compaction event receipt requires the active v2 run identity.');
+          await compactor.recordNativeAutoCompactionEvents(taskThreadId, nativeRole, eventSessionId, result.stdout || '',
+            { ...options.executionIdentity, onChildPid: options.onChildPid!, onProcessScopeReserved: options.onProcessScopeReserved });
         }
         accumulatedUsage = accumulateTokenUsage(
           accumulatedUsage,
@@ -1063,14 +1002,10 @@ export class AutonomousRunner {
           result.tokenUsage = accumulatedUsage;
           const sessionId = result.actualSessionId || nativeSessionId;
           if (taskThreadId && compactor && sessionId) {
-            if (!nativeLease && !nativeSessionId) {
-              // Some CLIs emit the session id only in their final chunk; bind it after process exit before publishing.
-              if (!options.executionIdentity) {
-                nativeLease = new NativeSessionLock(path.dirname(this.taskStore!.getStoragePath())).acquire(options.agent, sessionId);
-              }
-            }
             if (!(nativeRole === 'reviewer' && options.taskRound === 0)) {
-              compactor.recordBusinessSuccess(taskThreadId, nativeRole, sessionId, `${runId}:${attempt}`, recoveryVersion);
+              if (!options.executionIdentity) throw new Error('Business recovery receipt requires the active v2 run identity.');
+              await compactor.recordBusinessSuccess(taskThreadId, nativeRole, sessionId, `${runId}:${attempt}`, recoveryVersion,
+                { ...options.executionIdentity, onChildPid: options.onChildPid, onProcessScopeReserved: options.onProcessScopeReserved });
             }
           }
           return result;
@@ -1228,21 +1163,6 @@ export class AutonomousRunner {
         return result;
       }
     } finally {
-      if (nativeLease && this.taskStore && !options.sessionLease) {
-        const lock = new NativeSessionLock(path.dirname(this.taskStore.getStoragePath()));
-        let released = false;
-        for (let attempt = 0; attempt < 2 && !released; attempt++) {
-          try { released = lock.release(nativeLease); }
-          catch (error: any) {
-            console.error(`[AutonomousRunner] Native session lease release is pending for ${taskThreadId}: ${error?.message || error}`);
-          }
-        }
-        if (!released) console.error(`[AutonomousRunner] Native session lease remains safely held for ${taskThreadId}; retry after owner-gate contention clears.`);
-      }
-      if (preparationExecution) {
-        if (preparationExecution.owned) preparationExecution.registry.end(preparationExecution.registration);
-        preparationExecution.registry.dispose();
-      }
       if (taskThreadId) {
         this.executingThreads.delete(taskThreadId);
       }

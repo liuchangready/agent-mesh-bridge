@@ -24,6 +24,7 @@ import {
 import { reviewerLogPath } from '../bridge/reviewer-log';
 import { archiveCompletedTaskLogs, removeTaskArtifacts } from '../bridge/task-summary';
 import { TaskStore } from '../bridge/task-store';
+import { TaskArchiveService } from '../bridge/task-archive';
 import { DelegationThread } from '../bridge/types';
 import { TaskControlService } from '../bridge/task-control';
 import { MeshFileLock } from '../bridge/merge-coordinator';
@@ -304,7 +305,7 @@ test('stale log settings cannot redirect task logs', (t) => {
   assert.strictEqual(fs.existsSync(taskArtifactDir(threadId, storage)), false);
 });
 
-test('TaskStore.archiveTask keeps overlays, rounds and sessions when an overlay read fails, then retries', (t) => {
+test('TaskArchiveService keeps overlays, rounds and sessions when an overlay read fails, then retries', async (t) => {
   const storage = isolatedDir('mesh-taskdata-archive-eio-');
   const store = new TaskStore(storage);
   const fsModule: any = require('fs');
@@ -361,8 +362,8 @@ test('TaskStore.archiveTask keeps overlays, rounds and sessions when an overlay 
     return originalReadFileSync.call(this, file, ...args);
   };
 
-  const failed = store.archiveTask(threadId);
-  assert.strictEqual(failed, undefined, 'archive must fail instead of reporting success');
+  const failed = await new TaskArchiveService(store, { keepRecent: 0 }).run();
+  assert.deepStrictEqual(failed, [], 'archive must fail instead of reporting success');
   const afterFailure = store.getTask(threadId)!;
   assert.strictEqual(afterFailure.archivedAt, undefined, 'failed archive must not mark the task archived');
   assert.strictEqual(afterFailure.rounds.length, 1, 'failed archive must retain rounds');
@@ -372,9 +373,10 @@ test('TaskStore.archiveTask keeps overlays, rounds and sessions when an overlay 
 
   // Remove the fault and retry: the same task must archive completely.
   injectOverlayEio = false;
-  const archived = store.archiveTask(threadId);
-  assert.ok(archived);
-  assert.ok(archived!.archivedAt);
+  const archivedIds = await new TaskArchiveService(store, { keepRecent: 0 }).run();
+  assert.deepStrictEqual(archivedIds, [threadId]);
+  const archived = store.getTask(threadId)!;
+  assert.ok(archived.archivedAt);
   const tarPath = path.join(dirs.archiveDir, `${threadId}_archive.tar.gz`);
   const jsonPath = path.join(dirs.archiveDir, `${threadId}_archive.json`);
   assert.strictEqual(fs.existsSync(tarPath), true);
@@ -385,5 +387,5 @@ test('TaskStore.archiveTask keeps overlays, rounds and sessions when an overlay 
     'manifest must list the archived overlay',
   );
   assert.strictEqual(fs.existsSync(overlayFile), false, 'a successful archive may prune the active overlay');
-  assert.strictEqual(archived!.rounds.length, 0);
+  assert.strictEqual(archived.rounds.length, 0);
 });

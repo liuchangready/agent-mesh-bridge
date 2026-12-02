@@ -9,6 +9,7 @@ export type CliAgentId =
   | 'deepseek_harness';
 
 export type AgentId = CliAgentId;
+export type TaskRole = 'reviewer' | 'developer';
 
 export type TargetAgentSelection = 'default' | AgentId;
 

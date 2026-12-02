@@ -19,7 +19,7 @@ test('concurrent local starts share the winning V2 run', async () => {
     assert.equal(fixture.runner.executions.length, 1);
     assert.ok(first.run?.id);
     assert.equal(fixture.store.getTask(thread.threadId)?.execution?.run?.id, first.run.id);
-    assert.equal(fixture.roleLock.getOwner(thread.threadId), undefined);
+    assert.equal(fixture.store.reloadTask(thread.threadId)?.execution?.run?.id, first.run?.id, 'the ledger keeps the one admitted run identity');
   } finally {
     release();
     await fixture.controller.waitForActiveExecutions();

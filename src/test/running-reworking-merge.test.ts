@@ -299,7 +299,7 @@ describe('Running and Reworking Status Merge Tests', () => {
     assert.strictEqual(itemIdle.statusLabel, 'Running (Round 2)');
   });
 
-  test('NativeSessionCompactor business success acknowledges rework under running status', () => {
+  test('NativeSessionCompactor business success acknowledges rework under running status', async () => {
     const compactor = new NativeSessionCompactor(taskStore, new AgentDetector());
     const threadId = 'thread_compactor_test';
 
@@ -339,10 +339,16 @@ describe('Running and Reworking Status Merge Tests', () => {
         },
       ],
     };
+    const reviewerIdentity = { runId: 'run-review-rework', operationId: 'op-review-rework', generation: 1,
+      phase: 'review' as const, round: 2, role: 'reviewer' as const };
+    thread.execution = { version: 2, revision: 1, operationId: reviewerIdentity.operationId, phase: 'review', round: 2,
+      generation: 1, attempt: 1, autoRetriesUsed: 0, budget: { limitMs: 120000, spentActiveMs: 0, maxAutoRetries: 2 },
+      run: { id: reviewerIdentity.runId, operationId: reviewerIdentity.operationId, generation: 1, threadId, role: 'reviewer',
+        owner: { pid: process.pid }, step: 'business', state: 'active', startedAt: new Date().toISOString() } } as any;
     taskStore.upsertTask(thread);
 
     // Reviewer business success when task transitioned to rework (status: 'running', inFlight.type: 'rework')
-    compactor.recordBusinessSuccess(threadId, 'reviewer', 'reviewer-sess-1', 'rev-turn-1');
+    await compactor.recordBusinessSuccess(threadId, 'reviewer', 'reviewer-sess-1', 'rev-turn-1', undefined, reviewerIdentity);
     const updated = taskStore.getTask(threadId)!;
     assert.strictEqual(
       updated.nativeSessionCompaction?.reviewer?.turnsSinceCompaction,
@@ -365,8 +371,11 @@ describe('Running and Reworking Status Merge Tests', () => {
         },
       ],
     };
+    const initialIdentity = { ...reviewerIdentity, runId: 'run-review-initial', operationId: 'op-review-initial', round: 1 };
+    threadInit.execution = { ...thread.execution!, revision: 1, operationId: initialIdentity.operationId, round: 1,
+      run: { ...thread.execution!.run!, id: initialIdentity.runId, operationId: initialIdentity.operationId, threadId: threadInit.threadId } };
     taskStore.upsertTask(threadInit);
-    compactor.recordBusinessSuccess('thread_compactor_init', 'reviewer', 'reviewer-sess-1', 'rev-turn-2');
+    await compactor.recordBusinessSuccess('thread_compactor_init', 'reviewer', 'reviewer-sess-1', 'rev-turn-2', undefined, initialIdentity);
     const updatedInit = taskStore.getTask('thread_compactor_init')!;
     assert.strictEqual(
       updatedInit.nativeSessionCompaction?.reviewer?.turnsSinceCompaction,
