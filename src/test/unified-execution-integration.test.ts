@@ -10,8 +10,6 @@ import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
 import { ReworkController } from '../bridge/rework-controller';
 import { DEFAULT_EXECUTION_BUDGET_MS, MAX_AUTO_RETRIES, ExecutionController } from '../bridge/execution-controller';
 import { TaskControlService } from '../bridge/task-control';
-import { TaskRoleLock } from '../bridge/task-role-lock';
-import { NativeSessionLock } from '../bridge/native-session-lock';
 import {
   bindSpawnedChildIdentity,
   getProcessBirthId,
@@ -297,10 +295,8 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
     }
   });
 
-  test('v2 rework runs through AutonomousRunner with its durable run instead of Bridge role/session locks', async () => {
+  test('v2 rework runs through AutonomousRunner with its durable run and fixed session', async () => {
     const fixture = await setupFixture();
-    const legacyLock = new NativeSessionLock(fixture.dir);
-    let legacyLease: ReturnType<NativeSessionLock['acquire']> | undefined;
     let businessCalls = 0;
     const runnerEvents: string[] = [];
     const childIdentities: Array<{ pid: number; birthId: string }> = [];
@@ -327,12 +323,6 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
         sessionId: thread.receiverSessionId, threadId: thread.threadId, role: 'developer', sessionEpoch: 4,
       });
       assert.equal(binding.ok, true);
-
-      // Simulate a stale pre-v2 Bridge lease. The v2 run must not wait on it or
-      // rewrite/release it; the static binding and run CAS are authoritative.
-      legacyLease = legacyLock.acquire(thread.targetAgent, thread.receiverSessionId);
-      assert.ok(legacyLease);
-      const legacyLeaseBytes = fs.readFileSync(legacyLease.path, 'utf8');
 
       const actualRunner = new AutonomousRunner(fixture.detector, undefined, undefined, fixture.store);
       const realExecute = actualRunner.execute.bind(actualRunner);
@@ -402,12 +392,7 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
         assert.equal(retainedRun?.child?.pid, childIdentities[0].pid,
           'if subtree exit acknowledgement is pending, the original run still retains the exact child identity');
       }
-      assert.equal(new TaskRoleLock(fixture.dir).getOwner(thread.threadId), undefined, 'v2 did not create a Bridge role lock');
-      const nativeSessionDir = path.join(fixture.dir, 'native-sessions');
-      if (fs.existsSync(nativeSessionDir)) assert.deepEqual(fs.readdirSync(nativeSessionDir), [path.basename(legacyLease!.path)], 'v2 did not create another Bridge native-session lease');
-      assert.equal(fs.readFileSync(legacyLease.path, 'utf8'), legacyLeaseBytes, 'v2 left the pre-existing legacy lease untouched');
     } finally {
-      if (legacyLease) legacyLock.release(legacyLease);
       await fixture.cleanup();
     }
   });
@@ -489,10 +474,8 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
     }
   });
 
-  test('v2 reviewer wake uses AutonomousRunner run identity and ignores stale Bridge session leases', async () => {
+  test('v2 reviewer wake uses AutonomousRunner run identity and fixed reviewer session', async () => {
     const fixture = await setupFixture();
-    const legacyLock = new NativeSessionLock(fixture.dir);
-    let legacyLease: ReturnType<NativeSessionLock['acquire']> | undefined;
     let childIdentity: { pid: number; birthId: string } | undefined;
     const events: string[] = [];
     let resolveReviewerChildClose!: () => void;
@@ -520,10 +503,6 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
         role: 'reviewer',
         sessionEpoch: 7,
       }).ok, true);
-      legacyLease = legacyLock.acquire(thread.initiatorAgent, thread.reviewerSessionId);
-      assert.ok(legacyLease);
-      const legacyLeaseBytes = fs.readFileSync(legacyLease.path, 'utf8');
-
       // Remove the fixture's legacy direct-spawn mock. V2 review must use the
       // real CallbackManager -> AutonomousRunner path and only replace the
       // lowest-level CLI adapter with a controlled OS child.
@@ -581,13 +560,8 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
           'the reviewer run was released only after the exact child exited');
       }
       assert.equal(fresh.execution?.generation, 4);
-      assert.equal(new TaskRoleLock(fixture.dir).getOwner(thread.threadId), undefined, 'v2 reviewer wake did not create a Bridge role lease');
-      const nativeSessionDir = path.join(fixture.dir, 'native-sessions');
-      if (fs.existsSync(nativeSessionDir)) assert.deepEqual(fs.readdirSync(nativeSessionDir), [path.basename(legacyLease!.path)]);
-      assert.equal(fs.readFileSync(legacyLease.path, 'utf8'), legacyLeaseBytes, 'v2 reviewer wake did not rewrite the stale native-session lease');
       assert.equal(probeProcessIdentity(childIdentity!.pid, childIdentity!.birthId), 'exited');
     } finally {
-      if (legacyLease) legacyLock.release(legacyLease);
       if (childIdentity && probeProcessIdentity(childIdentity.pid, childIdentity.birthId) !== 'exited') {
         try { process.kill(childIdentity.pid); } catch {}
       }

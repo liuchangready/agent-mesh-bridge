@@ -65,7 +65,7 @@ test('historical and unknown execution records cannot start, resume, retry, or o
       await assert.rejects(fixture.controller.submitTaskDecision(thread.threadId, 'past-decision', 'Yes'), /HISTORICAL_TASK_READ_ONLY/);
       await fixture.controller.scanAndDrain();
       assert.deepEqual(fixture.store.reloadTask(thread.threadId), before);
-      assert.equal(fixture.roleLock.getOwner(thread.threadId), undefined);
+      assert.equal(fixture.store.reloadTask(thread.threadId)?.execution?.version, version);
     }
     assert.equal(fixture.runner.executions.length, 0);
     assert.deepEqual(fixture.registry.listOwners(), []);

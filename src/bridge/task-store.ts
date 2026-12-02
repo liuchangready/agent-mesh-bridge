@@ -22,7 +22,6 @@ import {
   enterTaskFailure,
 } from './types';
 import {
-  archiveCompletedTaskLogs,
   collectExpectedArchiveLogFiles,
   archiveThreadData,
   buildFinalSummary,
@@ -31,8 +30,6 @@ import {
   canArchiveTask,
   removeTaskArtifacts,
 } from './task-summary';
-import { cleanupThreadNativeSessions, collectThreadSessionRefs } from './native-session-cleanup';
-import { NativeSessionLock, NativeSessionLease } from './native-session-lock';
 import { MeshFileLock } from './mesh-file-lock';
 import { WindowsTaskLock } from './windows-process-helper';
 import { probeProcessIdentity } from './platform';
@@ -2406,74 +2403,6 @@ export class TaskStore extends EventEmitter {
     this.writeAggregate();
     this.emit('changed', Array.from(this.tasks.values()), [thread.threadId]);
     return thread;
-  }
-
-  /**
-   * Archive one terminal task in place.
-   *
-   * Keeps the task row, model/agent metadata, MR and final digest; archives
-   * task-owned histories before dropping rounds and session ids.
-   */
-  public archiveTask(threadId: string, cleanupToken?: string): DelegationThread | undefined {
-    this.ensureUpToDate();
-    let source = this.tasks.get(threadId);
-    const file = this.threadFilePath(threadId);
-    if (fs.existsSync(file)) {
-      try {
-        source = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
-      } catch {}
-    }
-    if (source?.execution?.version === 2) {
-      console.warn(
-        `[TaskStore] Refusing legacy archiveTask for v2 task ${threadId}: v2 tasks must use markTaskCleanup/commitTaskCleanup`,
-      );
-      return undefined;
-    }
-    if (source?.cleanup) {
-      console.warn(
-        `[TaskStore] Refusing legacy archiveTask on ${threadId}: task is reserved for cleanup (${source.cleanup.action}) by ${source.cleanup.token}; must use commitTaskCleanup under OS lock`,
-      );
-      return undefined;
-    }
-    const thread = source && JSON.parse(JSON.stringify(source)) as DelegationThread;
-    if (!thread || !canArchiveTask(thread)) return undefined;
-    // Do not discard the source until a complete archive and archived ledger row are durable.
-    const nativeLock = new NativeSessionLock(this.storageDir);
-    const leases: NativeSessionLease[] = [];
-    for (const { agent, sessionId } of collectThreadSessionRefs(thread)) {
-      const lease = nativeLock.acquire(agent, sessionId);
-      if (!lease) {
-        for (const held of leases) nativeLock.release(held);
-        return undefined;
-      }
-      leases.push(lease);
-    }
-    try {
-      try {
-        const archivedLogs = archiveCompletedTaskLogs(thread, this.storageDir);
-        if (!archivedLogs.tarGzPaths.length) return undefined;
-      } catch (error) {
-        console.warn(`[TaskStore] Could not archive ${threadId}; retaining task data:`, error);
-        return undefined;
-      }
-      if (!archiveThreadData(thread)) return undefined;
-      delete thread.cleanup;
-      if (thread.execution) {
-        thread.execution.revision += 1;
-      }
-      this.persistThread(thread);
-      this.tasks.set(threadId, thread);
-      try { cleanupThreadNativeSessions(source!); } catch {}
-      removeTaskArtifacts(threadId, this.storageDir, {
-        keepArchive: true,
-        artifactDir: thread.artifactDir,
-      });
-      this.writeAggregate();
-      this.emit('changed', Array.from(this.tasks.values()), [threadId]);
-      return thread;
-    } finally {
-      for (const lease of leases) nativeLock.release(lease);
-    }
   }
 
   /**

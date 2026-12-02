@@ -18,14 +18,16 @@ import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { TaskStore } from '../bridge/task-store';
 import { taskArtifactBase, taskWorkerLogDir } from '../bridge/round-log';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
-import { NativeSessionLock } from '../bridge/native-session-lock';
 import { NativeSessionCompactor, resolveCodexProviderIdentity } from '../bridge/native-session-compactor';
-import { TaskRoleLock } from '../bridge/task-role-lock';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { saveBridgePolicy } from '../bridge/bridge-policy';
 import { DelegationRound, DelegationThread, TokenUsageMetrics } from '../bridge/types';
 import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
 import { getProcessBirthIdAsync, probeProcessIdentity } from '../bridge/platform';
+import { getProcessBirthId } from '../bridge/platform';
+import { windowsJobProcessScope } from '../bridge/process-scope';
+import { inspectWindowsProcessScopeEvidence } from '../bridge/windows-job';
+import { randomUUID } from 'crypto';
 
 const cleanups: Array<() => void> = [];
 
@@ -70,6 +72,117 @@ function makeThread(rounds: DelegationRound[]): DelegationThread {
     summary: { lastPromptSnippet: '', lastOutputSnippet: '', totalDurationMs: 0 },
     rounds,
   };
+}
+
+function writeCodexRpcFixture(dir: string, sessionId: string): void {
+  const appServer = path.join(dir, 'app-server');
+  fs.writeFileSync(appServer, `
+    const readline = require('readline');
+    const input = readline.createInterface({ input: process.stdin });
+    const sessionId = ${JSON.stringify(sessionId)};
+    const cwd = ${JSON.stringify(dir)};
+    const model = 'gpt-6-luna';
+    const turnId = 'fixture-turn';
+    const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+    input.on('line', (line) => {
+      let message; try { message = JSON.parse(line); } catch { return; }
+      if (message.method === 'initialize') { reply(message.id, {}); return; }
+      if (message.method === 'thread/resume') {
+        const thread = { id: sessionId, cwd, model, modelProvider: 'openai', status: { type: 'idle' } };
+        if (message.params.excludeTurns === false) thread.turns = [{ id: turnId, status: 'completed', items: [{ type: 'contextCompaction' }] }];
+        reply(message.id, { thread }); return;
+      }
+      if (message.method === 'thread/compact/start') {
+        reply(message.id, {});
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: sessionId, turnId, item: { id: 'item-1', type: 'contextCompaction' } } }) + '\\n');
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: sessionId, turnId, tokenUsage: { last: { inputTokens: 30, cachedInputTokens: 10, cacheWriteInputTokens: 5, outputTokens: 7, totalTokens: 42 } } } }) + '\\n');
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: sessionId, turn: { id: turnId, status: 'completed' } } }) + '\\n');
+        }, 350);
+      }
+    });
+  `, 'utf8');
+}
+
+async function seedV2Run(store: TaskStore, dir: string, thread: DelegationThread, role: 'developer' | 'reviewer' = 'developer') {
+  const agent = role === 'developer' ? thread.targetAgent : thread.initiatorAgent;
+  const sessionId = role === 'developer' ? thread.receiverSessionId! : thread.reviewerSessionId!;
+  const epoch = 1;
+  thread.nativeSessionAssignments = { ...thread.nativeSessionAssignments, [role]: { namespace: nativeSessionNamespace(agent), sessionEpoch: epoch } };
+  const owner = new SessionOwnershipStore(dir).claim({ agent, namespace: nativeSessionNamespace(agent), sessionId, threadId: thread.threadId, role, sessionEpoch: epoch });
+  assert.equal(owner.ok, true);
+  const operationId = `op_${thread.threadId}`;
+  const runId = `run_${thread.threadId}`;
+  const generation = thread.execution?.generation || 1;
+  thread.execution = { version: 2, revision: (thread.execution?.revision || 0) + 1, operationId, phase: role === 'developer' ? 'develop' : 'review',
+    round: thread.rounds.at(-1)?.round || 1, generation, attempt: 1, autoRetriesUsed: 0,
+    budget: thread.execution?.budget || { limitMs: 120_000, spentActiveMs: 0, maxAutoRetries: 2 },
+    run: { id: runId, operationId, generation, threadId: thread.threadId, role, owner: { pid: process.pid, birthId: getProcessBirthId(process.pid) }, step: 'business', state: 'active', startedAt: new Date().toISOString() } } as any;
+  const runRound = thread.rounds.at(-1)?.round || 1;
+  store.upsertTask(thread);
+  const onProcessScopeReserved = async (scope: import('../bridge/process-scope').ProcessScopeRef) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const observer = new TaskStore(dir);
+      try {
+        observer.loadFromDisk();
+        const fresh = observer.getTask(thread.threadId)!;
+        await observer.transitionExecution(thread.threadId, fresh.execution!.revision, (current) => {
+          const currentRun = current.execution?.run;
+          if (!currentRun || currentRun.id !== runId || currentRun.operationId !== operationId || current.execution?.generation !== generation) {
+            throw new Error('test scope reservation lost its v2 run');
+          }
+          currentRun.processScopes ||= [];
+          if (!currentRun.processScopes.some((item) => item.scopeId === scope.scopeId)) currentRun.processScopes.push(scope);
+        });
+        return;
+      } catch (error: any) {
+        if (!/expected revision \d+, (?:but )?found \d+/i.test(String(error?.message || error)) || attempt === 3) throw error;
+      } finally { observer.dispose(); }
+    }
+  };
+  return { runId, operationId, generation, phase: role === 'developer' ? 'develop' as const : 'review' as const, round: runRound, role, onProcessScopeReserved,
+    onChildPid: async (pid?: number, _child?: any, birthId?: string) => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const observer = new TaskStore(dir);
+        try {
+          observer.loadFromDisk();
+          const fresh = observer.getTask(thread.threadId)!;
+          const active = fresh.execution?.run;
+          if (!active || active.id !== runId || active.operationId !== operationId || fresh.execution?.generation !== generation) {
+            throw new Error('test run identity changed');
+          }
+          if (pid === undefined && active.child) {
+            if (!active.child.birthId || probeProcessIdentity(active.child.pid, active.child.birthId) !== 'exited') {
+              throw new Error('test child exit was not confirmed before unbinding');
+            }
+          }
+          try {
+            await observer.transitionExecution(thread.threadId, fresh.execution!.revision, (current) => {
+              const currentRun = current.execution?.run;
+              if (!currentRun || currentRun.id !== runId || currentRun.operationId !== operationId || current.execution?.generation !== generation) {
+                throw new Error('test run identity changed');
+              }
+              if (pid) {
+                const childIdentity = { pid, birthId: birthId || getProcessBirthId(pid) };
+                if (!childIdentity.birthId) throw new Error('test child birth ID is missing');
+                currentRun.child = childIdentity;
+                currentRun.registeredAt = new Date().toISOString();
+                currentRun.subtrees = [{ root: childIdentity, descendants: [], sampledAt: new Date().toISOString() }];
+                currentRun.state = 'active'; currentRun.unconfirmed = undefined;
+              } else {
+                currentRun.child = undefined;
+                currentRun.subtrees = undefined;
+                currentRun.registeredAt = undefined;
+                currentRun.state = 'active'; currentRun.unconfirmed = undefined;
+              }
+            });
+            return;
+          } catch (error: any) {
+            if (!/expected revision \d+, (?:but )?found \d+/i.test(String(error?.message || error)) || attempt === 3) throw error;
+          }
+        } finally { observer.dispose(); }
+      }
+    } };
 }
 
 describe('token usage - per-agent normalization', () => {
@@ -631,7 +744,7 @@ describe('token usage - durability', () => {
     assert.equal(saved.rounds[0].tokenUsage?.totalTokens, 100);
   });
 
-  test('runner repeats pending recovery until a carried business turn succeeds and holds one session lease', async () => {
+  test('runner repeats pending recovery until a carried business turn succeeds', async () => {
     const { store, dir } = makeStore();
     const sessionId = '01a1acc2-877d-71e3-9bf1-5e668c1f2183';
     const thread = makeThread([{
@@ -653,15 +766,13 @@ describe('token usage - durability', () => {
     fs.mkdirSync(path.dirname(recoveryPath), { recursive: true });
     fs.writeFileSync(recoveryPath, '{"constraints":"keep task identity"}', 'utf8');
     store.upsertTask(thread);
-    const roleLock = new TaskRoleLock(dir);
-    const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
+    const executionIdentity = await seedV2Run(store, dir, thread);
 
     const runner = new AutonomousRunner({} as any, 10_000, new CancellationRegistry(dir), store);
     const prompts: string[] = [];
     let attempt = 0;
     (runner as any).executeOnce = async (options: any) => {
       prompts.push(options.prompt);
-      assert.equal(new NativeSessionLock(dir).acquire('codex', sessionId), undefined, 'business execution must hold the lease');
       attempt++;
       return attempt === 1
         ? { exitCode: 1, stdout: '', stderr: 'retryable test result', extractedOutput: '', durationMs: 1, assessment: { success: false }, actualSessionId: sessionId }
@@ -670,7 +781,7 @@ describe('token usage - durability', () => {
     };
     const common = { agent: 'codex' as const, prompt: 'full unmodified instruction', isRework: true,
       receiverSessionId: sessionId, taskThreadId: thread.threadId, taskRound: 1, model: 'gpt-6-luna',
-      maxRetries: 0 };
+      maxRetries: 0, executionIdentity, onChildPid: executionIdentity.onChildPid };
     await runner.execute(common);
     assert.match(prompts[0], /keep task identity/);
     assert.match(prompts[0], /full unmodified instruction/);
@@ -681,10 +792,6 @@ describe('token usage - durability', () => {
     const cursor = store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!;
     assert.equal(cursor.recoveryDeliveredVersion, 'op-recovery');
     assert.equal(cursor.turnsSinceCompaction, 1);
-    const released = new NativeSessionLock(dir).acquire('codex', sessionId);
-    assert.ok(released);
-    new NativeSessionLock(dir).release(released!);
-    roleLock.release(roleLease);
   });
 
   test('a recovered running maintenance operation becomes unknown and is never replayed', async () => {
@@ -706,20 +813,16 @@ describe('token usage - durability', () => {
     thread.nativeSessionCompaction = { developer: { sessionId, revision: 2, lastOperationId: 'crashed-op',
       turnsSinceCompaction: 0, recoveryVersion: 'crashed-op' } };
     store.upsertTask(thread);
-    const roleLock = new TaskRoleLock(dir);
-    const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
-
-    const prepared = await new NativeSessionCompactor(store, {} as any).prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const executionIdentity = await seedV2Run(store, dir, thread);
+    const compactor = new NativeSessionCompactor(store, {} as any);
+    (compactor as any).codex = { probeResume: async () => false };
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity);
     assert.match(prepared.pauseReason || '', /could not be proven healthy/);
     const saved = store.getTask(thread.threadId)!;
     assert.equal(saved.rounds[0].nativeSessionCompactions?.[0].phase, 'unknown');
     assert.equal(saved.rounds[0].nativeSessionCompactions?.[0].revision, 3);
     assert.equal(saved.status, 'paused');
     assert.equal(saved.nativeSessionCompaction?.developer?.recoveryDeliveredVersion, undefined);
-    const lease = new NativeSessionLock(dir).acquire('codex', sessionId);
-    assert.ok(lease, 'the failed preparation releases its lease without launching a writer');
-    new NativeSessionLock(dir).release(lease!);
-    roleLock.release(roleLease);
   });
 
   test('unknown compaction uses a same-ID read-only probe and carries recovery without replay', async () => {
@@ -735,8 +838,7 @@ describe('token usage - durability', () => {
     thread.rounds[0].nativeSessionCompactions = [{ id: 'unknown-recovery-op', role: 'developer', agent: 'codex', sessionId, model: 'gpt-6-luna', reason: 'turn_budget', phase: 'running', revision: 2, startedAt: new Date().toISOString(), recoveryPath, logPath: path.join(logDir, 'operation.log') } as any];
     thread.nativeSessionCompaction = { developer: { sessionId, lastOperationId: 'unknown-recovery-op', recoveryVersion: 'unknown-recovery-op', turnsSinceCompaction: 4, revision: 2 } };
     store.upsertTask(thread);
-    const roleLock = new TaskRoleLock(dir);
-    const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
+    const executionIdentity = await seedV2Run(store, dir, thread);
     const compactor = new NativeSessionCompactor(store, { resolveExecutable: () => process.execPath } as any, () => 'certified');
     (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'test', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
     saveBridgePolicy({ nativeSessionCompaction: { mode: 'auto' } }, dir);
@@ -745,7 +847,7 @@ describe('token usage - durability', () => {
       probeResume: async (request: any) => { probes++; assert.equal(request.sessionId, sessionId); return true; },
       compact: async () => { compactions++; throw new Error('must not replay unknown compact'); },
     };
-    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity);
     assert.equal(probes, 1);
     assert.equal(compactions, 0);
     assert.equal(prepared.sessionId, sessionId);
@@ -756,21 +858,13 @@ describe('token usage - durability', () => {
     assert.equal(store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.autoSuppressedOperationId, 'unknown-recovery-op');
     assert.equal(store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.turnsSinceCompaction, 0);
     assert.equal(compactions, 0);
-    new NativeSessionLock(dir).release(prepared.lease!);
-    if (prepared.executionLease?.owned) prepared.executionLease.registry.end(prepared.executionLease.registration);
-    prepared.executionLease?.registry.dispose();
-    roleLock.release(roleLease);
-    const secondRoleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
-    const second = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const secondIdentity = await seedV2Run(store, dir, thread);
+    const second = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, secondIdentity);
     assert.equal(second.recoveryVersion, 'unknown-recovery-op', 'retries keep carrying the original pending version');
     assert.equal(store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.lastOperationId, 'unknown-recovery-op');
     assert.equal(store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.turnsSinceCompaction, 0);
     assert.equal(probes, 1, 'a healthy same-ID recovery probe is persisted and not repeated on the next prepare');
     assert.equal(compactions, 0, 'unknown recovery never reissues compact before a successful business turn');
-    new NativeSessionLock(dir).release(second.lease!);
-    if (second.executionLease?.owned) second.executionLease.registry.end(second.executionLease.registration);
-    second.executionLease?.registry.dispose();
-    roleLock.release(secondRoleLease);
   });
 
   test('auto mode also suppresses compaction after a healthy interrupted-operation probe', async () => {
@@ -778,24 +872,23 @@ describe('token usage - durability', () => {
     const sessionId = 'c0fd2b1f-65bb-4f44-8f02-bff3c9a79fd0';
     const thread = makeThread([{ round: 1, type: 'initial', prompt: 'brief', durationMs: 1, status: 'running', timestamp: new Date().toISOString() }]);
     thread.status = 'running'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
+    thread.artifactDir = path.join(dir, 'task-data', thread.threadId);
+    fs.mkdirSync(path.join(thread.artifactDir, 'worker_log'), { recursive: true });
     thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
     const logDir = taskWorkerLogDir(taskArtifactBase(thread.threadId, dir, thread.artifactDir)); fs.mkdirSync(logDir, { recursive: true });
     const recoveryPath = path.join(logDir, 'interrupted.recovery.json'); fs.writeFileSync(recoveryPath, '{"brief":"brief"}');
     thread.rounds[0].nativeSessionCompactions = [{ id: 'interrupted-op', role: 'developer', agent: 'codex', sessionId, model: 'gpt-6-luna', reason: 'turn_budget', phase: 'interrupted', revision: 2, startedAt: new Date().toISOString(), recoveryPath, logPath: path.join(logDir, 'interrupted.log') } as any];
     thread.nativeSessionCompaction = { developer: { sessionId, lastOperationId: 'interrupted-op', recoveryVersion: 'interrupted-op', turnsSinceCompaction: 4, revision: 2 } };
     store.upsertTask(thread); saveBridgePolicy({ nativeSessionCompaction: { mode: 'auto' } }, dir);
-    const roleLock = new TaskRoleLock(dir); const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
+    const executionIdentity = await seedV2Run(store, dir, thread);
     const compactor = new NativeSessionCompactor(store, { resolveExecutable: () => process.execPath } as any, () => 'certified');
     (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'test', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
     let compactCalls = 0;
     (compactor as any).codex = { probeResume: async () => true, compact: async () => { compactCalls++; throw Error('must not compact'); } };
-    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity);
     assert.equal(compactCalls, 0);
     assert.equal(prepared.recoveryVersion, 'interrupted-op');
     assert.equal(store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.autoSuppressedOperationId, 'interrupted-op');
-    new NativeSessionLock(dir).release(prepared.lease!);
-    if (prepared.executionLease?.owned) prepared.executionLease.registry.end(prepared.executionLease.registration);
-    prepared.executionLease?.registry.dispose(); roleLock.release(roleLease);
   });
 
   test('a delivered unknown recovery can re-enter automatic compaction after four successful turns and reload', async () => {
@@ -817,20 +910,18 @@ describe('token usage - durability', () => {
       compact: async (request: any) => { compactions++; return { threadId: request.sessionId, nativeTurnId: 'new-native-turn', model: request.model, provider: 'test', processExitCode: 0, usage: undefined }; },
     };
     const staleBeforeDelivery = structuredClone(store.getTask(thread.threadId)!);
-    for (let index = 0; index < 4; index++) compactor.recordBusinessSuccess(thread.threadId, 'developer', sessionId, `success-${index}`, 'unknown-delivered-op');
+    const executionIdentity = await seedV2Run(store, dir, thread);
+    for (let index = 0; index < 4; index++) await compactor.recordBusinessSuccess(thread.threadId, 'developer', sessionId, `success-${index}`, 'unknown-delivered-op', executionIdentity);
     store.upsertTask(staleBeforeDelivery);
     store.loadFromDisk();
     const afterReload = store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!;
     assert.equal(afterReload.recoveryDeliveredVersion, 'unknown-delivered-op');
     assert.equal(afterReload.turnsSinceCompaction, 4);
-    const roleLock = new TaskRoleLock(dir); const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
-    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const nextIdentity = await seedV2Run(store, dir, thread);
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, nextIdentity);
     assert.equal(probes, 0, 'a previously verified and delivered recovery is consumed without another probe');
     assert.equal(compactions, 1, 'normal auto threshold applies after recovery delivery and four new turns');
     assert.notEqual(store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.lastOperationId, 'unknown-delivered-op');
-    new NativeSessionLock(dir).release(prepared.lease!);
-    if (prepared.executionLease?.owned) prepared.executionLease.registry.end(prepared.executionLease.registration);
-    prepared.executionLease?.registry.dispose(); roleLock.release(roleLease);
   });
 
   test('automatic failure probe binds its live PID and cancellation waits for probe exit', async () => {
@@ -838,10 +929,13 @@ describe('token usage - durability', () => {
     const sessionId = '601d6973-203e-4f2a-bac6-747bd2dd4e9e';
     const thread = makeThread([{ round: 1, type: 'initial', prompt: 'brief', durationMs: 1, status: 'running', timestamp: new Date().toISOString() }]);
     thread.status = 'running'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
+    thread.artifactDir = path.join(dir, 'task-data', thread.threadId);
+    fs.mkdirSync(path.join(thread.artifactDir, 'worker_log'), { recursive: true });
     thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
     thread.nativeSessionCompaction = { developer: { sessionId, turnsSinceCompaction: 4, revision: 4 } };
-    store.upsertTask(thread); saveBridgePolicy({ nativeSessionCompaction: { mode: 'auto' } }, dir);
-    const roleLock = new TaskRoleLock(dir); const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
+    store.upsertTask(thread);
+    const executionIdentity = await seedV2Run(store, dir, thread);
+    saveBridgePolicy({ nativeSessionCompaction: { mode: 'auto' } }, dir);
     const detector = { resolveExecutable: () => process.execPath } as any;
     const compactor = new NativeSessionCompactor(store, detector, () => 'certified');
     (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'test', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
@@ -849,46 +943,134 @@ describe('token usage - durability', () => {
     let probeChild: ReturnType<typeof spawn> | undefined;
     let probeWasTracked = false;
     let probeWasCleared = false;
+    let probeBindingError: string | undefined;
+    let probeFlowError: string | undefined;
+    let probeCalls = 0;
+    let probeStage = 'not-called';
+    const launchMaintenanceChild = async (request: any) => {
+      let scope: import('../bridge/process-scope').ProcessScopeRef | undefined;
+      let child: ReturnType<typeof spawn>;
+      if (process.platform === 'win32') {
+        assert.ok(request.scopeIdentity && request.onProcessScopeReserved && request.jobDirectory,
+          'Windows maintenance supplies the active v2 scope identity and durable reservation callback');
+        scope = windowsJobProcessScope.reserve(request.jobDirectory, { ...request.scopeIdentity, launchId: randomUUID() });
+        await request.onProcessScopeReserved(scope);
+        child = windowsJobProcessScope.spawnBlocked(scope, process.execPath, ['-e', 'setTimeout(()=>{},10000)'],
+          { stdio: 'ignore', windowsHide: true }, request.jobDirectory, getProcessBirthId(process.pid)!);
+      } else {
+        child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { stdio: 'ignore', windowsHide: true });
+      }
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('spawn', () => resolve());
+      });
+      return { child, scope };
+    };
+    const stopMaintenanceChild = async (child: ReturnType<typeof spawn>, scope?: import('../bridge/process-scope').ProcessScopeRef) => {
+      if (scope) await windowsJobProcessScope.settle(scope, 'stop', 5_000);
+      else { try { child.kill(); } catch {} }
+    };
     (compactor as any).codex = {
       compact: async (request: any) => {
-        compactChild = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { stdio: 'ignore', windowsHide: true });
-        request.onChildPid(compactChild.pid);
-        const nativeOwnerPath = fs.readdirSync(path.join(dir, 'native-sessions')).map((name) => path.join(dir, 'native-sessions', name))
-          .find((file) => file.endsWith('.json') && !file.endsWith('.reaper') && JSON.parse(fs.readFileSync(file, 'utf8')).sessionId === sessionId)!;
-        assert.equal(JSON.parse(fs.readFileSync(nativeOwnerPath, 'utf8')).childPid, compactChild.pid);
+        const launched = await launchMaintenanceChild(request);
+        compactChild = launched.child;
+        const childPid = compactChild.pid;
+        assert.ok(childPid);
         const compactExited = new Promise<void>((resolve) => compactChild!.once('close', () => resolve()));
-        try { compactChild.kill(); } catch {}
-        await compactExited;
-        request.onChildPid(undefined);
-        throw new Error('ACK received, then the compact connection disconnected');
+        cleanups.push(() => { try { compactChild?.kill(); } catch {} });
+        try {
+          await request.onChildPid(childPid, getProcessBirthId(childPid), compactChild);
+          if (launched.scope) windowsJobProcessScope.allowStart(compactChild);
+          store.loadFromDisk();
+          const registered = store.getTask(thread.threadId)?.execution?.run;
+          assert.equal(registered?.child?.pid, childPid, 'run stores the live maintenance child identity');
+          assert.equal(registered?.child?.birthId, getProcessBirthId(childPid), 'run stores the child birth identity');
+          assert.equal(registered?.subtrees?.some((tree: any) => tree.root.pid === childPid && tree.root.birthId === registered.child!.birthId), true);
+          await stopMaintenanceChild(compactChild, launched.scope);
+          await compactExited;
+          await request.onChildPid(undefined);
+          store.loadFromDisk();
+          assert.equal(store.getTask(thread.threadId)?.execution?.run?.child, undefined, 'exit ACK clears the live child only after close');
+          if (launched.scope) {
+            const run = store.getTask(thread.threadId)?.execution?.run;
+            assert.equal(run?.processScopes?.some((scope: any) => scope.scopeId === launched.scope!.scopeId), true,
+              'v2 ledger retains the exact Windows scope through its terminal receipt');
+            assert.equal(windowsJobProcessScope.inspect(launched.scope), 'exited');
+          }
+          throw new Error('ACK received, then the compact connection disconnected');
+        } finally {
+          if (compactChild.exitCode === null && compactChild.signalCode === null) await stopMaintenanceChild(compactChild, launched.scope);
+          await compactExited;
+          const run = store.getTask(thread.threadId)?.execution?.run;
+          if (run?.child?.pid === compactChild.pid) await request.onChildPid(undefined);
+        }
       },
       probeResume: async (request: any) => {
-        probeChild = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { stdio: 'ignore', windowsHide: true });
-        request.onChildPid(probeChild.pid);
-        const native = new NativeSessionLock(dir).acquire('codex', sessionId);
-        assert.equal(native, undefined, 'the active probe PID is persisted before another writer checks the session');
-        const execution = new TaskExecutionRegistry(dir);
-        assert.equal(execution.getOwner(thread.threadId)?.childPid, probeChild.pid);
-        assert.equal(roleLock.getOwner(thread.threadId)?.childPid, probeChild.pid);
-        probeWasTracked = true;
-        new CancellationRegistry(dir).request(thread.threadId, 'pause', 'pause during recovery probe', 'test');
+        probeCalls++;
+        probeStage = 'launch';
+        const launched = await launchMaintenanceChild(request);
+        probeStage = 'spawned';
+        probeChild = launched.child;
+        const childPid = probeChild.pid;
+        probeStage = `pid:${childPid || 'missing'}`;
+        assert.ok(childPid);
         const probeExited = new Promise<void>((resolve) => probeChild!.once('close', () => resolve()));
-        try { probeChild.kill(); } catch {}
-        await probeExited;
-        request.onChildPid(undefined);
-        assert.equal(execution.getOwner(thread.threadId)?.childPid, undefined);
-        assert.equal(roleLock.getOwner(thread.threadId)?.childPid, undefined);
-        probeWasCleared = true;
-        execution.dispose();
-        return false;
+        cleanups.push(() => { try { probeChild?.kill(); } catch {} });
+        try {
+          try {
+            await request.onChildPid(childPid, getProcessBirthId(childPid), probeChild);
+          probeStage = 'registered';
+            if (launched.scope) windowsJobProcessScope.allowStart(probeChild);
+          }
+          catch (error: any) { probeBindingError = String(error?.message || error); throw error; }
+          store.loadFromDisk();
+          const run = store.getTask(thread.threadId)?.execution?.run;
+          assert.equal(run?.child?.pid, childPid);
+          assert.equal(run?.child?.birthId, getProcessBirthId(childPid));
+          assert.equal(run?.subtrees?.some((tree: any) => tree.root.pid === childPid), true);
+          if (launched.scope) {
+            assert.equal(run?.processScopes?.some((scope: any) => scope.scopeId === launched.scope!.scopeId), true,
+              'controller reservation callback records the PID owner scope in the same v2 run');
+          }
+          await assert.rejects(
+            compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity),
+            /stale or invalid|protected run|child/i,
+            'a live maintenance subtree must prevent a second preparation from taking over the session',
+          );
+          probeWasTracked = true;
+          probeStage = 'tracked';
+          new CancellationRegistry(dir).request(thread.threadId, 'pause', 'pause during recovery probe', 'test');
+          await stopMaintenanceChild(probeChild, launched.scope);
+          await probeExited;
+          await request.onChildPid(undefined);
+          store.loadFromDisk();
+          assert.equal(store.getTask(thread.threadId)?.execution?.run?.child, undefined, 'the controller ACK follows actual child close');
+          assert.equal(store.getTask(thread.threadId)?.execution?.run?.unconfirmed, undefined);
+          if (launched.scope) assert.equal(windowsJobProcessScope.inspect(launched.scope), 'exited', 'scope receipt is terminal before the probe yields the session');
+          probeWasCleared = true;
+          return false;
+        } catch (error: any) {
+          probeFlowError = String(error?.message || error);
+          throw error;
+        } finally {
+          if (probeChild.exitCode === null && probeChild.signalCode === null) await stopMaintenanceChild(probeChild, launched.scope);
+          await probeExited;
+          const run = store.getTask(thread.threadId)?.execution?.run;
+          if (run?.child?.pid === probeChild.pid) await request.onChildPid(undefined);
+        }
       },
     };
-    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity);
     assert.match(prepared.pauseReason || '', /could not be proven healthy/);
-    assert.equal(store.getTask(thread.threadId)?.status, 'paused');
-    assert.equal(probeWasTracked, true);
-    assert.equal(probeWasCleared, true);
-    roleLock.release(roleLease);
+    store.loadFromDisk();
+    assert.equal(store.getTask(thread.threadId)?.status, 'paused', JSON.stringify(store.getTask(thread.threadId)?.interruption));
+    const failedThread = store.getTask(thread.threadId)!;
+    const failedOperation = failedThread.rounds[0].nativeSessionCompactions?.at(-1);
+    assert.equal(failedOperation?.phase, 'unknown', 'the failed native attempt is recorded as terminal unknown');
+    assert.equal(failedThread.rounds[0].tokenUsage?.components?.some((item) => item.id === failedOperation?.id), true,
+      'partial/unavailable native usage is durably attached to the operation round');
+    assert.equal(probeWasTracked, true, `read-only recovery probe must bind its live PID (calls=${probeCalls}, stage=${probeStage}): ${probeBindingError || probeFlowError || ''}`);
+    assert.equal(probeWasCleared, true, 'probe exit receipt must clear the bound PID');
   });
 
   test('auto mode compacts at the threshold only with an injected certified capability', async () => {
@@ -900,8 +1082,7 @@ describe('token usage - durability', () => {
     thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
     thread.nativeSessionCompaction = { developer: { sessionId, turnsSinceCompaction: 4, revision: 4 } };
     store.upsertTask(thread);
-    const roleLock = new TaskRoleLock(dir);
-    const roleLease = roleLock.tryAcquire(thread.threadId, 'developer')!;
+    const executionIdentity = await seedV2Run(store, dir, thread);
     saveBridgePolicy({ nativeSessionCompaction: { mode: 'auto' } }, dir);
     const detector = { resolveExecutable: () => process.execPath } as any;
     const compactor = new NativeSessionCompactor(store, detector, () => 'certified');
@@ -912,18 +1093,13 @@ describe('token usage - durability', () => {
       return { threadId: request.sessionId, nativeTurnId: 'native-turn-1', model: request.model, provider: 'test-provider', processExitCode: 0,
         usage: { id: request.operationId, kind: 'native_compaction', role: request.role, agent: 'codex', model: request.model, uncachedInputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.02, source: 'native_reported', available: true } };
     } };
-    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna');
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity);
     assert.equal(calls, 1, 'certified auto path invokes native compaction before resume');
-    assert.ok(prepared.lease);
     assert.equal(prepared.recoveryVersion, store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!.lastOperationId);
     assert.match(prepared.recoveryPrefix || '', /implement/);
     const stored = store.getTask(thread.threadId)!;
     assert.equal(stored.rounds[0].nativeSessionCompactions?.[0].phase, 'succeeded');
     assert.equal(stored.rounds[0].tokenUsage?.components?.some((item) => item.kind === 'native_compaction'), true);
-    new NativeSessionLock(dir).release(prepared.lease!);
-    if (prepared.executionLease?.owned) prepared.executionLease.registry.end(prepared.executionLease.registration);
-    prepared.executionLease?.registry.dispose();
-    roleLock.release(roleLease);
   });
 
   test('paused maintenance refuses a captured session without durable static ownership before adapter or artifacts', async () => {
@@ -954,6 +1130,8 @@ describe('token usage - durability', () => {
     const sessionId = '2f79e67e-31a4-4d83-a75b-9650e9b59b13';
     const thread = makeThread([{ round: 1, type: 'initial', prompt: 'maintain me', durationMs: 1, status: 'completed', timestamp: new Date().toISOString() }]);
     thread.status = 'paused'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
+    thread.workspace = testWorkspace(dir);
+    thread.artifactDir = path.join(dir, thread.threadId);
     thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
     const namespace = nativeSessionNamespace('codex');
     thread.nativeSessionAssignments = { developer: { namespace, sessionEpoch: 5 } };
@@ -963,29 +1141,46 @@ describe('token usage - durability', () => {
     assert.equal(new SessionOwnershipStore(dir).claim({ agent: 'codex', namespace, sessionId, threadId: thread.threadId, role: 'developer', sessionEpoch: 5 }).ok, true);
     const compactor = new NativeSessionCompactor(store, { resolveExecutable: () => process.execPath } as any, () => 'certified');
     (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'fixture', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
-    let observedRun: any;
-    (compactor as any).codex = { compact: async (request: any) => {
-      const active = store.getTask(thread.threadId)!;
-      observedRun = active.execution!.run;
-      assert.equal(active.status, 'paused');
-      assert.equal(active.execution!.purpose, undefined, 'business execution purpose is not rewritten');
-      assert.equal(active.execution!.generation, 12);
-      assert.equal(active.execution!.budget.spentActiveMs, 44_000);
-      assert.equal(active.execution!.run!.purpose, 'native_maintenance');
-      assert.equal(active.execution!.run!.role, 'developer');
-      assert.equal(active.execution!.run!.step, 'native_maintenance');
-      assert.equal(active.execution!.run!.state, 'starting');
-      assert.ok(active.execution!.run!.spawnIntentAt);
-      assert.equal(request.sessionId, sessionId);
-      assert.ok(request.timeoutMs > 0 && request.timeoutMs <= 76_000, 'native RPC receives only the remaining task budget and maintenance cap');
-      await request.onSpawnNotStarted();
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      return { threadId: sessionId, nativeTurnId: 'fixture-turn', model: request.model, provider: 'fixture', processExitCode: 0,
-        usage: { id: request.operationId, kind: 'native_compaction', role: 'developer', agent: 'codex', model: request.model, uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, source: 'native_reported', available: true } };
-    } };
-    const operation = await compactor.compactPausedTask(thread.threadId, 'developer');
-    assert.equal(observedRun?.purpose, 'native_maintenance');
-    assert.equal(operation.phase, 'succeeded');
+    const threadId = thread.threadId;
+    writeCodexRpcFixture(dir, sessionId);
+    const operationPromise = compactor.compactPausedTask(threadId, 'developer');
+    let observedScopes: any[] = [];
+    let observedChild: { pid: number; birthId: string } | undefined;
+    if (process.platform === 'win32') {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        store.loadFromDisk();
+        const active = store.getTask(threadId)?.execution?.run;
+        if (active?.purpose === 'native_maintenance' && active.processScopes?.length && active.child) {
+          observedScopes = active.processScopes;
+          if (active.child.birthId) observedChild = { pid: active.child.pid, birthId: active.child.birthId };
+          assert.equal(active.role, 'developer');
+          const activeControl = store.getTask(threadId)!.execution!;
+          assert.equal(activeControl.operationId, thread.execution!.operationId);
+          assert.equal(activeControl.generation, thread.execution!.generation);
+          assert.ok(active.child.pid > 0 && active.child.birthId, 'manual run binds the actual app-server PID and birth ID');
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      assert.equal(observedScopes.length > 0, true, 'manual native maintenance durably reserves its Windows Job scope before spawn');
+      assert.equal(observedScopes[0].threadId, threadId);
+      assert.equal(observedScopes[0].runId, store.getTask(threadId)!.execution!.run!.id);
+      assert.equal(observedScopes[0].operationId, thread.execution!.operationId);
+      assert.equal(observedScopes[0].generation, thread.execution!.generation);
+      const activeDeadline = Date.now() + 5_000;
+      while (Date.now() < activeDeadline && windowsJobProcessScope.inspect(observedScopes[0]) !== 'active') {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(windowsJobProcessScope.inspect(observedScopes[0]), 'active', 'the reserved scope binds the spawned Job before allowing the helper to continue');
+      const liveScope = inspectWindowsProcessScopeEvidence(observedScopes[0], {
+        threadId, runId: observedScopes[0].runId, operationId: thread.execution!.operationId,
+        generation: thread.execution!.generation, launchId: observedScopes[0].launchId,
+      });
+      assert.deepEqual(liveScope.launcher, observedChild, 'the persisted scope is bound to the run child PID and birth ID');
+    }
+    const operation = await operationPromise;
+    assert.equal(operation.phase, 'succeeded', JSON.stringify(operation));
     const after = store.getTask(thread.threadId)!;
     assert.equal(after.status, 'paused');
     assert.equal(after.execution!.run, undefined);
@@ -996,8 +1191,136 @@ describe('token usage - durability', () => {
     assert.equal(after.rounds[0].nativeSessionCompactions?.[0].phase, 'succeeded');
     assert.ok(after.rounds[0].nativeSessionCompactions?.[0].activeDurationMs! > 0);
     assert.equal(after.rounds[0].tokenUsage?.components?.some((component) => component.id === operation.id), true);
+    const usage = after.rounds[0].tokenUsage?.components?.find((component) => component.id === operation.id);
+    assert.equal(usage?.uncachedInputTokens, 15, 'real Codex RPC usage is awaited and durably recorded');
+    assert.equal(usage?.cacheReadTokens, 10);
+    assert.equal(usage?.cacheWriteTokens, 5);
+    assert.equal(usage?.outputTokens, 7);
+    if (process.platform === 'win32') {
+      const exitReceipt = inspectWindowsProcessScopeEvidence(observedScopes[0], {
+        threadId, runId: observedScopes[0].runId, operationId: thread.execution!.operationId,
+        generation: thread.execution!.generation, launchId: observedScopes[0].launchId,
+      });
+      assert.equal(exitReceipt.state, 'exited');
+      assert.equal(exitReceipt.result, 'exited', 'the durable scope has a matching actual process exit receipt');
+    }
     assert.equal(fs.existsSync(path.join(dir, 'roles')), false, 'v2 native maintenance is admitted by its run, not a Bridge role lock');
     assert.equal(fs.existsSync(path.join(dir, 'native-sessions')), false, 'v2 native maintenance does not create a Bridge session lease');
+  });
+
+  test('paused native maintenance awaits usage persistence before cancellation and retains the measured component', async () => {
+    const { store, dir } = makeStore();
+    const sessionId = '6fb5521f-0f2a-4f75-baf2-0143fc90e887';
+    const thread = makeThread([{ round: 1, type: 'initial', prompt: 'maintain then cancel', durationMs: 1, status: 'completed', timestamp: new Date().toISOString() }]);
+    thread.status = 'paused'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
+    thread.workspace = testWorkspace(dir);
+    thread.artifactDir = path.join(dir, thread.threadId);
+    thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
+    const namespace = nativeSessionNamespace('codex');
+    thread.nativeSessionAssignments = { developer: { namespace, sessionEpoch: 6 } };
+    thread.execution = { version: 2, revision: 2, operationId: 'cancel-me', phase: 'develop', round: 1,
+      generation: 13, attempt: 1, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 1_000, maxAutoRetries: 2 } };
+    store.upsertTask(thread);
+    assert.equal(new SessionOwnershipStore(dir).claim({ agent: 'codex', namespace, sessionId, threadId: thread.threadId, role: 'developer', sessionEpoch: 6 }).ok, true);
+    writeCodexRpcFixture(dir, sessionId);
+    const compactor = new NativeSessionCompactor(store, { resolveExecutable: () => process.execPath } as any, () => 'certified');
+    (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'fixture', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
+    const registry = new CancellationRegistry(dir);
+    const adapter = (compactor as any).codex;
+    const compact = adapter.compact.bind(adapter);
+    adapter.compact = (request: any) => compact({ ...request, onUsage: async (usage: any) => {
+      await request.onUsage(usage);
+      assert.ok(store.getTask(thread.threadId)!.rounds[0].tokenUsage?.components?.some((component) => component.id === request.operationId),
+        'the callback ACKs only after the measured usage component is durable');
+      registry.request(thread.threadId, 'pause', 'cancel after usage is persisted', 'test', {
+        runId: store.getTask(thread.threadId)!.execution!.run!.id,
+        operationId: store.getTask(thread.threadId)!.execution!.operationId,
+        generation: store.getTask(thread.threadId)!.execution!.generation,
+      });
+    } });
+
+    const operation = await compactor.compactPausedTask(thread.threadId, 'developer');
+    assert.equal(operation.phase, 'interrupted', JSON.stringify(operation));
+    assert.equal(operation.errorCode, 'CANCELLED');
+    const after = store.getTask(thread.threadId)!;
+    assert.equal(after.status, 'paused');
+    assert.equal(after.execution!.run, undefined, 'confirmed process exit safely settles the paused maintenance run');
+    const usage = after.rounds[0].tokenUsage?.components?.find((component) => component.id === operation.id);
+    assert.equal(usage?.uncachedInputTokens, 15);
+    assert.equal(usage?.cacheReadTokens, 10);
+    assert.equal(usage?.cacheWriteTokens, 5);
+    assert.equal(usage?.outputTokens, 7);
+    assert.equal(after.rounds[0].nativeSessionCompactions?.find((item) => item.id === operation.id)?.phase, 'interrupted');
+  });
+
+  test('late pause after both Codex process scopes exit durably settles the manual operation', { skip: process.platform !== 'win32' }, async () => {
+    const { store, dir } = makeStore();
+    const sessionId = '905acfef-9455-4776-81f2-8e8cf447915b';
+    const thread = makeThread([{ round: 1, type: 'initial', prompt: 'late pause after verifier exit', durationMs: 1, status: 'completed', timestamp: new Date().toISOString() }]);
+    thread.status = 'paused'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
+    thread.workspace = testWorkspace(dir);
+    thread.artifactDir = path.join(dir, thread.threadId);
+    thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
+    const namespace = nativeSessionNamespace('codex');
+    thread.nativeSessionAssignments = { developer: { namespace, sessionEpoch: 17 } };
+    thread.execution = { version: 2, revision: 1, operationId: 'late-pause-run', phase: 'develop', round: 1,
+      generation: 23, attempt: 1, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 2_000, maxAutoRetries: 2 } };
+    store.upsertTask(thread);
+    assert.equal(new SessionOwnershipStore(dir).claim({ agent: 'codex', namespace, sessionId, threadId: thread.threadId, role: 'developer', sessionEpoch: 17 }).ok, true);
+    writeCodexRpcFixture(dir, sessionId);
+    const compactor = new NativeSessionCompactor(store, { resolveExecutable: () => process.execPath } as any, () => 'certified');
+    (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'fixture', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
+    const cancellation = new CancellationRegistry(dir);
+    let latePauseTriggered = false;
+    let confirmedScopes: any[] = [];
+    const originalTransition = (store as any).transitionExecution.bind(store);
+    (store as any).transitionExecution = async (...args: any[]) => {
+      const result = await originalTransition(...args);
+      const current = store.getTask(thread.threadId);
+      const run = current?.execution?.run;
+      if (!latePauseTriggered && run?.purpose === 'native_maintenance' && run.processScopes?.length === 2 &&
+          !run.child && !run.spawnIntentAt && !run.unconfirmed && !run.settlementPending &&
+          run.processScopes.every((scope) => inspectWindowsProcessScopeEvidence(scope, {
+            threadId: thread.threadId, runId: run.id, operationId: current!.execution!.operationId,
+            generation: current!.execution!.generation, launchId: scope.launchId!,
+          }).state === 'exited')) {
+        latePauseTriggered = true;
+        confirmedScopes = run.processScopes.map((scope) => ({ ...scope }));
+        const measured = current!.rounds[0].tokenUsage?.components?.find((component) => component.id === run.id);
+        assert.equal(measured?.uncachedInputTokens, 15, 'usage was durably acknowledged before verifier exit');
+        cancellation.request(thread.threadId, 'pause', 'pause after Codex verifier exit', 'test', {
+          runId: run.id, operationId: current!.execution!.operationId, generation: current!.execution!.generation,
+        });
+      }
+      return result;
+    };
+
+    const operation = await compactor.compactPausedTask(thread.threadId, 'developer');
+    assert.equal(latePauseTriggered, true, 'the cancellation lands after both real Codex scopes have exit receipts');
+    assert.equal(operation.phase, 'interrupted', JSON.stringify(operation));
+    assert.equal(operation.errorCode, 'CANCELLED');
+    const after = store.getTask(thread.threadId)!;
+    assert.equal(after.status, 'paused');
+    assert.equal(after.execution!.run, undefined, 'the same maintenance run settles after both process exits are proven');
+    assert.ok(after.execution!.budget.spentActiveMs > 2_000, 'settlement retains the maintenance time already consumed');
+    const persisted = after.rounds[0].nativeSessionCompactions?.find((item) => item.id === operation.id);
+    assert.equal(persisted?.phase, 'interrupted');
+    assert.equal(persisted?.errorCode, 'CANCELLED');
+    assert.equal(confirmedScopes.length, 2);
+    for (const scope of confirmedScopes) {
+      const receipt = inspectWindowsProcessScopeEvidence(scope, {
+        threadId: thread.threadId, runId: scope.runId!, operationId: thread.execution!.operationId,
+        generation: thread.execution!.generation, launchId: scope.launchId!,
+      });
+      assert.equal(scope.runId, operation.id);
+      assert.equal(receipt.state, 'exited');
+      assert.equal(receipt.result, 'exited');
+    }
+    const usage = after.rounds[0].tokenUsage?.components?.find((component) => component.id === operation.id);
+    assert.equal(usage?.uncachedInputTokens, 15);
+    assert.equal(usage?.cacheReadTokens, 10);
+    assert.equal(usage?.cacheWriteTokens, 5);
+    assert.equal(usage?.outputTokens, 7);
   });
 
   test('paused native maintenance refuses an exhausted task budget before artifacts, capability probe, or RPC', async () => {
@@ -1260,74 +1583,72 @@ describe('token usage - durability', () => {
     const thread = makeThread([{ round: 1, type: 'initial', prompt: 'continue', durationMs: 1, status: 'running', timestamp: new Date().toISOString() }]);
     thread.status = 'running'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
     thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
-    thread.execution = { version: 2, revision: 2, operationId: 'live-business-op', phase: 'develop', round: 1, generation: 4,
-      attempt: 1, autoRetriesUsed: 0, budget: { limitMs: 120_000, spentActiveMs: 17_000, maxAutoRetries: 2 },
-      run: { id: 'live-run-id', owner: { pid: process.pid }, role: 'developer', step: 'develop', state: 'active', startedAt: new Date().toISOString() } };
     thread.nativeSessionCompaction = { developer: { sessionId, turnsSinceCompaction: 4, revision: 4 } };
     store.upsertTask(thread);
-    const roles = new TaskRoleLock(dir); const roleLease = roles.tryAcquire(thread.threadId, 'developer')!;
-    const native = new NativeSessionLock(dir); const nativeLease = native.acquire('codex', sessionId)!;
+    const executionIdentity = await seedV2Run(store, dir, thread);
+    saveBridgePolicy({ nativeSessionCompaction: { mode: 'auto' } }, dir);
     const compactor = new NativeSessionCompactor(store, { resolveExecutable: () => process.execPath } as any, () => 'certified');
+    (compactor as any).capabilityIdentity = () => ({ agent: 'codex', executablePath: process.execPath, executableVersion: 'fixture',
+      providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
     let observations = 0;
     (compactor as any).codex = { compact: async (request: any) => {
       observations++;
       const active = store.getTask(thread.threadId)!;
-      assert.equal(active.execution!.run!.id, 'live-run-id');
+      assert.equal(active.execution!.run!.id, executionIdentity.runId);
       assert.equal(active.execution!.run!.step, 'native_maintenance');
-      assert.equal(active.execution!.operationId, 'live-business-op');
-      assert.equal(active.execution!.generation, 4);
+      assert.equal(active.execution!.operationId, executionIdentity.operationId);
+      assert.equal(active.execution!.generation, executionIdentity.generation);
       return { threadId: sessionId, nativeTurnId: 'automatic-turn', model: request.model, provider: 'fixture', processExitCode: 0 };
     } };
-    try {
-      const result = await (compactor as any).compactAutomatically(thread, 'developer', 'codex', 'gpt-6-luna', sessionId, nativeLease,
-        { sessionId, turnsSinceCompaction: 4, revision: 4 },
-        { agent: 'codex', executablePath: process.execPath, executableVersion: 'fixture', providerRoute: 'subscription-default', providerId: 'openai', model: 'gpt-6-luna' });
-      assert.equal(result.warning, undefined);
-      assert.equal(observations, 1);
-      const after = store.getTask(thread.threadId)!;
-      assert.equal(after.status, 'running');
-      assert.equal(after.execution!.run!.id, 'live-run-id');
-      assert.equal(after.execution!.run!.step, 'develop');
-      assert.equal(after.execution!.generation, 4);
-      assert.equal(after.execution!.budget.spentActiveMs, 17_000);
-    } finally { native.release(nativeLease); roles.release(roleLease); }
+    const prepared = await compactor.prepareBeforeResume(thread.threadId, 'developer', 'gpt-6-luna', false, executionIdentity);
+    assert.equal(observations, 1);
+    assert.ok(prepared.recoveryPrefix);
+    const after = store.getTask(thread.threadId)!;
+    assert.equal(after.status, 'running');
+    assert.equal(after.execution!.run!.id, executionIdentity.runId);
+    assert.equal(after.execution!.run!.step, 'business');
+    assert.equal(after.execution!.generation, executionIdentity.generation);
   });
 
-  test('native automatic compaction events are consumed once and an immediate repeat disables auto maintenance', () => {
-    const { store } = makeStore();
+  test('native automatic compaction events are consumed once and an immediate repeat disables auto maintenance', async () => {
+    const { store, dir } = makeStore();
     const sessionId = '389669bb-95b0-4d1e-a243-9e23da799ed8';
     const thread = makeThread([{ round: 1, type: 'initial', prompt: 'p', durationMs: 1, status: 'completed', timestamp: new Date().toISOString() }]);
+    thread.status = 'running'; thread.targetAgent = 'codex'; thread.targetModel = 'gpt-6-luna';
     thread.receiverSessionId = sessionId; thread.receiverSessionCaptured = true;
     thread.nativeSessionCompaction = { developer: { sessionId, turnsSinceCompaction: 0, lastOperationId: 'native-op', revision: 3 } };
     thread.rounds[0].nativeSessionCompactions = [{ id: 'native-op', role: 'developer', agent: 'codex', sessionId, reason: 'turn_budget', phase: 'succeeded', revision: 2, startedAt: new Date().toISOString(), recoveryPath: '', logPath: '' } as any];
     store.upsertTask(thread);
+    const executionIdentity = await seedV2Run(store, dir, thread);
     const compactor = new NativeSessionCompactor(store, {} as any);
     const event = JSON.stringify({ method: 'item/completed', params: { threadId: sessionId, turnId: 'turn-1', item: { id: 'compact-item', type: 'contextCompaction' } } });
-    compactor.recordNativeAutoCompactionEvents(thread.threadId, 'developer', sessionId, `${event}\n${event}`);
-    compactor.recordNativeAutoCompactionEvents(thread.threadId, 'developer', sessionId, event);
+    await compactor.recordNativeAutoCompactionEvents(thread.threadId, 'developer', sessionId, `${event}\n${event}`, executionIdentity);
+    await compactor.recordNativeAutoCompactionEvents(thread.threadId, 'developer', sessionId, event, executionIdentity);
     const cursor = store.getTask(thread.threadId)!.nativeSessionCompaction!.developer!;
     assert.deepEqual(cursor.recentNativeAutoCompactionEventIds, [`${sessionId}:turn-1:compact-item`]);
     assert.equal(cursor.turnsSinceCompaction, 0);
     assert.match(cursor.autoDisabledReason || '', /ineffective/);
   });
 
-  test('missing maintenance usage is partial and cannot erase an already measured operation', () => {
-    const { store } = makeStore();
+  test('missing maintenance usage is partial and cannot erase an already measured operation', async () => {
+    const { store, dir } = makeStore();
     const thread = makeThread([{ round: 1, type: 'initial', prompt: 'p', durationMs: 1, status: 'completed', timestamp: new Date().toISOString(), tokenUsage: usage(100) }]);
+    thread.status = 'reviewing';
     store.upsertTask(thread);
+    const executionIdentity = await seedV2Run(store, dir, thread, 'reviewer');
     const compactor = new NativeSessionCompactor(store, {} as any);
     const record = (compactor as any).recordMaintenanceUsage.bind(compactor);
-    record(thread.threadId, 1, 'operation-usage', 'reviewer', 'claude_code', 'sonnet');
+    await record(thread.threadId, 1, 'operation-usage', 'reviewer', 'claude_code', 'sonnet', executionIdentity, thread.reviewerSessionId);
     let saved = store.getTask(thread.threadId)!.rounds[0].tokenUsage!;
     const unavailable = saved.components!.find((component) => component.id === 'operation-usage')!;
     assert.equal(unavailable.available, false);
     assert.equal(unavailable.partial, true);
     assert.equal(aggregateThreadTokenUsage(store.getTask(thread.threadId)!.rounds).totalTokens, 100);
-    record(thread.threadId, 1, 'operation-usage', 'reviewer', 'claude_code', 'sonnet', {
+    await record(thread.threadId, 1, 'operation-usage', 'reviewer', 'claude_code', 'sonnet', executionIdentity, thread.reviewerSessionId, {
       id: 'operation-usage', kind: 'native_compaction', role: 'reviewer', agent: 'claude_code', model: 'sonnet',
       uncachedInputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01, source: 'native_reported', available: true,
     });
-    record(thread.threadId, 1, 'operation-usage', 'reviewer', 'claude_code', 'sonnet');
+    await record(thread.threadId, 1, 'operation-usage', 'reviewer', 'claude_code', 'sonnet', executionIdentity, thread.reviewerSessionId);
     saved = store.getTask(thread.threadId)!.rounds[0].tokenUsage!;
     assert.equal(aggregateThreadTokenUsage(store.getTask(thread.threadId)!.rounds).totalTokens, 122);
     assert.equal(saved.costUsd, 0.01);

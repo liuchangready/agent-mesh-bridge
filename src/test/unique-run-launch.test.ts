@@ -1,4 +1,4 @@
-import * as assert from 'node:assert';
+﻿import * as assert from 'node:assert';
 import * as child_process from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -7,12 +7,11 @@ import { once } from 'node:events';
 import { test, describe } from 'node:test';
 
 import { TaskStore } from '../bridge/task-store';
+import { CancellationRegistry } from '../bridge/cancellation-registry';
 import {
   ExecutionController,
 } from '../bridge/execution-controller';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
-import { TaskRoleLock } from '../bridge/task-role-lock';
-import { NativeSessionLock } from '../bridge/native-session-lock';
 import { nativeSessionNamespace, SessionOwnershipStore } from '../bridge/session-ownership';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
@@ -49,6 +48,7 @@ import {
 } from '../bridge/process-binding';
 import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { AgentDetector } from '../bridge/agent-detector';
+import { windowsJobProcessScope } from '../bridge/process-scope';
 import { testWorkspace } from './workspace-fixture';
 
 function createTempDir(prefix: string): string {
@@ -708,8 +708,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       const mockRunner: any = { execute: async () => assert.fail('Should not spawn') };
       const controller = new ExecutionController(
         store,
@@ -754,8 +752,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       const mockRunner: any = { execute: async () => assert.fail('Should not spawn') };
       const controller = new ExecutionController(
         store,
@@ -800,8 +796,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       const mockRunner: any = { execute: async () => assert.fail('Should not spawn') };
       const controller = new ExecutionController(
         store,
@@ -848,8 +842,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       const mockRunner: any = { execute: async () => assert.fail('Should not spawn') };
       const controller = new ExecutionController(
         store,
@@ -1022,8 +1014,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       const thread = createV2Thread(threadId, storageDir, 'develop');
       store.upsertTask(thread);
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       const originalAttachChild = registry.attachChildPid.bind(registry);
       (registry as any).attachChildPid = async (pid: number | undefined, registration: any) => {
         if (pid === undefined) unbindCalls++;
@@ -1326,8 +1316,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       let spawnAttempted = false;
 
       const mockRunner: any = {
@@ -1393,8 +1381,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       let spawnAttempted = false;
 
       const mockRunner: any = {
@@ -1452,8 +1438,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
 
       let registeredPid: number | undefined;
       let workerFinished = false;
@@ -1582,125 +1566,96 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
     }
   });
 
-  test('V2 leaves stale Bridge session leases untouched and retains runs when merge release is unconfirmed', async (t) => {
-    const runReleaseFailure = async (kind: 'session' | 'merge') => {
-      const storageDir = createTempDir(`release-unconfirmed-${kind}`);
-      const threadId = `thread_release_unconfirmed_${kind}`;
-      const store = new TaskStore(storageDir);
-      let controller: ExecutionController | undefined;
-      const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  test('V2 retains the run when merge release is unconfirmed', async (t) => {
+    const storageDir = createTempDir('release-unconfirmed-merge');
+    const threadId = 'thread_release_unconfirmed_merge';
+    const store = new TaskStore(storageDir);
+    let controller: ExecutionController | undefined;
+    const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+    try {
+      const thread = createV2Thread(threadId, storageDir, 'merge');
+      const repo = path.join(storageDir, 'repo');
+      initRepo(repo);
+      thread.worktree = createTaskWorktree(resolveGitRepository(repo, storageDir), threadId, storageDir);
+      thread.workspace = testWorkspace(thread.worktree.path);
+      thread.queuePhase = 'merge';
+      seedTestMergeLockProtocol(storageDir);
+      process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+      store.upsertTask(thread);
+
+      const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
+      let releaseAttempted = false;
+      let releaseRequested = false;
+      let outcomeCount = 0;
+      let resolveUnconfirmed!: () => void;
+      const unconfirmed = new Promise<void>((resolve) => { resolveUnconfirmed = resolve; });
+      const originalTransition = store.transitionExecution.bind(store);
+      store.transitionExecution = async (...args: any[]) => {
+        const result = await (originalTransition as any)(...args);
+        if (result?.execution?.run?.state === 'stopping' && result.execution.run.unconfirmed) {
+          resolveUnconfirmed();
+        }
+        return result;
+      };
+
+      const runner: any = {
+        execute: async () => ({
+          exitCode: 0,
+          stdout: 'completed',
+          stderr: '',
+          extractedOutput: 'completed',
+          durationMs: 1,
+        }),
+      };
+      const fakeMergeLock = {
+        acquire: async () => () => { releaseRequested = true; },
+        getActiveHelperEvidence: () => ({ pid: process.pid, birthId: getProcessBirthId(process.pid), channelPath: path.join(storageDir, 'fake-helper-channel') }),
+        releaseAndConfirm: async (release: (() => void) | undefined) => {
+          releaseAttempted = true;
+          release?.();
+          return false;
+        },
+      } satisfies Pick<MeshFileLock, 'acquire' | 'getActiveHelperEvidence' | 'releaseAndConfirm'>;
+      t.mock.method(MeshFileLock.prototype, 'acquire', fakeMergeLock.acquire);
+      t.mock.method(MeshFileLock.prototype, 'getActiveHelperEvidence', fakeMergeLock.getActiveHelperEvidence);
+      t.mock.method(MeshFileLock.prototype, 'releaseAndConfirm', fakeMergeLock.releaseAndConfirm);
+      controller = new ExecutionController(
+        store,
+        runner,
+        {} as any,
+        undefined,
+        registry,
+        { storageDir, standingScanIntervalMs: 0 },
+      );
+      (controller as any).executeMergeAdapter = async () => ({ ok: true });
+      (controller as any).handlePhaseOutcome = async () => { outcomeCount++; };
+
+      const started = await controller.startExecution(threadId, 'merge');
+      assert.strictEqual(started.started, true);
+      let timer: NodeJS.Timeout | undefined;
       try {
-        const thread = createV2Thread(threadId, storageDir, kind === 'merge' ? 'merge' : 'develop');
-        if (kind === 'merge') {
-          const repo = path.join(storageDir, 'repo');
-          initRepo(repo);
-          thread.worktree = createTaskWorktree(resolveGitRepository(repo, storageDir), threadId, storageDir);
-          thread.workspace = testWorkspace(thread.worktree.path);
-          thread.queuePhase = 'merge';
-          seedTestMergeLockProtocol(storageDir);
-          process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
-        }
-        store.upsertTask(thread);
-
-        const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-        const roleLock = new TaskRoleLock(storageDir);
-        const sessionLock = new NativeSessionLock(storageDir);
-        let staleSessionLease: ReturnType<NativeSessionLock['acquire']> | undefined;
-        let staleSessionLeaseBytes: string | undefined;
-        let releaseAttempted = false;
-        let releaseRequested = false;
-        let outcomeCount = 0;
-        let resolveUnconfirmed!: () => void;
-        const unconfirmed = new Promise<void>((resolve) => { resolveUnconfirmed = resolve; });
-        const originalTransition = store.transitionExecution.bind(store);
-        store.transitionExecution = async (...args: any[]) => {
-          const result = await (originalTransition as any)(...args);
-          if (result?.execution?.run?.state === 'stopping' && result.execution.run.unconfirmed) {
-            resolveUnconfirmed();
-          }
-          return result;
-        };
-
-        const runner: any = {
-          execute: async () => ({
-            exitCode: 0,
-            stdout: 'completed',
-            stderr: '',
-            extractedOutput: 'completed',
-            durationMs: 1,
-          }),
-        };
-        const fakeMergeLock = {
-          acquire: async () => () => { releaseRequested = true; },
-          getActiveHelperEvidence: () => ({ pid: process.pid, birthId: getProcessBirthId(process.pid), channelPath: path.join(storageDir, 'fake-helper-channel') }),
-          releaseAndConfirm: async (release: (() => void) | undefined) => {
-            releaseAttempted = true;
-            release?.();
-            return false;
-          },
-        } satisfies Pick<MeshFileLock, 'acquire' | 'getActiveHelperEvidence' | 'releaseAndConfirm'>;
-        if (kind === 'merge') {
-          t.mock.method(MeshFileLock.prototype, 'acquire', fakeMergeLock.acquire);
-          t.mock.method(MeshFileLock.prototype, 'getActiveHelperEvidence', fakeMergeLock.getActiveHelperEvidence);
-          t.mock.method(MeshFileLock.prototype, 'releaseAndConfirm', fakeMergeLock.releaseAndConfirm);
-        }
-        controller = new ExecutionController(
-          store,
-          runner,
-          {} as any,
-          undefined,
-          registry,
-          { storageDir, standingScanIntervalMs: 0 },
-        );
-        if (kind === 'session') {
-          staleSessionLease = sessionLock.acquire(thread.targetAgent, thread.receiverSessionId!);
-          assert.ok(staleSessionLease);
-          staleSessionLeaseBytes = fs.readFileSync(staleSessionLease.path, 'utf8');
-          (sessionLock as any).release = () => { releaseAttempted = true; return false; };
-        } else {
-          (controller as any).executeMergeAdapter = async () => ({ ok: true });
-        }
-        (controller as any).handlePhaseOutcome = async () => { outcomeCount++; };
-
-        const started = await controller.startExecution(threadId, kind === 'merge' ? 'merge' : undefined);
-        assert.strictEqual(started.started, true);
-        if (kind === 'session') {
-          const deadline = Date.now() + 10_000;
-          while (outcomeCount === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-          assert.strictEqual(outcomeCount, 1, 'the v2 developer run completes without consulting a Bridge session lease');
-          assert.strictEqual(releaseAttempted, false, 'v2 must not release or rewrite a legacy session lease');
-          assert.strictEqual(fs.readFileSync(staleSessionLease!.path, 'utf8'), staleSessionLeaseBytes);
-          assert.strictEqual(roleLock.getOwner(threadId), undefined, 'v2 must not create a Bridge role lock');
-          return;
-        }
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          const deadline = new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error('Timed out waiting for the unconfirmed merge release to be recorded.')), 10_000);
-          });
-          await Promise.race([unconfirmed, deadline]);
-        } finally {
-          clearTimeout(timer);
-        }
-        store.ensureUpToDate();
-        const stopped = store.getTask(threadId);
-        assert.strictEqual(stopped?.execution?.run?.state, 'stopping');
-        assert.strictEqual(stopped?.execution?.run?.unconfirmed, true);
-        assert.strictEqual(outcomeCount, 0, `${kind} release failure must suppress phase outcome`);
-        assert.strictEqual(releaseAttempted, true);
-        assert.strictEqual(releaseRequested, true);
-        assert.ok(registry.getOwner(threadId), 'execution registration remains until release is confirmed');
+        const deadline = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('Timed out waiting for the unconfirmed merge release to be recorded.')), 10_000);
+        });
+        await Promise.race([unconfirmed, deadline]);
       } finally {
-        if (previousMergeProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
-        else process.env.MESH_MERGE_LOCK_PROTOCOL = previousMergeProtocol;
-        controller?.dispose();
-        store.dispose();
-        cleanTempDir(storageDir);
+        clearTimeout(timer);
       }
-    };
-
-    await runReleaseFailure('session');
-    await runReleaseFailure('merge');
+      store.ensureUpToDate();
+      const stopped = store.getTask(threadId);
+      assert.strictEqual(stopped?.execution?.run?.state, 'stopping');
+      assert.strictEqual(stopped?.execution?.run?.unconfirmed, true);
+      assert.strictEqual(outcomeCount, 0, 'unconfirmed merge release must suppress phase outcome');
+      assert.strictEqual(releaseAttempted, true);
+      assert.strictEqual(releaseRequested, true);
+      assert.ok(registry.getOwner(threadId), 'execution registration remains until release is confirmed');
+    } finally {
+      if (previousMergeProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+      else process.env.MESH_MERGE_LOCK_PROTOCOL = previousMergeProtocol;
+      controller?.dispose();
+      store.dispose();
+      cleanTempDir(storageDir);
+    }
   });
 
   test('MeshFileLock release confirmation waits for the OS helper to release its lease', { skip: process.platform === 'win32' }, async () => {
@@ -2200,8 +2155,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
 
       const mockRunner: any = {
         execute: async () => ({ exitCode: 0, stdout: '', stderr: '', extractedOutput: '', durationMs: 0 }),
@@ -2250,8 +2203,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
 
       let runnerSpawned = false;
       const mockRunner: any = {
@@ -2403,8 +2354,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
 
       const controller = new ExecutionController(
         store,
@@ -2522,8 +2471,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
 
       // The external control process has exited now!
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
 
       const controller = new ExecutionController(
         store,
@@ -2847,9 +2794,21 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
   test('Defect 3: AutonomousRunner with controlled child command verifies early exit and binding timing', async () => {
     const storageDir = createTempDir('runner-controlled-child');
     const threadId = 'thread_runner_controlled';
+    const store = new TaskStore(storageDir);
+    const task = createV2Thread(threadId, storageDir, 'develop');
+    task.status = 'running';
+    task.receiverSessionId = '';
+    task.receiverSessionCaptured = false;
+    task.artifactDir = path.join(storageDir, threadId);
+    fs.mkdirSync(task.artifactDir, { recursive: true });
+    const identity = { runId: `run_${threadId}`, operationId: task.execution!.operationId, generation: 1,
+      phase: 'develop' as const, round: 1, role: 'developer' as const };
+    task.execution!.run = { id: identity.runId, threadId, operationId: identity.operationId, generation: 1,
+      owner: { pid: process.pid, birthId: getProcessBirthId(process.pid) }, role: 'developer', step: 'spawning', state: 'active', startedAt: new Date().toISOString() };
+    store.upsertTask(task);
 
     try {
-      const runner = new AutonomousRunner(new AgentDetector());
+      const runner = new AutonomousRunner(new AgentDetector(), undefined, new CancellationRegistry(storageDir), store);
 
       let onChildPidCalledWithPid = false;
       let onChildPidCalledWithUndefined = false;
@@ -2879,6 +2838,18 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
           args: ['-e', script],
           stdinPayload: 'hello from test\n',
         },
+        executionIdentity: identity,
+        artifactDir: task.artifactDir,
+        onProcessScopeReserved: async (scope) => {
+          store.loadFromDisk();
+          const fresh = store.getTask(threadId)!;
+          await store.transitionExecution(threadId, fresh.execution!.revision, (current) => {
+            const run = current.execution?.run;
+            if (!run || run.id !== identity.runId) throw new Error('Scope reservation lost the test run.');
+            run.processScopes ||= [];
+            run.processScopes.push(scope);
+          });
+        },
         onChildPid: async (pid, childProc) => {
           if (pid) {
             onChildPidCalledWithPid = true;
@@ -2889,10 +2860,32 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
                 resolveChildClose();
               });
             }
+            const birthId = getProcessBirthId(pid);
+            assert.ok(birthId);
+            store.loadFromDisk();
+            const before = store.getTask(threadId)!;
+            await store.transitionExecution(threadId, before.execution!.revision, (current) => {
+              const run = current.execution?.run;
+              if (!run || run.id !== identity.runId) throw new Error('PID registration lost the test run.');
+              run.child = { pid, birthId };
+              run.registeredAt = new Date().toISOString();
+              run.subtrees = [{ root: { pid, birthId }, descendants: [], sampledAt: new Date().toISOString() }];
+            });
+            if (childProc) windowsJobProcessScope.allowStart(childProc);
             // Suspend registration ACK before child close is handled
             await registrationAckBarrier;
           } else {
             onChildPidCalledWithUndefined = true;
+            store.loadFromDisk();
+            const before = store.getTask(threadId)!;
+            assert.equal(before.execution?.run?.child && probeProcessIdentity(before.execution.run.child.pid, before.execution.run.child.birthId || ''), 'exited');
+            await store.transitionExecution(threadId, before.execution!.revision, (current) => {
+              const run = current.execution?.run;
+              if (!run || run.id !== identity.runId) throw new Error('PID exit receipt lost the test run.');
+              run.child = undefined;
+              run.subtrees = undefined;
+              run.registeredAt = undefined;
+            });
           }
         },
       });
@@ -2915,6 +2908,7 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       assert.strictEqual(result.exitCode, 0);
       assert.ok(result.stdout.includes('ACK:hello from test'));
     } finally {
+      store.dispose();
       cleanTempDir(storageDir);
     }
   });
@@ -3087,8 +3081,6 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       store.upsertTask(thread);
 
       const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-      const roleLock = new TaskRoleLock(storageDir);
-      const sessionLock = new NativeSessionLock(storageDir);
       const originalAttachChild = registry.attachChildPid.bind(registry);
       (registry as any).attachChildPid = async (pid: number | undefined, registration: any) => {
         if (pid === undefined) unbindCalled = true;

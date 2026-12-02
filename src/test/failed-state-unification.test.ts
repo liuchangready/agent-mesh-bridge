@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { DelegationThread, enterTaskFailure, clearTaskFailure, isMergePending } from '../bridge/types';
 import { TaskStore, normalizeThread } from '../bridge/task-store';
+import { TaskArchiveService } from '../bridge/task-archive';
 import { archiveThreadData, selectTasksToArchive, ensureFinalSummary } from '../bridge/task-summary';
 import { progressSignature } from '../bridge/caller-poll-guard';
 import { CallbackManager } from '../bridge/callback-manager';
@@ -93,12 +94,12 @@ test('failure revisions protect persisted failure and recovered state from stale
   } finally { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('merge failures cannot be archived even without worktree metadata and filters preserve stage', () => {
+test('merge failures cannot be archived even without worktree metadata and filters preserve stage', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-failure-retention-')); const store = new TaskStore(root);
   try {
     const item = task(root); enterTaskFailure(item, { stage: 'merge', reason: 'conflict', at: item.updatedAt }); store.upsertTask(item);
     assert.equal(archiveThreadData(structuredClone(item)), false); assert.deepEqual(selectTasksToArchive([item], 0), []);
-    assert.equal(store.archiveTask(item.threadId), undefined);
+    assert.deepEqual(await new TaskArchiveService(store, { keepRecent: 0 }).run(), []);
     const incomplete = structuredClone(item); incomplete.worktree = { path: '', mainPath: root };
     assert.equal(isMergePending(incomplete), true); assert.equal(archiveThreadData(incomplete), false);
     assert.equal(store.listTasks(10, 'active').length, 1); assert.equal(store.listTasks(10, 'merge_failed').length, 1);
@@ -111,12 +112,12 @@ test('merge failures cannot be archived even without worktree metadata and filte
   } finally { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('an old writer cannot restore rounds after archival', () => {
+test('an old writer cannot restore rounds after archival', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-archived-stale-')); const store = new TaskStore(root);
   try {
     const item = task(root); item.status = 'completed'; item.rounds[0].status = 'completed'; store.upsertTask(item);
     const stale = structuredClone(item);
-    assert.ok(store.archiveTask(item.threadId));
+    assert.deepEqual(await new TaskArchiveService(store, { keepRecent: 0 }).run(), [item.threadId]);
     store.upsertTask(stale);
     const saved = store.getTask(item.threadId)!;
     assert.ok(saved.archivedAt); assert.deepEqual(saved.rounds, []);

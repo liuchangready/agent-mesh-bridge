@@ -14,7 +14,6 @@ import { DEFAULT_ARCHIVE_KEEP_RECENT, archiveCompletedTaskLogs, removeTaskArtifa
 import { getProcessBirthId } from './platform';
 import * as path from 'path';
 import { SessionOwnershipStore, nativeSessionNamespace } from './session-ownership';
-import { collectThreadSessionRefs } from './native-session-cleanup';
 
 export interface TaskArchiveOptions {
   /** How many newest tasks stay unarchived. Defaults to 20. */
@@ -40,54 +39,57 @@ export class TaskArchiveService {
     const archived: string[] = [];
     for (const thread of selected) {
       let archivedThread = false;
+      if (thread.execution?.run || thread.execution?.next || thread.cleanup) {
+        console.warn(`[TaskArchiveService] Retaining ${thread.threadId}: execution, handoff, or cleanup identity is still active.`);
+        continue;
+      }
       if (thread.execution?.version === 2) {
-        if (thread.execution.run) {
-          console.warn(`[TaskArchiveService] Retaining ${thread.threadId}: execution run ${thread.execution.run.id} has not settled.`);
-          continue;
-        }
         const ownership = new SessionOwnershipStore(path.dirname(this.taskStore.getStoragePath()));
-        const unverified = collectThreadSessionRefs(thread).find((ref) => {
-          const reviewer = ref.agent === thread.initiatorAgent && ref.sessionId === thread.reviewerSessionId;
-          const role = reviewer ? 'reviewer' : 'developer';
-          const captured = reviewer ? thread.reviewerSessionCaptured === true : thread.receiverSessionCaptured === true;
+        const unverified = (['developer', 'reviewer'] as const).find((role) => {
+          const agent = role === 'developer' ? thread.targetAgent : thread.initiatorAgent;
+          const sessionId = role === 'developer' ? thread.receiverSessionId : thread.reviewerSessionId;
+          const captured = role === 'developer' ? thread.receiverSessionCaptured === true : thread.reviewerSessionCaptured === true;
           if (!captured) return false;
           const assignment = thread.nativeSessionAssignments?.[role];
-          if (!assignment || assignment.namespace !== nativeSessionNamespace(ref.agent)) return true;
-          return !ownership.verify({ agent: ref.agent, namespace: assignment.namespace, sessionId: ref.sessionId,
+          if (!assignment || assignment.namespace !== nativeSessionNamespace(agent)) return true;
+          return !ownership.verify({ agent, namespace: assignment.namespace, sessionId: sessionId!,
             threadId: thread.threadId, role, sessionEpoch: assignment.sessionEpoch }).ok;
         });
         if (unverified) {
-          console.warn(`[TaskArchiveService] Retaining ${thread.threadId}: native session ownership is unverified for ${unverified.agent}/${unverified.sessionId}.`);
+          console.warn(`[TaskArchiveService] Retaining ${thread.threadId}: native session ownership is unverified for ${unverified}.`);
           continue;
         }
-        let reservation: { token: string; thread: typeof thread } | undefined;
-        try {
-          reservation = await this.taskStore.markTaskCleanup(thread.threadId, 'archive', {
-            pid: process.pid,
-            birthId: getProcessBirthId(process.pid),
-          });
-          if (reservation.thread.execution?.run) {
-            await this.taskStore.abortTaskCleanup(thread.threadId, reservation.token);
-            continue;
-          }
-          const storageRoot = path.dirname(this.taskStore.getStoragePath());
-          const files = archiveCompletedTaskLogs(reservation.thread, storageRoot).tarGzPaths;
-          archivedThread = await this.taskStore.commitTaskCleanup(thread.threadId, reservation.token, 'archive', {
-            tarGzPaths: files,
-          });
-          if (archivedThread) {
-            removeTaskArtifacts(thread.threadId, storageRoot, {
-              keepArchive: true,
-              artifactDir: thread.artifactDir,
-            });
-          }
-        } catch (error) {
-          if (reservation) await this.taskStore.abortTaskCleanup(thread.threadId, reservation.token).catch(() => false);
-          console.warn(`[TaskArchiveService] Could not archive ${thread.threadId}: ${(error as Error)?.message || error}`);
+      }
+      let reservation: { token: string; thread: typeof thread } | undefined;
+      try {
+        reservation = await this.taskStore.markTaskCleanup(thread.threadId, 'archive', {
+          pid: process.pid,
+          birthId: getProcessBirthId(process.pid),
+        });
+        if (reservation.thread.execution?.run || reservation.thread.execution?.next) {
+          await this.taskStore.abortTaskCleanup(thread.threadId, reservation.token);
           continue;
         }
-      } else {
-        archivedThread = !!this.taskStore.archiveTask(thread.threadId);
+        const storageRoot = path.dirname(this.taskStore.getStoragePath());
+        const files = archiveCompletedTaskLogs(reservation.thread, storageRoot).tarGzPaths;
+        archivedThread = await this.taskStore.commitTaskCleanup(thread.threadId, reservation.token, 'archive', {
+          tarGzPaths: files,
+        });
+        if (archivedThread) {
+          removeTaskArtifacts(thread.threadId, storageRoot, {
+            keepArchive: true,
+            artifactDir: thread.artifactDir,
+          });
+        } else {
+          // commitTaskCleanup can reject a stale snapshot or an invalid archive.
+          // Release only this service's reservation so a later archive pass can retry;
+          // the scattered logs are retained until commit succeeds.
+          await this.taskStore.abortTaskCleanup(thread.threadId, reservation.token);
+        }
+      } catch (error) {
+        if (reservation) await this.taskStore.abortTaskCleanup(thread.threadId, reservation.token).catch(() => false);
+        console.warn(`[TaskArchiveService] Could not archive ${thread.threadId}: ${(error as Error)?.message || error}`);
+        continue;
       }
       if (!archivedThread) continue;
       archived.push(thread.threadId);

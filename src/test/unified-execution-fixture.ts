@@ -11,8 +11,6 @@ import {
   MAX_AUTO_RETRIES,
 } from '../bridge/execution-controller';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
-import { TaskRoleLock } from '../bridge/task-role-lock';
-import { NativeSessionLock } from '../bridge/native-session-lock';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { seedTestMergeLockProtocol } from './merge-lock-fixture';
 import { AgentDetector } from '../bridge/agent-detector';
@@ -218,8 +216,6 @@ export async function setupFixture(options?: SetupFixtureOptions) {
   callbackManager.setTaskStore(store);
   callbackManager.setAutonomousRunner(runner as any);
 
-  const roleLock = new TaskRoleLock(dir);
-  const sessionLock = new NativeSessionLock(dir);
   const registry = new TaskExecutionRegistry(dir);
   const mergeLock = new MeshFileLock(path.join(dir, 'merge.lock'));
   const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
@@ -247,8 +243,6 @@ export async function setupFixture(options?: SetupFixtureOptions) {
     runner,
     detector,
     callbackManager,
-    roleLock,
-    sessionLock,
     registry,
     mergeLock,
     controller,
@@ -273,7 +267,6 @@ export async function setupFixture(options?: SetupFixtureOptions) {
     cleanup: async () => {
       await controller.waitForActiveExecutions(3000);
       controller.dispose();
-      roleLock.dispose();
       registry.dispose();
       store.dispose();
       mergeLock.dispose();

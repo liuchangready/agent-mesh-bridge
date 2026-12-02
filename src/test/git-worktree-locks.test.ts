@@ -804,8 +804,9 @@ while (lateReceipt.state !== 'released' && Date.now() < releaseDeadline) {
   try {
     lateReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
   } catch (error) {
-    // The native host can hold the destination while replacing the receipt.
-    if (error.code !== 'EBUSY') throw error;
+    // Windows can briefly report the old destination as busy or absent while
+    // the native host atomically replaces this exact receipt.
+    if (error.code !== 'EBUSY' && error.code !== 'ENOENT') throw error;
   }
 }
 if (lateReceipt.state !== 'released' || lateReceipt.releaseProof?.reason !== 'matched-release' ||

@@ -1809,7 +1809,7 @@ export class ExecutionController {
         }
       }
       // V2 session exclusivity is the static binding plus the unique run and
-      // its durable process subtree. Bridge NativeSessionLock is legacy-only.
+      // its durable process subtree. Native maintenance is serialized by the v2 run.
 
       if (unconfirmedStop) {
         try {

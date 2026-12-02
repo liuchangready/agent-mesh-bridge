@@ -3,7 +3,10 @@ import * as readline from 'readline';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
 import { TokenUsageComponent } from './types';
 import { getProcessBirthId, getProcessBirthIdAsync } from './platform';
-import { requestWindowsJobStop, spawnWindowsJob, startWindowsJob, windowsJobOf } from './windows-job';
+import { requestWindowsJobStop, startWindowsJob, windowsJobOf } from './windows-job';
+import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
+import type { WindowsJobScopeIdentity } from './windows-job';
+import { randomUUID } from 'crypto';
 
 export interface CodexCompactionRequest {
   executable: string;
@@ -16,9 +19,11 @@ export interface CodexCompactionRequest {
   timeoutMs?: number;
   cancelled?: () => boolean;
   jobDirectory?: string;
+  scopeIdentity?: Omit<WindowsJobScopeIdentity, 'launchId'>;
+  onProcessScopeReserved?: (scope: ProcessScopeRef) => void | Promise<void>;
   onChildPid?: (pid: number | undefined, birthId?: string, child?: childProcess.ChildProcess) => void | Promise<void>;
   onSpawnNotStarted?: () => void | Promise<void>;
-  onUsage?: (usage: TokenUsageComponent | undefined) => void;
+  onUsage?: (usage: TokenUsageComponent | undefined) => void | Promise<void>;
 }
 
 export const MAX_NATIVE_COMPACTION_ACTIVE_MS = 120_000;
@@ -33,14 +38,55 @@ export interface CodexCompactionResult {
   usage?: TokenUsageComponent;
 }
 
-function spawnAppServer(request: CodexCompactionRequest, stderr: 'ignore' | 'pipe'): childProcess.ChildProcess {
+async function spawnAppServer(request: CodexCompactionRequest, stderr: 'ignore' | 'pipe'): Promise<childProcess.ChildProcess> {
   const args = ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'hooks={}'];
   const options: childProcess.SpawnOptions = {
     cwd: request.cwd, windowsHide: true, stdio: ['pipe', 'pipe', stderr], env: { ...process.env },
   };
-  return process.platform === 'win32' && request.jobDirectory
-    ? spawnWindowsJob(request.executable, args, options, request.jobDirectory, getProcessBirthId(process.pid) ?? '')
-    : childProcess.spawn(request.executable, args, options);
+  if (process.platform === 'win32' && request.jobDirectory) {
+    if (!request.scopeIdentity || !request.onProcessScopeReserved) {
+      throw new Error('Windows native maintenance requires a durable v2 process-scope reservation callback.');
+    }
+    const scope = windowsJobProcessScope.reserve(request.jobDirectory, { ...request.scopeIdentity, launchId: randomUUID() });
+    let notStartedReceipt = false;
+    let spawnAttempted = false;
+    const settleNotStarted = async () => {
+      if (!windowsJobProcessScope.recordNotStarted(scope, true)) {
+        throw new Error('Could not publish durable evidence that the Windows native process never started.');
+      }
+      notStartedReceipt = true;
+      await request.onSpawnNotStarted?.();
+    };
+    try {
+      await request.onProcessScopeReserved(scope);
+      if (request.cancelled?.()) {
+        await settleNotStarted();
+        throw new Error('Native maintenance cancelled before the scoped process was started.');
+      }
+      const ownerBirthId = getProcessBirthId(process.pid);
+      if (!ownerBirthId) {
+        await settleNotStarted();
+        throw new Error('Controller process identity is unavailable; native process was not started.');
+      }
+      // Once spawnBlocked is invoked, a synchronous launch error does not prove
+      // that no helper escaped. Keep the reservation unresolved for recovery.
+      spawnAttempted = true;
+      return windowsJobProcessScope.spawnBlocked(scope, request.executable, args, options,
+        request.jobDirectory, ownerBirthId);
+    } catch (error: any) {
+      if (notStartedReceipt) throw error;
+      if (!spawnAttempted) {
+        try { await settleNotStarted(); }
+        catch (settleError: any) {
+          throw new Error(`${String(error?.message || error)}; could not settle proven no-start: ${String(settleError?.message || settleError)}`);
+        }
+      } else {
+        throw new Error(`${String(error?.message || error)}; scoped process launch was attempted and its outcome remains unconfirmed.`);
+      }
+      throw error;
+    }
+  }
+  return childProcess.spawn(request.executable, args, options);
 }
 
 function stopAppServer(child: childProcess.ChildProcess): void {
@@ -62,8 +108,14 @@ export class CodexNativeCompaction {
       guard.sync(); const now = monotonicNowMs();
       return timeoutMs - (now - startedAt - guard.suspendedWithin(startedAt, now));
     };
-    const child = spawnAppServer(request, 'ignore');
-    if (!child.stdin || !child.stdout) throw new Error('Codex recovery probe stdio is unavailable.');
+    let child: childProcess.ChildProcess;
+    try {
+      child = await spawnAppServer(request, 'ignore');
+      if (!child.stdin || !child.stdout) throw new Error('Codex recovery probe stdio is unavailable.');
+    } catch (error) {
+      guard.stop();
+      throw error;
+    }
     const reader = readline.createInterface({ input: child.stdout });
     const waiters = new Map<string, { resolve: (value: RpcMessage) => void; reject: (error: Error) => void }>();
     let id = 0; let processError: Error | undefined; let exited = false;
@@ -134,12 +186,18 @@ export class CodexNativeCompaction {
       const now = monotonicNowMs();
       return timeoutMs - (now - startedAt - guard.suspendedWithin(startedAt, now));
     };
-    const child = spawnAppServer(request, 'pipe');
-    if (!child.pid) {
-      await request.onSpawnNotStarted?.();
-      throw new Error('Codex app-server did not start; no native child PID was created.');
+    let child: childProcess.ChildProcess;
+    try {
+      child = await spawnAppServer(request, 'pipe');
+      if (!child.pid) {
+        await request.onSpawnNotStarted?.();
+        throw new Error('Codex app-server did not start; no native child PID was created.');
+      }
+      if (!child.stdin || !child.stdout) throw new Error('Codex app-server stdio is unavailable.');
+    } catch (error) {
+      guard.stop();
+      throw error;
     }
-    if (!child.stdin || !child.stdout) throw new Error('Codex app-server stdio is unavailable.');
     let activeChildPid: number | undefined = child.pid;
     let compactSettled = false;
     const reportPid = async (pid: number | undefined, birthId?: string) => { activeChildPid = pid; await request.onChildPid?.(pid, birthId, pid ? child : undefined); };
@@ -260,11 +318,16 @@ export class CodexNativeCompaction {
         message.method === 'thread/tokenUsage/updated' && message.params?.threadId === threadId &&
         message.params?.turnId === turn.id && message.params?.tokenUsage?.last);
       const usage = usageEvent ? codexCompactionUsage(usageEvent.params.tokenUsage.last, request) : undefined;
-      request.onUsage?.(usage);
+      // Usage is a protected ledger write. Await it before closing the app
+      // server or acknowledging its process exit so its CAS cannot race the
+      // maintenance terminal transition.
+      await request.onUsage?.(usage);
       const exitCode = await close();
       if (exitCode !== 0) throw new Error(`Codex app-server exited ${exitCode} after reporting compaction completion.`);
-      await this.verifyPersisted({ ...request, onChildPid: reportPid }, turn.id, thread.modelProvider, remainingMs, guard);
+      // Release the completed compaction process before the read-only verifier
+      // reserves and binds its own process scope under the same maintenance run.
       if (activeChildPid === child.pid) await reportPid(undefined);
+      await this.verifyPersisted({ ...request, onChildPid: reportPid }, turn.id, thread.modelProvider, remainingMs, guard);
       return { threadId, nativeTurnId: turn.id, model: thread.model, provider: thread.modelProvider, processExitCode: exitCode, usage };
     } catch (error) {
       try { stopAppServer(child); } catch {}
@@ -295,7 +358,7 @@ export class CodexNativeCompaction {
       const now = monotonicNowMs();
       return now - guard.suspendedWithin(verifierStartedAt, now);
     };
-    const child = spawnAppServer(request, 'ignore');
+    const child = await spawnAppServer(request, 'ignore');
     if (!child.stdin || !child.stdout) throw new Error('Codex persistence verifier stdio is unavailable.');
     let verifierSettled = false;
     const reportVerifierExit = () => { if (verifierSettled) void request.onChildPid?.(undefined); };

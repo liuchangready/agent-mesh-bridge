@@ -1760,7 +1760,7 @@ describe('Unified State Writing (Task 01) Tests', () => {
       assert.strictEqual(disk().cleanup.token, token);
     });
 
-    test('legacy cleanup reservation cannot be consumed through unlocked archiveTask', async () => {
+    test('cleanup reservation cannot commit without a verified archive package', async () => {
       const { disk } = setupReviewFixture(taskStore, tempDir);
       await taskStore.transitionExecution('review_test', 0, (t) => {
         t.status = 'completed';
@@ -1773,17 +1773,17 @@ describe('Unified State Writing (Task 01) Tests', () => {
       const release = await lock.acquire(undefined, undefined, 15000);
       assert.ok(release);
 
-      let result: any;
+      let result: Promise<boolean>;
       let committedWhileHeld: boolean;
       try {
-        result = taskStore.archiveTask('review_test', token);
+        result = taskStore.commitTaskCleanup('review_test', token, 'archive', { tarGzPaths: [] });
         committedWhileHeld = Boolean(disk().archivedAt);
       } finally {
         release();
         lock.dispose();
       }
 
-      await result;
+      assert.strictEqual(await result!, false, 'an archive without a verified durable package cannot commit');
       assert.strictEqual(committedWhileHeld, false, 'legacy cleanup state committed while its task OS lock was held');
     });
 

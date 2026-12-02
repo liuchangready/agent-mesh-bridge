@@ -452,27 +452,6 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
       } catch (error: any) { readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
     }
   }
-  // Existing native session leases are read as shutdown evidence.
-  const directory = 'native-sessions';
-  const root = path.join(storageDir, directory);
-  let names: string[] = [];
-  try { names = fs.readdirSync(root); }
-  catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`${directory}/: ${error?.message || error}`); }
-  for (const name of names) {
-    const file = path.join(root, name);
-    try {
-      const item = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (item && typeof item === 'object') owners.push({
-        pid: Number.isSafeInteger(item.pid) ? item.pid : undefined,
-        birthId: typeof item.birthId === 'string' ? item.birthId : undefined,
-        childPid: Number.isSafeInteger(item.childPid) ? item.childPid : undefined,
-        childBirthId: typeof item.childBirthId === 'string' ? item.childBirthId : undefined,
-        threadId: typeof item.threadId === 'string' ? item.threadId : undefined,
-        source: path.relative(storageDir, file).replace(/\\/g, '/'),
-      });
-      pendingCoordination.push(path.relative(storageDir, file).replace(/\\/g, '/'));
-    } catch (error: any) { readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
-  }
   let emptyLedgerNeedsInitialization = false;
   if (missingLedger.length) {
     const hasTaskRecords = !aggregateMissing || threadEntries.length > 0 || owners.length > 0 ||
@@ -811,7 +790,7 @@ export function inspectV2RuntimeActivation(input: {
     const matches = (pid?: number, birthId?: string) => !pid || identities.some((identity) => identity.pid === pid &&
       !!birthId && identity.birthId === birthId);
     const source = owner.source || '';
-    const leaseOwner = /^(native-sessions|executions|leases)\//.test(source) && !!owner.pid && !!owner.birthId && matches(owner.pid, owner.birthId) &&
+    const leaseOwner = /^executions\//.test(source) && !!owner.pid && !!owner.birthId && matches(owner.pid, owner.birthId) &&
       (!owner.childPid || !!owner.childBirthId && matches(owner.childPid, owner.childBirthId));
     const helper = run.mergeLockHelper;
     const exactChannel = !!helper && !!owner.helperChannelPath &&

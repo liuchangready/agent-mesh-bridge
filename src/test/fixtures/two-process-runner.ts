@@ -8,8 +8,6 @@ import { spawn, ChildProcess } from 'child_process';
 import { TaskStore } from '../../bridge/task-store';
 import { ExecutionController } from '../../bridge/execution-controller';
 import { TaskExecutionRegistry } from '../../bridge/task-execution-registry';
-import { TaskRoleLock } from '../../bridge/task-role-lock';
-import { NativeSessionLock } from '../../bridge/native-session-lock';
 import { bindSpawnedChildIdentity, getProcessBirthId } from '../../bridge/platform';
 
 const args = process.argv.slice(2);
@@ -52,8 +50,6 @@ if (!storageDir || !threadId) {
 async function main() {
   const store = new TaskStore(storageDir);
   const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
-  const roleLock = new TaskRoleLock(storageDir);
-  const sessionLock = new NativeSessionLock(storageDir);
 
   let spawnedSubprocessPid: number | null = null;
   let spawnCount = 0;
@@ -192,7 +188,6 @@ async function main() {
       revision: saved?.execution?.revision,
     }));
     controller.dispose();
-    roleLock.dispose();
     registry.dispose();
     store.dispose();
     return;

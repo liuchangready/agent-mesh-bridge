@@ -9,11 +9,10 @@ import * as path from 'path';
 import { AgentDetector } from './agent-detector';
 import { CancellationRegistry } from './cancellation-registry';
 import { CodexNativeCompaction, MAX_NATIVE_COMPACTION_ACTIVE_MS, MAX_NATIVE_RECOVERY_PROBE_ACTIVE_MS } from './codex-native-compaction';
-import { NativeSessionLock, NativeSessionLease } from './native-session-lock';
 import { resolveConfiguredModel } from './model-catalog';
 import { taskArtifactBase, safeThreadIdPart, taskReviewerLogDir, taskWorkerLogDir } from './round-log';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
-import { TaskRoleLock, TaskRole } from './task-role-lock';
+import { TaskRole } from './types';
 import { TaskStore } from './task-store';
 import { AgentId, DelegationThread, ExecutionSubtreeEvidence, NativeSessionCompactionOperation, ProcessIdentity, TokenUsageComponent, appendInterruption, isValidSessionId, findInFlightRound } from './types';
 import { ExecutionRun } from './types';
@@ -24,11 +23,11 @@ import { getProcessBirthId } from './platform';
 import { sampleChildDescendants } from './process-binding';
 import { probeProcessIdentity } from './platform';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
+import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
+import { inspectWindowsProcessScopeEvidence } from './windows-job';
 
 export interface NativeSessionPreparation {
   sessionId?: string;
-  lease?: ReturnType<NativeSessionLock['acquire']>;
-  executionLease?: { registry: TaskExecutionRegistry; registration: TaskExecutionRegistration; owned: boolean };
   recoveryPrefix?: string;
   recoveryVersion?: string;
   warning?: string;
@@ -43,6 +42,29 @@ export interface NativeRunPreparationContext {
   round: number;
   role: 'developer' | 'reviewer';
   onChildPid?: (pid: number | undefined, childProcess?: import('child_process').ChildProcess, childBirthId?: string) => void | Promise<void>;
+  onProcessScopeReserved?: (scope: ProcessScopeRef) => void | Promise<void>;
+}
+
+async function mutateCurrentRun(
+  store: TaskStore, threadId: string, identity: NativeRunPreparationContext, role: TaskRole, sessionId: string,
+  mutate: (thread: DelegationThread) => void, options: { allowCancellation?: boolean } = {},
+): Promise<DelegationThread> {
+  store.loadFromDisk();
+  const fresh = store.getTask(threadId);
+  if (!fresh?.execution) throw new Error('Native maintenance task disappeared.');
+  return store.transitionExecution(threadId, fresh.execution.revision, (current) => {
+    const control = current.execution;
+    const run = control?.run;
+    const boundSession = role === 'developer' ? current.receiverSessionId : current.reviewerSessionId;
+    if (current.archivedAt || current.cleanup || control?.version !== 2 || control.next || !run ||
+        run.id !== identity.runId || control.operationId !== identity.operationId || control.generation !== identity.generation ||
+        control.phase !== identity.phase || control.round !== identity.round || run.role !== role || identity.role !== role ||
+        run.unconfirmed || run.state === 'stopping' || boundSession !== sessionId ||
+        (!options.allowCancellation && new CancellationRegistry(path.dirname(store.getStoragePath())).peek(threadId))) {
+      throw new Error('Native maintenance write lost its v2 run, fixed session, or cleanup identity.');
+    }
+    mutate(current);
+  });
 }
 
 export type NativeCompactionCapability = 'unsupported' | 'needs_validation' | 'certified';
@@ -217,18 +239,17 @@ export class NativeSessionCompactor {
     return status;
   }
 
-  private recordMaintenanceUsage(
+  private async recordMaintenanceUsage(
     threadId: string, roundNumber: number, operationId: string, role: TaskRole, agent: AgentId, model: string,
-    measured?: TokenUsageComponent,
-  ): void {
-    this.store.loadFromDisk();
-    const thread = this.store.getTask(threadId);
-    const round = thread && !thread.archivedAt && thread.rounds.find((entry) => entry.round === roundNumber);
-    if (!round) return;
+    identity: NativeRunPreparationContext, sessionId: string, measured?: TokenUsageComponent, allowCancellation = false,
+  ): Promise<void> {
     const usage = measured || emptyMaintenanceUsage(operationId, role, agent, model);
     usage.id = operationId;
-    round.tokenUsage = appendTokenUsageComponent(round.tokenUsage, usage, `legacy-business-round-${roundNumber}`);
-    this.store.upsertTask(thread);
+    await mutateCurrentRun(this.store, threadId, identity, role, sessionId, (thread) => {
+      const round = !thread.archivedAt && thread.rounds.find((entry) => entry.round === roundNumber);
+      if (!round) throw new Error('Maintenance usage round disappeared before protected write.');
+      round.tokenUsage = appendTokenUsageComponent(round.tokenUsage, usage, `legacy-business-round-${roundNumber}`);
+    }, { allowCancellation });
   }
 
   private capabilityIdentity(agent: AgentId, model: string): NativeCompactionCapabilityIdentity | undefined {
@@ -250,12 +271,29 @@ export class NativeSessionCompactor {
   }
 
   /** Acquire the session write lease and supply any still-undelivered recovery document. */
-  public async prepareBeforeResume(threadId: string, role: TaskRole, model?: string, reviewerBootstrap = false, existingLease?: NativeSessionLease, runContext?: NativeRunPreparationContext): Promise<NativeSessionPreparation> {
+  public async prepareBeforeResume(threadId: string, role: TaskRole, model?: string, reviewerBootstrap = false, runContext?: NativeRunPreparationContext): Promise<NativeSessionPreparation> {
     const root = path.dirname(this.store.getStoragePath());
     this.store.loadFromDisk();
     let thread = this.store.getTask(threadId);
     if (thread) assertDedicatedTask(thread);
     if (!thread || thread.archivedAt) throw new Error('Task disappeared before native-session preparation.');
+    if (!runContext) throw new Error('Native-session preparation requires a valid v2 run context.');
+
+    const control = thread.execution;
+    const run = control?.run;
+    const rolePhaseValid = runContext.role === role && (role === 'developer'
+      ? runContext.phase === 'develop'
+      : runContext.phase === 'review' || runContext.phase === 'merge');
+    const statusValid = role === 'developer'
+      ? ['running', 'queued'].includes(thread.status)
+      : isReviewerWakeEligible(thread) || reviewerBootstrap && thread.status === 'queued' &&
+        ['pending', 'launching'].includes(thread.reviewBootstrap?.phase || '');
+    if (!rolePhaseValid || control?.version !== 2 || !run || run.id !== runContext.runId ||
+        control.operationId !== runContext.operationId || control.generation !== runContext.generation ||
+        control.phase !== runContext.phase || control.round !== runContext.round || run.role !== role || !runContext.onChildPid ||
+        !['active', 'starting'].includes(run.state) || run.child || run.unconfirmed || control.next || thread.cleanup || !statusValid) {
+      throw new Error('V2 native preparation run/operation/generation/role/phase/round/status identity is stale or invalid.');
+    }
 
     const agent = role === 'developer' ? thread.targetAgent : thread.initiatorAgent;
     const captured = role === 'developer' ? thread.receiverSessionCaptured : thread.reviewerSessionCaptured;
@@ -280,25 +318,7 @@ export class NativeSessionCompactor {
         throw new Error('V2 native preparation is not covered by the current protected run.');
       }
     }
-    // V2 has no Bridge session lease: the pinned static ownership record and
-    // the unique durable run/subtree are the only admission and lifetime proof.
-    const lease = isV2Run ? undefined : existingLease || new NativeSessionLock(root).acquire(agent, sessionId!);
-    if (!isV2Run && !lease) throw new Error(`Native session ${sessionId} is already owned by another Bridge process.`);
-    let executionLease: NativeSessionPreparation['executionLease'];
-    let keepLease = Boolean(existingLease);
     try {
-    const roleLock = isV2Run ? undefined : new TaskRoleLock(root);
-    const roleOwnerAtStart = roleLock?.getOwner(threadId);
-    const roleLease = roleOwnerAtStart ? {
-      token: roleOwnerAtStart.token,
-      threadId,
-      role,
-      ...(roleOwnerAtStart.conversationId ? { conversationId: roleOwnerAtStart.conversationId } : {}),
-    } : undefined;
-    if (!isV2Run && (!roleOwnerAtStart || roleOwnerAtStart.role !== role)) {
-      if (!existingLease && lease) new NativeSessionLock(root).release(lease);
-      throw new Error('The task role lease is not held during native-session preparation.');
-    }
     const cancellation = new CancellationRegistry(root).peek(threadId);
     this.store.loadFromDisk();
     const fresh = this.store.getTask(threadId);
@@ -317,42 +337,9 @@ export class NativeSessionCompactor {
         (role === 'developer' && !['running', 'queued'].includes(fresh.status)) ||
         (role === 'reviewer' && !isReviewerWakeEligible(fresh) && !(reviewerBootstrap && fresh.status === 'queued' &&
           ['pending', 'launching'].includes(fresh.reviewBootstrap?.phase || '')))) {
-      if (!existingLease && lease) new NativeSessionLock(root).release(lease);
       throw new Error('Task state, cancellation, model, worktree, or native session changed before resume preparation.');
     }
     thread = fresh;
-    const ensureExecutionLease = (): NativeSessionPreparation['executionLease'] => {
-      if (executionLease) return executionLease;
-      // The v2 controller already owns process registration through the run's
-      // child/subtree handshake; do not create a second process lease.
-      if (isV2Run) return undefined;
-      const registry = new TaskExecutionRegistry(root);
-      const owner = registry.getOwner(threadId);
-      if (owner) {
-        executionLease = { registry, registration: { token: owner.token, threadId, round: owner.round, recordPath: owner.recordPath }, owned: false };
-      } else {
-        if (isV2Run) throw new Error('V2 native preparation has no matching execution registry entry.');
-        const currentRound = [...(thread!.rounds || [])].reverse().find((entry) => entry.type !== 'approval');
-        executionLease = {
-          registry,
-          registration: registry.begin(
-            threadId,
-            currentRound?.round || thread!.currentRound || 1,
-            role === 'reviewer' && isMergeReview(thread!) ? 'merge-reviewer' : agent,
-            getTaskExecutionPath(thread!),
-            'maintenance',
-          ),
-          owned: true,
-        };
-      }
-      return executionLease;
-    };
-    const releaseExecutionLease = () => {
-      if (!executionLease) return;
-      if (executionLease.owned) executionLease.registry.end(executionLease.registration);
-      executionLease.registry.dispose();
-      executionLease = undefined;
-    };
     let cursor = thread.nativeSessionCompaction?.[role];
     const currentCursor = cursor;
     if (currentCursor && currentCursor.sessionId === sessionId && currentCursor.lastOperationId) {
@@ -360,14 +347,18 @@ export class NativeSessionCompactor {
         entry.nativeSessionCompactions?.some((operation) => operation.id === currentCursor.lastOperationId));
       const operation = round?.nativeSessionCompactions?.find((entry) => entry.id === currentCursor.lastOperationId);
       if (operation && (operation.phase === 'prepared' || operation.phase === 'running')) {
-        operation.phase = 'unknown';
-        operation.errorCode = 'HOST_RECOVERED_WITH_UNCONFIRMED_OPERATION';
-        operation.error = 'The previous Bridge process ended before recording a confirmed native completion; the compression request will not be replayed.';
-        operation.finishedAt = new Date().toISOString();
-        operation.revision++;
-        cursor = { ...currentCursor, revision: (currentCursor.revision || 0) + 1 };
-        thread.nativeSessionCompaction = { ...thread.nativeSessionCompaction, [role]: cursor };
-        this.store.upsertTask(thread);
+        const at = new Date().toISOString();
+        thread = await mutateCurrentRun(this.store, threadId, runContext, role, sessionId!, (current) => {
+          const targetRound = current.rounds.find((entry) => entry.nativeSessionCompactions?.some((item) => item.id === operation.id));
+          const target = targetRound?.nativeSessionCompactions?.find((item) => item.id === operation.id);
+          if (!target || !['prepared', 'running'].includes(target.phase)) throw new Error('Stale maintenance operation cannot be recovered.');
+          target.phase = 'unknown'; target.errorCode = 'HOST_RECOVERED_WITH_UNCONFIRMED_OPERATION';
+          target.error = 'The previous Bridge process ended before recording a confirmed native completion; the compression request will not be replayed.';
+          target.finishedAt = at; target.revision++;
+          current.nativeSessionCompaction = { ...current.nativeSessionCompaction,
+            [role]: { ...currentCursor, revision: (currentCursor.revision || 0) + 1 } };
+        });
+        cursor = thread.nativeSessionCompaction?.[role];
         const expectedLogDir = roleLogDir(thread, role, agent, root);
         if (path.dirname(path.resolve(operation.logPath)) === path.resolve(expectedLogDir)) {
           try { fs.appendFileSync(operation.logPath, `${JSON.stringify({ at: operation.finishedAt, operationId: operation.id, phase: operation.phase, errorCode: operation.errorCode })}\n`, 'utf8'); } catch {}
@@ -390,24 +381,23 @@ export class NativeSessionCompactor {
           warning = 'The unknown native operation was already verified read-only; its pending recovery document will be carried without another probe or compaction.';
         }
       } else {
-        const activeExecution = ensureExecutionLease();
         let recovered = false;
         const nativeRun = snapshotNativeRun(thread);
+        if (!nativeRun || nativeRun.id !== runContext.runId || nativeRun.operationId !== runContext.operationId ||
+            nativeRun.generation !== runContext.generation || runContext.role !== role) {
+          throw new Error('Read-only recovery probe has no matching active v2 run.');
+        }
         try {
           const executable = agent === 'codex' ? this.detector.resolveExecutable('codex') : undefined;
-          if (nativeRun) await setNativeRunMaintenanceStep(this.store, threadId, nativeRun, true);
+          await setNativeRunMaintenanceStep(this.store, threadId, nativeRun, true);
           recovered = !!executable && !!latestOperation.model && await this.codex.probeResume({
             executable, sessionId: sessionId!, cwd: getTaskExecutionPath(thread),
             model: latestOperation.model || model || '', operationId: latestOperation.id,
             role, cancelled: () => !!new CancellationRegistry(root).peek(threadId),
-            jobDirectory: (isV2Run || nativeRun) && thread.artifactDir ? path.join(thread.artifactDir, 'worker_log') : undefined,
-            onChildPid: async (pid, birthId, child) => {
-              if (isV2Run) await runContext!.onChildPid?.(pid, child, birthId);
-              else if (lease) new NativeSessionLock(root).attachChild(lease, pid, pid ? () => !!new CancellationRegistry(root).peek(threadId) : undefined);
-              if (activeExecution) activeExecution.registry.attachChildPid(pid, activeExecution.registration);
-              if (!isV2Run && roleLease) roleLock!.attachChild(roleLease, pid);
-              if (nativeRun && !isV2Run) await bindNativeRunChild(this.store, threadId, nativeRun, pid, birthId, windowsJobOf(child));
-            },
+            jobDirectory: thread.artifactDir ? path.join(thread.artifactDir, 'worker_log') : undefined,
+            scopeIdentity: { threadId, runId: runContext.runId, operationId: runContext.operationId, generation: runContext.generation },
+            onProcessScopeReserved: runContext.onProcessScopeReserved,
+            onChildPid: async (pid, birthId, child) => runContext.onChildPid!(pid, child, birthId),
           });
         } catch (error: any) {
           warning = `Same-ID read-only recovery probe failed: ${String(error?.message || error).slice(0, 300)}`;
@@ -421,12 +411,11 @@ export class NativeSessionCompactor {
           }
         }
         if (!recovered) {
-          releaseExecutionLease();
           const reason = `Native session ${sessionId} could not be proven healthy after operation ${latestOperation.id}; compression was not replayed.`;
           appendInterruption(thread, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' });
-          thread.status = 'paused';
-          this.store.upsertTask(thread);
-          if (lease) new NativeSessionLock(root).release(lease);
+          thread = await mutateCurrentRun(this.store, threadId, runContext, role, sessionId!, (current) => {
+            current.status = 'paused'; appendInterruption(current, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' });
+          }, { allowCancellation: Boolean(new CancellationRegistry(root).peek(threadId)) });
           return { sessionId, pauseReason: reason };
         }
         if (cursor) {
@@ -441,13 +430,17 @@ export class NativeSessionCompactor {
             }),
             revision: (cursor.revision || 0) + 1,
           };
-          if (latestOperation.errorCode !== 'UNKNOWN_OPERATION_RECOVERED_READONLY') {
-            latestOperation.errorCode = 'UNKNOWN_OPERATION_RECOVERED_READONLY';
-            latestOperation.error = 'Same-ID read-only recovery succeeded. Automatic compaction is suppressed until the carried recovery document is delivered by a successful business turn.';
-            latestOperation.revision++;
-          }
-          thread.nativeSessionCompaction = { ...thread.nativeSessionCompaction, [role]: cursor };
-          this.store.upsertTask(thread);
+          const nextCursor = cursor;
+          thread = await mutateCurrentRun(this.store, threadId, runContext, role, sessionId!, (current) => {
+            const targetRound = current.rounds.find((entry) => entry.nativeSessionCompactions?.some((item) => item.id === latestOperation.id));
+            const target = targetRound?.nativeSessionCompactions?.find((item) => item.id === latestOperation.id);
+            if (!target || target.sessionId !== sessionId) throw new Error('Read-only recovery operation/session changed before commit.');
+            target.errorCode = 'UNKNOWN_OPERATION_RECOVERED_READONLY';
+            target.error = 'Same-ID read-only recovery succeeded. Automatic compaction is suppressed until the carried recovery document is delivered by a successful business turn.';
+            target.revision++;
+            current.nativeSessionCompaction = { ...current.nativeSessionCompaction, [role]: nextCursor };
+          });
+          cursor = thread.nativeSessionCompaction?.[role];
         }
         if (!alreadyDelivered) {
           recoveredUnknownOperation = true;
@@ -465,11 +458,8 @@ export class NativeSessionCompactor {
         const identity = model ? this.capabilityIdentity(agent, model) : undefined;
         const capability = identity ? this.capabilityResolver(identity) : 'needs_validation';
         if (capability === 'certified' && identity) {
-          ensureExecutionLease();
-          const result = await this.compactAutomatically(thread, role, agent, model!, sessionId!, lease, cursor || { sessionId: sessionId!, turnsSinceCompaction: 0 }, identity, runContext);
+          const result = await this.compactAutomatically(thread, role, agent, model!, sessionId!, cursor || { sessionId: sessionId!, turnsSinceCompaction: 0 }, identity, runContext);
           if (result.pauseReason) {
-            releaseExecutionLease();
-            if (!existingLease && lease) new NativeSessionLock(root).release(lease);
             return { sessionId, pauseReason: result.pauseReason };
           }
           warning = result.warning;
@@ -485,27 +475,24 @@ export class NativeSessionCompactor {
       const operation = (thread.rounds || []).flatMap((round) => round.nativeSessionCompactions || [])
         .find((entry) => entry.id === cursor.recoveryVersion && entry.sessionId === sessionId);
       if (!operation) {
-        releaseExecutionLease();
         const reason = 'Pending native-session recovery record is missing; refusing to resume without task context.';
         appendInterruption(thread, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' });
-        thread.status = 'paused'; this.store.upsertTask(thread); if (!existingLease && lease) new NativeSessionLock(root).release(lease);
+        thread.status = 'paused'; this.store.upsertTask(thread);
         return { sessionId, pauseReason: reason };
       }
       const logDir = roleLogDir(thread, role, agent, root);
       const recoveryPath = path.resolve(operation.recoveryPath);
       if (path.dirname(recoveryPath) !== path.resolve(logDir)) {
-        releaseExecutionLease();
         const reason = 'Pending native-session recovery path is outside the task agent log directory.';
         appendInterruption(thread, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' });
-        thread.status = 'paused'; this.store.upsertTask(thread); if (!existingLease && lease) new NativeSessionLock(root).release(lease);
+        thread.status = 'paused'; this.store.upsertTask(thread);
         return { sessionId, pauseReason: reason };
       }
       try { recoveryPrefix = fs.readFileSync(recoveryPath, 'utf8'); }
       catch (error: any) {
-        releaseExecutionLease();
         const reason = `Pending native-session recovery document is unavailable: ${String(error?.message || error).slice(0, 300)}`;
         appendInterruption(thread, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' });
-        thread.status = 'paused'; this.store.upsertTask(thread); if (!existingLease && lease) new NativeSessionLock(root).release(lease);
+        thread.status = 'paused'; this.store.upsertTask(thread);
         return { sessionId, pauseReason: reason };
       }
     }
@@ -528,19 +515,12 @@ export class NativeSessionCompactor {
         ['pending', 'launching'].includes(latestThread.reviewBootstrap?.phase || ''));
     if (!latestThread || latestThread.archivedAt || !statusAllowed || latestAgent !== agent || latestSession !== sessionId ||
         latestModel !== model || latestWorktree !== originalWorktree || new CancellationRegistry(root).peek(threadId) ||
-        (!isV2Run && new TaskRoleLock(root).getOwner(threadId)?.token !== roleOwnerAtStart?.token) ||
-        (isV2Run && (latestThread?.execution?.run?.id !== runContext!.runId || latestThread.execution.operationId !== runContext!.operationId ||
-          latestThread.execution.generation !== runContext!.generation || latestThread.cleanup || latestThread.execution.next))) {
-      if (!existingLease && lease) new NativeSessionLock(root).release(lease);
-      releaseExecutionLease();
+        latestThread?.execution?.run?.id !== runContext.runId || latestThread.execution.operationId !== runContext.operationId ||
+        latestThread.execution.generation !== runContext.generation || latestThread.cleanup || latestThread.execution.next) {
       return { sessionId, pauseReason: 'Task, role, model, session, worktree, or cancellation state changed during preparation.' };
     }
-    keepLease = true;
-    return { sessionId, lease, executionLease, recoveryPrefix, recoveryVersion: recoveryPrefix ? cursor?.recoveryVersion : undefined, warning };
+    return { sessionId, recoveryPrefix, recoveryVersion: recoveryPrefix ? cursor?.recoveryVersion : undefined, warning };
     } catch (error) {
-      if (executionLease?.owned) executionLease.registry.end(executionLease.registration);
-      executionLease?.registry.dispose();
-      if (!keepLease && !existingLease && lease) new NativeSessionLock(root).release(lease);
       throw error;
     }
   }
@@ -551,10 +531,9 @@ export class NativeSessionCompactor {
     agent: AgentId,
     model: string,
     sessionId: string,
-    lease: ReturnType<NativeSessionLock['acquire']> | undefined,
     cursor: NonNullable<DelegationThread['nativeSessionCompaction']>[TaskRole],
     identity: NativeCompactionCapabilityIdentity,
-    runContext?: NativeRunPreparationContext,
+    runContext: NativeRunPreparationContext,
   ): Promise<{ warning?: string; pauseReason?: string }> {
     const root = path.dirname(this.store.getStoragePath());
     const v2Run = snapshotNativeRun(thread);
@@ -566,9 +545,8 @@ export class NativeSessionCompactor {
       return { warning: 'Automatic compaction skipped because no active execution budget remains.' };
     }
     const maintenanceTimeoutMs = Math.min(MAX_NATIVE_COMPACTION_ACTIVE_MS, initialBudget?.remainingMs ?? MAX_NATIVE_COMPACTION_ACTIVE_MS);
-    const roleLock = v2Run ? undefined : new TaskRoleLock(root);
-    const roleOwner = roleLock?.getOwner(thread.threadId);
-    if (!v2Run && (!roleOwner || roleOwner.role !== role)) return { warning: 'Automatic compaction skipped because the task role lease is not held.' };
+    if (!v2Run || v2Run.id !== runContext.runId || v2Run.operationId !== runContext.operationId || v2Run.generation !== runContext.generation || runContext.role !== role) throw new Error('Automatic compaction has no matching v2 run.');
+    if (!runContext.onChildPid) throw new Error('Automatic maintenance requires the controller child binding callback.');
     const cancellation = new CancellationRegistry(root);
     if (cancellation.peek(thread.threadId)) return { warning: 'Automatic compaction skipped because cancellation is pending.' };
     if (v2Run) {
@@ -577,7 +555,10 @@ export class NativeSessionCompactor {
       thread = this.store.getTask(thread.threadId) || thread;
     }
     const latest = [...(thread.rounds || [])].reverse().find((round) => round.type !== 'approval');
-    if (!latest) return { warning: 'Automatic compaction skipped because no business round is available.' };
+    if (!latest) {
+      await setNativeRunMaintenanceStep(this.store, thread.threadId, v2Run, false);
+      return { warning: 'Automatic compaction skipped because no business round is available.' };
+    }
     const id = crypto.randomUUID();
     const logDir = roleLogDir(thread, role, agent, root);
     const base = `${safeThreadIdPart(thread.threadId)}_round_${latest.round}.native_${id}`;
@@ -591,83 +572,100 @@ export class NativeSessionCompactor {
     try {
       fs.writeFileSync(operation.recoveryPath, recoveryDocument(thread, role, agent, model, sessionId), { flag: 'wx', mode: 0o600 });
       fs.writeFileSync(operation.logPath, `${JSON.stringify({ at: operation.startedAt, operationId: id, phase: 'prepared', reason: operation.reason })}\n`, { flag: 'wx', mode: 0o600 });
-      latest.nativeSessionCompactions = [...(latest.nativeSessionCompactions || []), operation];
-      thread.nativeSessionCompaction = { ...thread.nativeSessionCompaction, [role]: freshCursor };
-      this.store.upsertTask(thread);
+      thread = await mutateCurrentRun(this.store, thread.threadId, runContext, role, sessionId, (current) => {
+        const targetRound = current.rounds.find((round) => round.round === latest.round);
+        if (!targetRound) throw new Error('Automatic maintenance business round disappeared.');
+        targetRound.nativeSessionCompactions = [...(targetRound.nativeSessionCompactions || []), operation];
+        current.nativeSessionCompaction = { ...current.nativeSessionCompaction, [role]: freshCursor };
+      });
     } catch (error: any) {
+      this.store.loadFromDisk();
+      const afterFailure = this.store.getTask(thread.threadId);
+      if (afterFailure?.execution?.run?.id === v2Run.id && !afterFailure.execution.run.child && !afterFailure.execution.run.unconfirmed) {
+        try { await setNativeRunMaintenanceStep(this.store, thread.threadId, v2Run, false); } catch {}
+      }
       return { warning: `Automatic compaction could not persist its recovery record: ${String(error?.message || error)}` };
     }
     const executable = this.detector.resolveExecutable('codex');
-    if (!executable) return { warning: 'Automatic compaction skipped because Codex executable disappeared.' };
-    const registry = runContext ? undefined : new TaskExecutionRegistry(root);
-    const executionOwner = registry?.getOwner(thread.threadId);
-    const registration = executionOwner ? { token: executionOwner.token, threadId: executionOwner.threadId, round: executionOwner.round, recordPath: executionOwner.recordPath } : undefined;
+    if (!executable) {
+      await setNativeRunMaintenanceStep(this.store, thread.threadId, v2Run, false);
+      return { warning: 'Automatic compaction skipped because Codex executable disappeared.' };
+    }
     const bindChild = async (pid: number | undefined, birthId?: string, child?: import('child_process').ChildProcess) => {
-      if (runContext) await runContext.onChildPid?.(pid, child, birthId);
-      else if (lease) new NativeSessionLock(root).attachChild(lease, pid, pid ? () => !!cancellation.peek(thread.threadId) : undefined);
-      if (!runContext && registration && registry) registry.attachChildPid(pid, registration);
-      if (!runContext && roleOwner) roleLock!.attachChild({ token: roleOwner.token, threadId: thread.threadId, role: role as 'developer' | 'reviewer' }, pid);
-      if (v2Run && !runContext) await bindNativeRunChild(this.store, thread.threadId, v2Run, pid, birthId, windowsJobOf(child));
+      if (!runContext.onChildPid) throw new Error('Automatic maintenance requires a controller child binding callback.');
+    if (process.platform === 'win32' && !runContext.onProcessScopeReserved) {
+      throw new Error('Automatic maintenance requires a durable controller process-scope reservation callback.');
+    }
+      await runContext.onChildPid(pid, child, birthId);
     };
     const originalStatus = thread.status;
     operation.phase = 'running'; operation.revision++;
-    this.store.upsertTask(thread);
+    thread = await mutateCurrentRun(this.store, thread.threadId, runContext, role, sessionId, (current) => {
+      const storedRound = current.rounds.find((round) => round.round === latest.round);
+      const storedOperation = storedRound?.nativeSessionCompactions?.find((item) => item.id === id);
+      if (!storedOperation) throw new Error('Prepared automatic maintenance record disappeared before spawn.');
+      storedOperation.phase = 'running'; storedOperation.revision = operation.revision;
+    });
     try {
       const result = await this.codex.compact({
         executable, sessionId, cwd: getTaskExecutionPath(thread), model, operationId: id, role: role as 'developer' | 'reviewer',
         timeoutMs: maintenanceTimeoutMs,
         expectedProviderId: identity.providerId,
         cancelled: () => !!cancellation.peek(thread.threadId),
-        onUsage: (usage) => this.recordMaintenanceUsage(thread.threadId, latest.round, id, role, agent, model, usage),
+        onUsage: async (usage) => this.recordMaintenanceUsage(thread.threadId, latest.round, id, role, agent, model, runContext, sessionId, usage),
         jobDirectory: (runContext || v2Run) && thread.artifactDir ? path.join(thread.artifactDir, 'worker_log') : undefined,
+        scopeIdentity: { threadId: thread.threadId, runId: runContext.runId, operationId: runContext.operationId, generation: runContext.generation },
+        onProcessScopeReserved: runContext.onProcessScopeReserved,
         onChildPid: bindChild,
       });
       this.store.loadFromDisk();
       const current = this.store.getTask(thread.threadId);
-      const currentOwner = roleLock?.getOwner(thread.threadId);
       const currentAgent = current && (role === 'developer' ? current.targetAgent : current.initiatorAgent);
       const currentSession = current && (role === 'developer' ? current.receiverSessionId : current.reviewerSessionId);
       const currentModel = current && (role === 'developer' ? current.targetModel : current.reviewerModel);
       if (!current || current.archivedAt || current.status !== originalStatus || cancellation.peek(thread.threadId) ||
           currentAgent !== agent || currentSession !== sessionId || currentModel !== model ||
-          (!runContext && currentOwner?.token !== roleOwner?.token) ||
-          (runContext && (current.execution?.run?.id !== runContext.runId || current.execution.operationId !== runContext.operationId ||
-            current.execution.generation !== runContext.generation || current.cleanup || current.execution.next))) {
+          current.execution?.run?.id !== runContext.runId || current.execution.operationId !== runContext.operationId ||
+          current.execution.generation !== runContext.generation || current.cleanup || current.execution.next) {
         throw new Error('Task state changed while automatic maintenance was active.');
       }
       operation.phase = 'succeeded'; operation.nativeTurnId = result.nativeTurnId; operation.finishedAt = new Date().toISOString(); operation.revision++;
-      const currentRound = current.rounds.find((round) => round.round === latest.round);
-      if (currentRound) {
-        currentRound.nativeSessionCompactions = [...(currentRound.nativeSessionCompactions || []).filter((item) => item.id !== id), operation];
-        const usage = result.usage || {
+      const usage = result.usage || {
           id, kind: 'native_compaction' as const, role: role as 'developer' | 'reviewer', agent: 'codex' as const, model,
           uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0,
           source: 'unavailable' as const, available: false, partial: true,
         };
         usage.id = id;
         if (!result.usage) { usage.available = false; usage.partial = true; }
+      await mutateCurrentRun(this.store, thread.threadId, runContext, role, sessionId, (fresh) => {
+        const currentRound = fresh.rounds.find((round) => round.round === latest.round);
+        if (!currentRound) throw new Error('Automatic maintenance round disappeared before settlement.');
+        currentRound.nativeSessionCompactions = [...(currentRound.nativeSessionCompactions || []).filter((item) => item.id !== id), operation];
         currentRound.tokenUsage = appendTokenUsageComponent(currentRound.tokenUsage, usage, `legacy-business-round-${latest.round}`);
-      }
-      current.nativeSessionCompaction = {
-        ...current.nativeSessionCompaction,
-        [role]: { ...freshCursor, turnsSinceCompaction: 0, turnCounterResetId: id, revision: freshCursor.revision + 1 },
-      };
-      this.store.upsertTask(current);
+        fresh.nativeSessionCompaction = { ...fresh.nativeSessionCompaction,
+          [role]: { ...freshCursor, turnsSinceCompaction: 0, turnCounterResetId: id, revision: freshCursor.revision + 1 } };
+      });
       fs.appendFileSync(operation.logPath, `${JSON.stringify({ at: operation.finishedAt, operationId: id, phase: operation.phase, nativeTurnId: operation.nativeTurnId, usage: result.usage || { available: false, partial: true } })}\n`);
       return {};
     } catch (error: any) {
-      this.recordMaintenanceUsage(thread.threadId, latest.round, id, role, agent, model);
+      await this.recordMaintenanceUsage(thread.threadId, latest.round, id, role, agent, model, runContext, sessionId, undefined, Boolean(cancellation.peek(thread.threadId))).catch(() => undefined);
       operation.phase = cancellation.peek(thread.threadId) ? 'interrupted' : 'unknown';
       operation.errorCode = operation.phase === 'interrupted' ? 'CANCELLED' : 'NATIVE_COMPACTION_UNCONFIRMED';
       operation.error = String(error?.message || error).slice(0, 500); operation.finishedAt = new Date().toISOString(); operation.revision++;
       this.store.loadFromDisk();
       const current = this.store.getTask(thread.threadId);
       const currentRound = current && !current.archivedAt && current.rounds.find((round) => round.round === latest.round);
-      if (currentRound) {
-        currentRound.nativeSessionCompactions = [...(currentRound.nativeSessionCompactions || []).filter((item) => item.id !== id), operation];
-        current.nativeSessionCompaction = { ...current.nativeSessionCompaction, [role]: { ...freshCursor, revision: freshCursor.revision + 1 } };
-        this.store.upsertTask(current);
-      }
+      if (currentRound) await mutateCurrentRun(this.store, thread.threadId, runContext, role, sessionId, (fresh) => {
+        const target = fresh.rounds.find((round) => round.round === latest.round);
+        if (!target) throw new Error('Automatic maintenance failure round disappeared.');
+        target.nativeSessionCompactions = [...(target.nativeSessionCompactions || []).filter((item) => item.id !== id), operation];
+        fresh.nativeSessionCompaction = { ...fresh.nativeSessionCompaction, [role]: { ...freshCursor, revision: freshCursor.revision + 1 } };
+        if (operation.phase === 'interrupted') {
+          const reason = 'Automatic compaction was cancelled; the task must remain paused.';
+          appendInterruption(fresh, { kind: 'paused', reason, at: operation.finishedAt!, by: 'native_session_compaction' });
+          fresh.status = 'paused';
+        }
+      }, { allowCancellation: operation.phase === 'interrupted' });
       try { fs.appendFileSync(operation.logPath, `${JSON.stringify({ at: operation.finishedAt, operationId: id, phase: operation.phase, errorCode: operation.errorCode, error: operation.error })}\n`); } catch {}
       if (operation.phase === 'interrupted') return { pauseReason: 'Automatic compaction was cancelled; the task must remain paused.' };
       try {
@@ -676,11 +674,16 @@ export class NativeSessionCompactor {
         const probeBudget = v2Run ? remainingMaintenanceBudget(probeThread) : undefined;
         if (v2Run && (!probeBudget || probeBudget.remainingMs <= 0)) throw new Error('NATIVE_MAINTENANCE_BUDGET_EXHAUSTED: No active budget remains for recovery probe.');
         const probeTimeoutMs = Math.min(MAX_NATIVE_RECOVERY_PROBE_ACTIVE_MS, probeBudget?.remainingMs ?? MAX_NATIVE_RECOVERY_PROBE_ACTIVE_MS);
-        const healthy = await this.codex.probeResume({ executable, sessionId, cwd: getTaskExecutionPath(thread), model, operationId: id, role: role as 'developer' | 'reviewer', timeoutMs: probeTimeoutMs, cancelled: () => !!cancellation.peek(thread.threadId), jobDirectory: (runContext || v2Run) && thread.artifactDir ? path.join(thread.artifactDir, 'worker_log') : undefined, onChildPid: bindChild });
+        const healthy = await this.codex.probeResume({ executable, sessionId, cwd: getTaskExecutionPath(thread), model, operationId: id, role: role as 'developer' | 'reviewer', timeoutMs: probeTimeoutMs, cancelled: () => !!cancellation.peek(thread.threadId), jobDirectory: thread.artifactDir ? path.join(thread.artifactDir, 'worker_log') : undefined,
+          scopeIdentity: { threadId: thread.threadId, runId: runContext.runId, operationId: runContext.operationId, generation: runContext.generation },
+          onProcessScopeReserved: runContext.onProcessScopeReserved, onChildPid: bindChild });
         if (healthy) return { warning: 'Automatic compaction outcome is unknown; same-ID read-only recovery succeeded and the recovery document remains pending.' };
       } catch {}
       const reason = `Native session ${sessionId} could not be proven healthy after automatic operation ${id}; compression was not replayed.`;
-      if (current) { appendInterruption(current, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' }); current.status = 'paused'; this.store.upsertTask(current); }
+      if (current) await mutateCurrentRun(this.store, thread.threadId, runContext, role, sessionId, (fresh) => {
+        appendInterruption(fresh, { kind: 'paused', reason, at: new Date().toISOString(), by: 'native_session_compaction' });
+        fresh.status = 'paused';
+      }, { allowCancellation: Boolean(cancellation.peek(thread.threadId)) });
       return { pauseReason: reason };
     } finally {
       this.store.loadFromDisk();
@@ -688,12 +691,12 @@ export class NativeSessionCompactor {
       if (v2Run && latest?.execution?.run?.id === v2Run.id && !latest.execution.run.child && !latest.execution.run.unconfirmed) {
         try { await setNativeRunMaintenanceStep(this.store, thread.threadId, v2Run, false); } catch {}
       }
-      registry?.dispose();
     }
   }
 
   /** Count a completed business turn and acknowledge only the recovery version it actually carried. */
-  public recordNativeAutoCompactionEvents(threadId: string, role: TaskRole, sessionId: string, stdout: string): void {
+  public async recordNativeAutoCompactionEvents(threadId: string, role: TaskRole, sessionId: string, stdout: string,
+    identity: NativeRunPreparationContext): Promise<void> {
     const events: string[] = [];
     for (const line of String(stdout || '').split(/\r?\n/)) {
       try {
@@ -709,41 +712,41 @@ export class NativeSessionCompactor {
       } catch {}
     }
     if (!events.length) return;
-    this.store.loadFromDisk();
-    const thread = this.store.getTask(threadId);
-    if (!thread || thread.archivedAt) return;
-    const boundSessionId = role === 'developer' ? thread.receiverSessionId : thread.reviewerSessionId;
-    if (boundSessionId !== sessionId) return;
-    const old = thread.nativeSessionCompaction?.[role];
-    const cursor = old?.sessionId === sessionId ? old : { sessionId, turnsSinceCompaction: 0 };
-    const seen = new Set(cursor.recentNativeAutoCompactionEventIds || []);
-    const fresh: string[] = [];
-    for (const id of events) if (!seen.has(id)) { seen.add(id); fresh.push(id); }
-    if (!fresh.length) return;
-    const precedingOperation = cursor.lastOperationId
-      ? (thread.rounds || []).flatMap((round) => round.nativeSessionCompactions || []).find((operation) => operation.id === cursor.lastOperationId)
-      : undefined;
-    const ineffective = precedingOperation?.phase === 'succeeded' && cursor.turnsSinceCompaction < 2;
-    thread.nativeSessionCompaction = {
-      ...thread.nativeSessionCompaction,
-      [role]: {
-        ...cursor,
-        revision: (cursor.revision || 0) + 1,
-        recentNativeAutoCompactionEventIds: [...seen].slice(-64),
-        turnsSinceCompaction: 0,
-        turnCounterResetId: fresh[fresh.length - 1],
-        ...(ineffective ? { autoDisabledReason: 'ineffective: native compaction recurred within two business turns' } : {}),
-      },
-    };
-    this.store.upsertTask(thread);
+    await mutateCurrentRun(this.store, threadId, identity, role, sessionId, (thread) => {
+      const old = thread.nativeSessionCompaction?.[role];
+      const cursor = old?.sessionId === sessionId ? old : { sessionId, turnsSinceCompaction: 0 };
+      const seen = new Set(cursor.recentNativeAutoCompactionEventIds || []);
+      const fresh: string[] = [];
+      for (const id of events) if (!seen.has(id)) { seen.add(id); fresh.push(id); }
+      if (!fresh.length) return;
+      const precedingOperation = cursor.lastOperationId
+        ? (thread.rounds || []).flatMap((round) => round.nativeSessionCompactions || []).find((operation) => operation.id === cursor.lastOperationId)
+        : undefined;
+      const ineffective = precedingOperation?.phase === 'succeeded' && cursor.turnsSinceCompaction < 2;
+      thread.nativeSessionCompaction = {
+        ...thread.nativeSessionCompaction,
+        [role]: {
+          ...cursor,
+          revision: (cursor.revision || 0) + 1,
+          recentNativeAutoCompactionEventIds: [...seen].slice(-64),
+          turnsSinceCompaction: 0,
+          turnCounterResetId: fresh[fresh.length - 1],
+          ...(ineffective ? { autoDisabledReason: 'ineffective: native compaction recurred within two business turns' } : {}),
+        },
+      };
+    });
   }
 
   /** Count a completed business turn and acknowledge only the recovery version it actually carried. */
-  public recordBusinessSuccess(threadId: string, role: TaskRole, sessionId: string, turnId: string, recoveryVersion?: string): void {
+  public async recordBusinessSuccess(threadId: string, role: TaskRole, sessionId: string, turnId: string, recoveryVersion: string | undefined, identity: NativeRunPreparationContext): Promise<void> {
     const root = path.dirname(this.store.getStoragePath());
     this.store.loadFromDisk();
     const thread = this.store.getTask(threadId);
     if (!thread || thread.archivedAt) return;
+    if (!identity || identity.role !== role || thread.execution?.version !== 2 || thread.execution.run?.id !== identity.runId ||
+        thread.execution.operationId !== identity.operationId || thread.execution.generation !== identity.generation ||
+        thread.execution.phase !== identity.phase || thread.execution.round !== identity.round || thread.execution.run.role !== role ||
+        thread.cleanup || thread.execution.next || thread.execution.run.unconfirmed || thread.execution.run.state === 'stopping') return;
     const boundSessionId = role === 'developer' ? thread.receiverSessionId : thread.reviewerSessionId;
     const successfulStatus = role === 'developer'
       ? ['running', 'queued'].includes(thread.status)
@@ -754,20 +757,32 @@ export class NativeSessionCompactor {
     const seen = 'recentBusinessTurnIds' in cursor ? cursor.recentBusinessTurnIds || [] : [];
     if (seen.includes(turnId)) return;
     const next = [...seen, turnId].slice(-64);
-    thread.nativeSessionCompaction = {
-      ...thread.nativeSessionCompaction,
-      [role]: {
-        ...cursor,
-        revision: (cursor.revision || 0) + 1,
-        recentBusinessTurnIds: next,
-        turnsSinceCompaction: cursor.turnsSinceCompaction + 1,
-        ...(recoveryVersion && cursor.recoveryVersion === recoveryVersion ? { recoveryDeliveredVersion: recoveryVersion } : {}),
-        ...(recoveryVersion && cursor.recoveryVersion === recoveryVersion && cursor.autoSuppressedOperationId === recoveryVersion
+    await this.store.transitionExecution(threadId, thread.execution.revision, (current) => {
+      const run = current.execution?.run;
+      if (current.cleanup || current.execution?.next || current.execution?.version !== 2 || !run || run.id !== identity.runId ||
+          current.execution.operationId !== identity.operationId || current.execution.generation !== identity.generation ||
+          current.execution.phase !== identity.phase || current.execution.round !== identity.round || run.role !== role || run.unconfirmed || run.state === 'stopping' ||
+          (role === 'developer' ? current.receiverSessionId : current.reviewerSessionId) !== sessionId || new CancellationRegistry(root).peek(threadId)) {
+        throw new Error('Business recovery receipt lost its active v2 run or session binding.');
+      }
+      const currentCursor = current.nativeSessionCompaction?.[role];
+      const base = currentCursor?.sessionId === sessionId ? currentCursor : { sessionId, turnsSinceCompaction: 0 };
+      const priorSeen = 'recentBusinessTurnIds' in base ? base.recentBusinessTurnIds || [] : [];
+      if (priorSeen.includes(turnId)) return;
+      current.nativeSessionCompaction = {
+        ...current.nativeSessionCompaction,
+        [role]: {
+        ...base,
+        revision: (base.revision || 0) + 1,
+        recentBusinessTurnIds: [...priorSeen, turnId].slice(-64),
+        turnsSinceCompaction: base.turnsSinceCompaction + 1,
+        ...(recoveryVersion && base.recoveryVersion === recoveryVersion ? { recoveryDeliveredVersion: recoveryVersion } : {}),
+        ...(recoveryVersion && base.recoveryVersion === recoveryVersion && base.autoSuppressedOperationId === recoveryVersion
           ? { autoSuppressedOperationId: undefined }
           : {}),
       },
-    };
-    this.store.upsertTask(thread);
+      };
+    });
   }
 
   /** Explicit, paused-task action. It never starts the next business round. */
@@ -936,6 +951,8 @@ export class NativeSessionCompactor {
     }
     const admittedOperationId = thread.execution!.operationId;
     const admittedGeneration = thread.execution!.generation;
+    const admittedPhase = thread.execution!.phase;
+    const admittedExecutionRound = thread.execution!.round;
     const logDir = roleLogDir(thread, role, agent, root);
     const base = `${safeThreadIdPart(threadId)}_round_${round.round}.native_${id}`;
     const logPath = path.join(logDir, role === 'reviewer' ? `${base}.reviewer.log` : `${base}.log`);
@@ -992,7 +1009,10 @@ export class NativeSessionCompactor {
         timeoutMs: rpcTimeoutMs,
         expectedProviderId: identity.providerId,
         cancelled: isNewCancellation,
-        onUsage: (usage) => this.recordMaintenanceUsage(threadId, round!.round, id, role, agent, model!, usage),
+        onUsage: async (usage) => this.recordMaintenanceUsage(threadId, round!.round, id, role, agent, model!, {
+          runId: id, operationId: admittedOperationId, generation: admittedGeneration,
+          phase: thread!.execution!.phase, round: thread!.execution!.round, role,
+        }, nativeSessionId, usage, isNewCancellation()),
         onSpawnNotStarted: async () => {
           nativeSpawnNotStarted = true;
           this.store.loadFromDisk();
@@ -1007,6 +1027,49 @@ export class NativeSessionCompactor {
           }, latest.cleanup?.token);
         },
         jobDirectory: thread.artifactDir ? path.join(thread.artifactDir, 'worker_log') : undefined,
+        scopeIdentity: { threadId, runId: id, operationId: admittedOperationId, generation: admittedGeneration },
+        onProcessScopeReserved: async (scope) => {
+          // Persist the Windows Job reservation in the admitted manual run
+          // before spawnBlocked can create its helper or target process.
+          this.store.loadFromDisk();
+          const latest = this.store.getTask(threadId);
+          if (!latest?.execution) throw new Error('Native maintenance task disappeared before process scope reservation.');
+          await this.store.transitionExecution(threadId, latest.execution.revision, (current) => {
+            const control = current.execution;
+            const activeRun = control?.run;
+            const invalid = [
+              current.status !== 'paused' && 'status', control?.version !== 2 && 'version', !activeRun && 'missing-run',
+              activeRun?.id !== id && 'run-id', activeRun?.purpose !== 'native_maintenance' && 'purpose',
+              activeRun?.role !== role && 'role', control?.operationId !== admittedOperationId && 'operation',
+              control?.generation !== admittedGeneration && 'generation', control?.phase !== latest.execution!.phase && 'phase',
+              control?.round !== latest.execution!.round && 'round', activeRun?.unconfirmed && 'unconfirmed',
+              activeRun?.state !== 'starting' && activeRun?.state !== 'active' && 'state',
+              activeRun?.child && 'child', current.execution?.next && 'next', current.cleanup && 'cleanup',
+              (role === 'developer' ? current.receiverSessionId : current.reviewerSessionId) !== nativeSessionId && 'session',
+              JSON.stringify(current.nativeSessionAssignments?.[role]) !== JSON.stringify(assignment) && 'assignment',
+            ].filter(Boolean);
+            if (invalid.length) {
+              throw new Error(`Native maintenance process scope reservation lost its run, session, or cleanup identity (${invalid.join(',')}).`);
+            }
+            if (!activeRun) throw new Error('Native maintenance run disappeared during scope reservation.');
+            const isFirstLaunch = activeRun.state === 'starting' && !!activeRun.spawnIntentAt;
+            const priorLaunchesExited = (activeRun.processScopes || []).every((existing) =>
+              existing.backend !== 'windows-job' || windowsJobProcessScope.inspect(existing as ProcessScopeRef) === 'exited');
+            if (!isFirstLaunch && (activeRun.state !== 'active' || activeRun.child || activeRun.unconfirmed ||
+                activeRun.subtrees?.length || !priorLaunchesExited)) {
+              throw new Error('Native maintenance cannot reserve another process before the prior scoped subtree is confirmed exited.');
+            }
+            if (!isFirstLaunch) {
+              activeRun.state = 'starting';
+              activeRun.spawnIntentAt = new Date().toISOString();
+            }
+            activeRun.processScopes ||= [];
+            if (activeRun.processScopes.some((existing) => existing.scopeId === scope.scopeId)) {
+              throw new Error('Native maintenance process scope was already reserved.');
+            }
+            activeRun.processScopes.push(scope);
+          });
+        },
         onChildPid: async (pid, birthId, child) => {
           executions.attachChildPid(pid, registration);
           if (!pid && nativeSubtreeTimer) { clearInterval(nativeSubtreeTimer); nativeSubtreeTimer = undefined; }
@@ -1134,11 +1197,15 @@ export class NativeSessionCompactor {
           JSON.stringify(fresh.worktree && {
             path: fresh.worktree.path, branch: fresh.worktree.taskBranch, base: fresh.worktree.baseCommit,
             head: fresh.worktree.headCommit, approved: fresh.worktree.approvedCommit,
-          }) !== boundWorktree || fresh.execution?.run?.id !== id) {
-        operation.phase = 'unknown';
-        operation.errorCode = 'TASK_CHANGED_DURING_MAINTENANCE';
-        operation.revision++;
-        return operation;
+          }) !== boundWorktree || fresh.execution?.run?.id !== id ||
+          !manualMaintenanceExitConfirmed(fresh.execution?.run, threadId, id, admittedOperationId, admittedGeneration, nativeExitConfirmed, nativeRunUnconfirmed, nativeChildPid)) {
+        const stillBound = fresh?.execution?.run?.id === id && fresh.execution.operationId === admittedOperationId &&
+          fresh.execution.generation === admittedGeneration && fresh.execution.phase === admittedPhase && fresh.execution.round === admittedExecutionRound;
+        const exitProof = manualMaintenanceExitConfirmed(fresh?.execution?.run, threadId, id, admittedOperationId, admittedGeneration,
+          nativeExitConfirmed, nativeRunUnconfirmed, nativeChildPid, nativeSpawnNotStarted);
+        throw new Error(isNewCancellation()
+          ? 'Native maintenance was cancelled after the adapter returned; protected settlement is required.'
+          : `TASK_CHANGED_OR_EXIT_UNCONFIRMED_DURING_MAINTENANCE: Task identity or durable process exit proof changed before settlement (run=${stillBound}, exit=${exitProof}, nativeExit=${nativeExitConfirmed}, child=${nativeChildPid ?? 'none'}, unconfirmed=${nativeRunUnconfirmed}, subtrees=${subtreeEvidenceExit(fresh?.execution?.run?.subtrees)}, scopes=${fresh?.execution?.run?.processScopes?.length ?? 0}).`);
       }
       operation.phase = 'succeeded';
       operation.nativeTurnId = result.nativeTurnId;
@@ -1169,35 +1236,85 @@ export class NativeSessionCompactor {
     } catch (error: any) {
       finishMaintenanceClock();
       operation.activeDurationMs = maintenanceActiveMs;
-      this.recordMaintenanceUsage(threadId, round!.round, id, role, agent, model!);
-      operation.phase = isNewCancellation() ? 'interrupted' : 'unknown';
-      operation.errorCode = operation.phase === 'interrupted' ? 'CANCELLED' : 'NATIVE_COMPACTION_UNCONFIRMED';
-      operation.error = String(error?.message || error).slice(0, 500);
-      operation.finishedAt = new Date().toISOString();
-      operation.revision++;
+      await this.recordMaintenanceUsage(threadId, round!.round, id, role, agent, model!, {
+        runId: id, operationId: admittedOperationId, generation: admittedGeneration,
+        phase: admittedPhase, round: admittedExecutionRound, role,
+      }, nativeSessionId, undefined, isNewCancellation()).catch(() => undefined);
       this.store.loadFromDisk();
       const fresh = this.store.getTask(threadId);
       const targetRound = fresh && !fresh.archivedAt
         ? [...(fresh.rounds || [])].reverse().find((entry) => entry.round === round.round)
         : undefined;
-      if (fresh && targetRound) {
+      const activeRun = fresh?.execution?.run;
+      const sameRun = !!fresh?.execution && !!activeRun && activeRun.id === id && activeRun.purpose === 'native_maintenance' &&
+        activeRun.role === role && fresh.execution.operationId === admittedOperationId && fresh.execution.generation === admittedGeneration &&
+        fresh.execution.phase === admittedPhase && fresh.execution.round === admittedExecutionRound;
+      const sameTaskIdentity = !!fresh && !fresh.archivedAt && fresh.status === 'paused' &&
+        (role === 'developer' ? fresh.receiverSessionId : fresh.reviewerSessionId) === nativeSessionId &&
+        (role === 'developer' ? fresh.targetAgent : fresh.initiatorAgent) === boundAgent &&
+        (role === 'developer' ? fresh.targetModel : fresh.reviewerModel) === boundModel &&
+        JSON.stringify(fresh.nativeSessionAssignments?.[role]) === JSON.stringify(assignment) &&
+        JSON.stringify(fresh.worktree && {
+          path: fresh.worktree.path, branch: fresh.worktree.taskBranch, base: fresh.worktree.baseCommit,
+          head: fresh.worktree.headCommit, approved: fresh.worktree.approvedCommit,
+        }) === boundWorktree;
+      const cancellationRequest = cancellation.peek(threadId);
+      const pauseWasRequested = isNewCancellation() && cancellationRequest?.action === 'pause';
+      const exitConfirmed = sameRun && manualMaintenanceExitConfirmed(
+        activeRun, threadId, id, admittedOperationId, admittedGeneration,
+        nativeExitConfirmed, nativeRunUnconfirmed, nativeChildPid, nativeSpawnNotStarted,
+      );
+      const canSettle = sameRun && sameTaskIdentity && exitConfirmed && !fresh?.cleanup && !fresh?.execution?.next;
+      operation.phase = canSettle && pauseWasRequested ? 'interrupted' : 'unknown';
+      operation.errorCode = operation.phase === 'interrupted'
+        ? 'CANCELLED'
+        : !sameTaskIdentity ? 'TASK_CHANGED_DURING_MAINTENANCE'
+          : !exitConfirmed ? 'NATIVE_COMPACTION_EXIT_UNCONFIRMED'
+            : String(error?.message || '').includes('NATIVE_MAINTENANCE_BUDGET_EXHAUSTED') ? 'NATIVE_MAINTENANCE_BUDGET_EXHAUSTED'
+              : 'NATIVE_COMPACTION_UNCONFIRMED';
+      operation.error = operation.phase === 'interrupted'
+        ? 'Pause was requested after native maintenance completed; all scoped processes exited and the run was safely settled.'
+        : String(error?.message || 'Native maintenance did not reach a safe terminal state.').slice(0, 500);
+      operation.finishedAt = new Date().toISOString();
+      operation.revision++;
+      if (fresh && targetRound && sameRun) {
         try {
-          const cleanupProof = fresh.cleanup && nativeExitConfirmed && !nativeRunUnconfirmed
+          const cleanupProof = fresh.cleanup && exitConfirmed
             ? { runId: id, operationId: admittedOperationId, generation: admittedGeneration }
             : undefined;
           await this.store.transitionExecution(threadId, fresh.execution?.revision ?? 0, (current) => {
-            const activeRun = current.execution?.run;
-            if (!current.execution || !activeRun || activeRun.id !== id || activeRun.purpose !== 'native_maintenance') return;
+            const protectedRun = current.execution?.run;
+            if (!current.execution || !protectedRun || protectedRun.id !== id || protectedRun.purpose !== 'native_maintenance' ||
+                protectedRun.role !== role || current.execution.operationId !== admittedOperationId ||
+                current.execution.generation !== admittedGeneration || current.execution.phase !== admittedPhase ||
+                current.execution.round !== admittedExecutionRound) {
+              throw new Error('Native maintenance terminal write lost its matching run identity.');
+            }
             const currentRound = [...(current.rounds || [])].reverse().find((entry) => entry.round === round!.round);
+            const currentOperation = currentRound?.nativeSessionCompactions?.find((item) => item.id === id);
             if (currentRound) currentRound.nativeSessionCompactions = [...(currentRound.nativeSessionCompactions || []).filter((item) => item.id !== id), operation];
-            if (current.execution.budget.limitMs === admittedBudgetLimitMs && current.execution.budget.spentActiveMs === admittedBudgetSpentMs) {
+            if (current.execution.budget.limitMs === admittedBudgetLimitMs && !currentOperation?.finishedAt) {
               current.execution.budget.spentActiveMs += maintenanceActiveMs;
             }
-            if (nativeChildPid || nativeRunUnconfirmed || activeRun.spawnIntentAt) {
-              activeRun.state = 'stopping'; activeRun.unconfirmed = true;
-              activeRun.settlementPending = true;
+            if (canSettle && current.status === 'paused' &&
+                (role === 'developer' ? current.receiverSessionId : current.reviewerSessionId) === nativeSessionId &&
+                (role === 'developer' ? current.targetAgent : current.initiatorAgent) === boundAgent &&
+                (role === 'developer' ? current.targetModel : current.reviewerModel) === boundModel &&
+                JSON.stringify(current.nativeSessionAssignments?.[role]) === JSON.stringify(assignment) &&
+                JSON.stringify(current.worktree && {
+                  path: current.worktree.path, branch: current.worktree.taskBranch, base: current.worktree.baseCommit,
+                  head: current.worktree.headCommit, approved: current.worktree.approvedCommit,
+                }) === boundWorktree && !current.cleanup && !current.execution.next &&
+                manualMaintenanceExitConfirmed(protectedRun, threadId, id, admittedOperationId, admittedGeneration,
+                  nativeExitConfirmed, nativeRunUnconfirmed, nativeChildPid, nativeSpawnNotStarted)) {
+              current.execution.run = undefined;
+            } else {
+              protectedRun.settlementPending = true;
+              if (!exitConfirmed) {
+                protectedRun.state = 'stopping';
+                protectedRun.unconfirmed = true;
+              }
             }
-            else current.execution.run = undefined;
           }, fresh.cleanup?.token, cleanupProof);
         } catch { /* A failed CAS leaves the durable run protected for recovery. */ }
       }
@@ -1261,6 +1378,27 @@ function subtreeEvidenceExit(subtrees: ExecutionSubtreeEvidence[] | undefined): 
   return processEvidenceExit(identities);
 }
 
+function manualMaintenanceExitConfirmed(
+  run: ExecutionRun | undefined, threadId: string, runId: string, operationId: string, generation: number,
+  nativeExitConfirmed: boolean, nativeRunUnconfirmed: boolean, nativeChildPid: number | undefined, spawnNotStarted = false,
+): boolean {
+  if (!run || run.id !== runId || run.purpose !== 'native_maintenance' || run.unconfirmed || run.settlementPending ||
+      nativeRunUnconfirmed || nativeChildPid || run.child || run.spawnIntentAt || run.state === 'stopping' ||
+      subtreeEvidenceExit(run.subtrees) !== 'exited') return false;
+  const scopes = run.processScopes || [];
+  let notStarted = false;
+  for (const scope of scopes) {
+    if (scope.backend !== 'windows-job' || scope.threadId !== threadId || scope.runId !== runId ||
+        scope.operationId !== operationId || scope.generation !== generation || !scope.launchId) return false;
+    const evidence = inspectWindowsProcessScopeEvidence(scope as ProcessScopeRef, {
+      threadId, runId, operationId, generation, launchId: scope.launchId,
+    });
+    if (evidence.state !== 'exited') return false;
+    if (evidence.result === 'not_started') notStarted = true;
+  }
+  return nativeExitConfirmed || (spawnNotStarted && (process.platform !== 'win32' || notStarted));
+}
+
 function snapshotNativeRun(thread: DelegationThread): NativeRunSnapshot | undefined {
   const control = thread.execution;
   const run = control?.run;
@@ -1278,6 +1416,9 @@ async function setNativeRunMaintenanceStep(store: TaskStore, threadId: string, e
     if (!control || control.version !== 2 || !run || run.id !== expected.id || (run.state !== 'active' && run.state !== 'starting') || run.unconfirmed ||
         control.operationId !== expected.operationId || control.generation !== expected.generation || control.next || current.cleanup) {
       throw new Error('Native maintenance step no longer matches the active run.');
+    }
+    if (run.child || run.unconfirmed || (run.subtrees?.length && subtreeEvidenceExit(run.subtrees) !== 'exited')) {
+      throw new Error('Native maintenance cannot change steps while a child subtree is live or unconfirmed.');
     }
     run.step = enabled ? 'native_maintenance' : expected.priorStep;
   });
