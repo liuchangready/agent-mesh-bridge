@@ -171,17 +171,15 @@ if (requestedLayer) {
   console.log(`[Full Suite] Running ${files.length} test suite(s) across all layers; Windows process-ownership suite runs in its own final wave.`);
 }
 
-// Windows integration suites already run multiple real Git, Job and agent
-// processes. Keep the default outer concurrency within the startup budgets.
-const defaultConcurrency = process.platform === 'win32' ? 2 : 4;
+const defaultConcurrency = 4;
 const configuredConcurrency = Number.parseInt(process.env.MESH_TEST_CONCURRENCY || String(defaultConcurrency), 10);
 const concurrency = Number.isSafeInteger(configuredConcurrency) && configuredConcurrency > 0
   ? Math.min(configuredConcurrency, 8)
   : defaultConcurrency;
 
-async function runBatch(batchFiles, batchConcurrency) {
+async function runBatch(batchFiles) {
   if (!batchFiles.length) return;
-  const result = run({ files: batchFiles, concurrency: batchConcurrency });
+  const result = run({ files: batchFiles, concurrency });
   result.on('test:fail', () => { process.exitCode = 1; });
   const formatted = result.compose(spec);
   formatted.pipe(process.stdout);
@@ -193,7 +191,7 @@ async function runBatch(batchFiles, batchConcurrency) {
 
 (async () => {
   if (requestedLayer) {
-    await runBatch(files, concurrency);
+    await runBatch(files);
     return;
   }
   // Keep the process-ownership suites in a separate wave. Each Windows suite
@@ -205,9 +203,8 @@ async function runBatch(batchFiles, batchConcurrency) {
   }
   const ownershipFiles = files.filter((file) => ownershipSuites.has(basename(file)));
   const concurrentFiles = files.filter((file) => !ownershipSuites.has(basename(file)));
-  await runBatch(concurrentFiles, concurrency);
-  const ownershipConcurrency = process.platform === 'win32' && process.env.MESH_TEST_CONCURRENCY ? concurrency : 1;
-  await runBatch(ownershipFiles, ownershipConcurrency);
+  await runBatch(concurrentFiles);
+  await runBatch(ownershipFiles);
 })().catch((error) => {
   console.error('[Full Suite] Test runner failed:', error);
   process.exitCode = 1;

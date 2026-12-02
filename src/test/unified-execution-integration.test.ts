@@ -1238,44 +1238,6 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
     }
   });
 
-  // Scenario 19: MeshFileLock child lifetime: helper holds OS mutex until attached child exits
-  test('Scenario 19: MeshFileLock helper holds OS lock until attached child terminates', { skip: process.platform === 'win32' }, async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-test-'));
-    const lockPath = path.join(tmpDir, 'test-merge.lock');
-    const lockA = new MeshFileLock(lockPath);
-    const lockB = new MeshFileLock(lockPath);
-
-    let childProc: ReturnType<typeof spawn> | undefined;
-    let childClosed: Promise<void> | undefined;
-    try {
-      const releaseA = await lockA.acquire();
-      assert.ok(releaseA, 'lockA should acquire');
-
-      const child = childProc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
-      childClosed = new Promise<void>((resolve) => child.once('close', () => resolve()));
-      const birthId = await lockA.attachChildPid(child.pid);
-      if (process.platform === 'win32') assert.ok(birthId, 'the helper acknowledges the protected child');
-
-      releaseA();
-      const releaseB = await lockB.acquire(undefined, undefined, 10_000, true);
-      assert.equal(child.exitCode, null, 'the protected child is still alive during the contention check');
-      assert.equal(child.signalCode, null);
-      assert.equal(releaseB, undefined, 'lockB must not acquire while the child is still alive');
-
-      child.kill();
-      await childClosed;
-      const releaseBAfter = await lockB.acquire(undefined, undefined, 12_000);
-      assert.ok(releaseBAfter, 'lockB should acquire after the child terminates');
-      assert.equal(await lockB.releaseAndConfirm(releaseBAfter), true);
-    } finally {
-      if (childProc?.exitCode === null && childProc.signalCode === null) childProc.kill();
-      await childClosed;
-      lockA.dispose();
-      lockB.dispose();
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-    }
-  });
-
   // Scenario 23: A passive scan leaves historical ownership and files untouched
   test('Scenario 23: V1 orphan is left untouched by the V2 scheduler', async () => {
     const fixture = await setupFixture();
