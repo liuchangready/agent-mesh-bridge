@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import type { PreservedMergeHandoff } from './shutdown-preflight';
 
 export const MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
 const GATE_FILE = 'merge-lock-protocol.json';
@@ -13,7 +14,7 @@ export interface MergeLockProtocolGate {
   legacyFenceRelease: { cutoverId: string; lockPath: string; ownerToken: string; helperPid: number; helperBirthId: string; channelPath: string; confirmedAt: string };
   expectedVersion: string;
   components: Array<{ component: string; version: string }>;
-  shutdownPreflight: { ready: true; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: [] };
+  shutdownPreflight: { ready: true; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: []; preservedMergeHandoffs?: PreservedMergeHandoff[] };
   runtimeActivation: { ready: true; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: []; mergeBlockers?: [] };
   legacyDrain: { ownersHelpersSubtrees: 'drained'; transactionsAndStash: 'drained' };
 }
@@ -27,7 +28,7 @@ export function createMergeLockProtocolGate(input: {
   explicitEnable: boolean;
   expectedVersion: string;
   components: Array<{ component: string; version: string }>;
-  shutdownPreflight: { ready: boolean; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: unknown[] };
+  shutdownPreflight: { ready: boolean; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; preservedMergeHandoffs?: PreservedMergeHandoff[] };
   runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[] };
   cutoverId: string;
   legacyFenceRelease: MergeLockProtocolGate['legacyFenceRelease'];

@@ -67,7 +67,7 @@ function removeVerifiedPriorHelperChannel(storageDir, evidence) {
 function inspect(snapshot, components) {
   const report = inspectShutdownPreflight({
     ...snapshot, storageDir, expectedVersion, components,
-    requiredComponents: ['extension-host', 'standalone-mcp'],
+    requiredComponents: ['extension-host', 'standalone-mcp'], mergeLockCutover: true,
   });
   const runtimeComponents = components.map(({ component, version }) => ({ component, version, packageRoot,
     path: component === 'extension-host' ? path.join(packageRoot, 'out', 'extension.js') : path.resolve(__dirname, 'agent-bridge-mcp.cjs') }));

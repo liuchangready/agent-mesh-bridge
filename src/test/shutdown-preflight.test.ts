@@ -12,6 +12,9 @@ import { windowsMeshMutexName } from '../bridge/windows-process-helper';
 import { waitForWindowsMergeHostExit } from '../bridge/windows-merge-host';
 import { enableMergeLockProtocol, isMergeLockProtocolEnabled, mergeLockProtocolStatus, mergeLockProtocolTransitionPath } from '../bridge/merge-lock-protocol';
 import { enableTestMergeLockProtocol } from './merge-lock-fixture';
+import { gitOutput, snapshotTaskWorktree } from '../bridge/git-worktree';
+import type { DelegationThread } from '../bridge/types';
+import { testWorkspace } from './workspace-fixture';
 
 const mutableFs = require('node:fs') as typeof fs;
 const cliPackageVersion: string = require('../../package.json').version;
@@ -778,19 +781,65 @@ test('standalone preflight has a green, read-only CLI path when all required evi
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test('actual cutover CLI rechecks under the legacy lock and records both reports plus the exact component protocol', async () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-preflight-cutover-cli-'));
-  const storage = path.join(home, '.agent-mesh-bridge');
-  const packageRoot = path.resolve(__dirname, '../..');
-  const version = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')).version;
-  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
-  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
-  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+function makeQueuedMergeHandoffs(home: string, storage: string) {
+  const repo = path.join(home, 'repo');
+  fs.mkdirSync(repo);
+  const git = (...args: string[]) => gitOutput(repo, args, storage);
+  git('init', '-b', 'main');
+  git('-c', 'user.name=Cutover Test', '-c', 'user.email=cutover@example.test', 'commit', '--allow-empty', '-m', 'Base');
+  const baseCommit = git('rev-parse', 'HEAD');
+  const commonDir = path.join(repo, '.git');
+  const targetRef = 'refs/heads/main';
+  const at = new Date().toISOString();
+  const createTask = (threadId: string): DelegationThread => {
+    const taskBranch = `mesh/task/${threadId}`;
+    const checkout = path.join(home, threadId);
+    git('worktree', 'add', '-b', taskBranch, checkout, baseCommit);
+    fs.writeFileSync(path.join(checkout, `${threadId}.txt`), 'Reviewed change\n');
+    const worktree = {
+      path: checkout, mainPath: repo, repositoryPath: repo, commonDir, targetRef, taskBranch, baseCommit, mergePending: true,
+      deliveryTarget: { branch: 'main', ref: targetRef, repositoryPath: repo, baseCommit },
+    };
+    const approvedSnapshot = snapshotTaskWorktree(worktree);
+    git('update-ref', `refs/mesh/candidates/${threadId}`, approvedSnapshot.commit);
+    const reviewerSessionId = `reviewer-${threadId}`;
+    return {
+      threadId, title: threadId, initiatorAgent: 'codex', targetAgent: 'claude_code', status: 'queued', queuePhase: 'merge',
+      currentRound: 2, createdAt: at, updatedAt: at, reviewFlow: 'dedicated', receiverSessionId: `worker-${threadId}`,
+      reviewBootstrap: { phase: 'confirmed', attempts: 1 }, reviewerSessionId, callerSessionId: reviewerSessionId, reviewerSessionCaptured: true,
+      workspace: testWorkspace(checkout),
+      rounds: [
+        { round: 1, type: 'initial', prompt: 'Develop', status: 'completed', timestamp: at, durationMs: 1 },
+        { round: 2, type: 'approval', prompt: 'Approved', status: 'completed', timestamp: at, durationMs: 0 },
+      ],
+      summary: { lastPromptSnippet: 'Approved', lastOutputSnippet: 'Approved', totalDurationMs: 1 },
+      execution: {
+        version: 2, phase: 'merge', revision: 10, operationId: `merge_${threadId}`, round: 1, generation: 3,
+        attempt: 0, autoRetriesUsed: 0, budget: { limitMs: 7_200_000, spentActiveMs: 0, maxAutoRetries: 2 },
+        queue: { reason: 'merge_lock', enteredAt: at }, next: { phase: 'merge', round: 1, sourceRunId: `review-run-${threadId}` },
+      },
+      worktree: { ...worktree, approvedSnapshot, approvedCommit: approvedSnapshot.commit,
+        integration: { phase: 'waiting', sourceCommit: approvedSnapshot.commit, updatedAt: at } },
+    };
+  };
+  const tasks = ['thread_queued_merge_a', 'thread_queued_merge_b'].map(createTask);
+  for (const task of tasks) {
+    fs.writeFileSync(path.join(storage, 'threads', `${task.threadId}.json`), JSON.stringify(task));
+  }
+  return { tasks, git, baseCommit, targetRef };
+}
+
+test('actual cutover CLI rechecks under the legacy lock and preserves two approved handoffs for the same target', async () => {
+  const { home, storage, version, entry } = makeCutoverHome('bridge-preflight-cutover-cli-');
+  const { tasks, git, baseCommit, targetRef } = makeQueuedMergeHandoffs(home, storage);
+  const oldThreads = snapshotTree(path.join(storage, 'threads'));
+  const regularPreflight = runPreflightCli(home);
+  assert.equal(regularPreflight.status, 2);
+  assert.ok(JSON.parse(regularPreflight.stdout).blockers.some((item: any) => item.code === 'UNDELIVERED_APPROVAL'));
   const oldLock = new MeshFileLock(path.join(storage, 'merge.lock'));
   const release = await oldLock.acquire();
   assert.ok(release);
   try {
-    const entry = path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs');
     const child = require('node:child_process').spawn(process.execPath,
       [entry, '--enable-merge-lock-protocol', '--component', `extension-host=${version}`], {
         stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
@@ -821,6 +870,20 @@ test('actual cutover CLI rechecks under the legacy lock and records both reports
       { component: 'standalone-mcp', version }, { component: 'extension-host', version },
     ]);
     assert.equal(gate.shutdownPreflight.components.length, 2);
+    const { preservedMergeHandoffs } = gate.shutdownPreflight;
+    assert.equal(preservedMergeHandoffs.length, 2);
+    for (const task of tasks) {
+      const handoff = preservedMergeHandoffs.find((item: any) => item.threadId === task.threadId);
+      assert.equal(handoff.approvedCommit, task.worktree!.approvedCommit);
+      assert.equal(handoff.operationId, task.execution!.operationId);
+      assert.equal(handoff.generation, task.execution!.generation);
+      assert.equal(handoff.round, task.execution!.next!.round);
+      assert.equal(handoff.sourceRunId, task.execution!.next!.sourceRunId);
+      assert.equal(handoff.targetRef, targetRef);
+      assert.equal(git('show-ref', '--verify', '--hash', `refs/mesh/candidates/${task.threadId}`), handoff.approvedCommit);
+    }
+    assert.deepEqual(snapshotTree(path.join(storage, 'threads')), oldThreads);
+    assert.equal(git('show-ref', '--verify', '--hash', targetRef), baseCommit, 'the cutover does not land approved commits');
     assert.equal(gate.runtimeActivation.components.length, 2);
     assert.equal(gate.legacyDrain.ownersHelpersSubtrees, 'drained');
     assert.equal(gate.legacyDrain.transactionsAndStash, 'drained');
@@ -843,6 +906,48 @@ function makeCutoverHome(prefix: string) {
   fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
   return { home, storage, packageRoot, version, entry: path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs') };
 }
+
+test('merge lock cutover rejects unproven or already-started queued merges', (t) => {
+  const { home, storage, version } = makeCutoverHome('bridge-preflight-queued-merge-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { tasks: [task], git, baseCommit } = makeQueuedMergeHandoffs(home, storage);
+  const inspect = (candidate: DelegationThread, extra: Partial<Parameters<typeof inspectShutdownPreflight>[0]> = {}) =>
+    inspectShutdownPreflight({ tasks: [candidate], storageDir: storage, expectedVersion: version,
+      components: matchingVersions.map((component) => ({ ...component, version })), mergeLockCutover: true, ...extra });
+
+  assert.equal(inspect(task).ready, true);
+  const assertBlocked = (candidate: DelegationThread, code: string, extra?: Partial<Parameters<typeof inspectShutdownPreflight>[0]>) => {
+    const report = inspect(candidate, extra);
+    assert.equal(report.ready, false, code);
+    assert.deepEqual(report.preservedMergeHandoffs, []);
+    assert.ok(report.blockers.some((item) => item.threadId === task.threadId && item.code === code), JSON.stringify(report.blockers));
+  };
+  const changed = (mutate: (candidate: DelegationThread) => void) => {
+    const candidate = structuredClone(task);
+    mutate(candidate);
+    return candidate;
+  };
+  assertBlocked(changed((candidate) => { candidate.execution!.version = 1; }), 'LEGACY_TASK_NOT_DRAINED');
+  assertBlocked(changed((candidate) => { candidate.execution!.attempt = 1; }), 'PENDING_RETRY_OR_QUEUE');
+  assertBlocked(changed((candidate) => { candidate.execution!.next!.round++; }), 'PENDING_HANDOFF');
+  assertBlocked(changed((candidate) => { candidate.worktree!.integration!.landingRecoveryPending = true; }), 'UNDELIVERED_APPROVAL');
+  assertBlocked(changed((candidate) => { candidate.worktree!.deliveryTarget = undefined; }), 'QUEUED_MERGE_HANDOFF_UNVERIFIED');
+  assertBlocked(changed((candidate) => {
+    const target = candidate.worktree!.deliveryTarget!;
+    target.branch = 'Main';
+    target.ref = 'refs/heads/Main';
+  }), 'QUEUED_MERGE_HANDOFF_UNVERIFIED');
+  assertBlocked(changed((candidate) => { candidate.worktree!.approvedSnapshot!.tree = 'a'.repeat(40); }), 'QUEUED_MERGE_HANDOFF_UNVERIFIED');
+  assertBlocked(task, 'PROCESS_STILL_ALIVE', {
+    owners: [{ source: `executions/${task.threadId}.json`, threadId: task.threadId, pid: 1234, birthId: 'alive-owner' }],
+    probe: () => 'alive',
+  });
+  assertBlocked(task, 'GIT_RECOVERY_PENDING', {
+    pendingMergeTransactions: [{ threadId: task.threadId, path: `merge-transactions/${task.threadId}.json`, phase: 'stash_created' }],
+  });
+  git('update-ref', `refs/mesh/candidates/${task.threadId}`, baseCommit);
+  assertBlocked(task, 'QUEUED_MERGE_HANDOFF_UNVERIFIED');
+});
 
 function spawnCutover(home: string, hookFile?: string) {
   const { spawn } = require('node:child_process') as typeof import('node:child_process');

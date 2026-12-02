@@ -1,12 +1,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
-import { DelegationThread, ExecutionPhase } from './types';
+import { DelegationThread, ExecutionPhase, findInFlightRound, isReviewerBootstrapPending, requireDeliveryTarget } from './types';
+import { validateV2ExecutionEligibility } from './execution-gate';
 import { probeProcessIdentity } from './platform';
 import { gitOutput } from './git-worktree';
 import { TASK_DATA_ROOT_DIRNAME } from './task-data-dir';
 import { windowsMeshMutexName } from './windows-process-helper';
-import { meshRepositoryMergeLockPath, verifyScopedRepositoryOwnerExitReceipt } from './mesh-file-lock';
+import { meshRepositoryMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef, verifyScopedRepositoryOwnerExitReceipt } from './mesh-file-lock';
 
 export interface PreflightComponentVersion {
   component: string;
@@ -26,6 +27,18 @@ export interface ShutdownPreflightReport {
   expectedVersion: string;
   components: PreflightComponentVersion[];
   blockers: CutoverBlocker[];
+  preservedMergeHandoffs?: PreservedMergeHandoff[];
+}
+
+export interface PreservedMergeHandoff {
+  threadId: string;
+  operationId: string;
+  generation: number;
+  round: number;
+  sourceRunId?: string;
+  approvedCommit: string;
+  commonDir: string;
+  targetRef: string;
 }
 
 export interface RuntimeComponentExpectation {
@@ -530,6 +543,54 @@ function historicalDeliveryProblem(task: DelegationThread, storageDir?: string):
   return undefined;
 }
 
+function inspectUnstartedMergeHandoff(task: DelegationThread, storageDir: string): PreservedMergeHandoff | undefined {
+  const { execution, worktree } = task;
+  const next = execution?.next;
+  const snapshot = worktree?.approvedSnapshot;
+  const integration = worktree?.integration;
+  if (task.status !== 'queued' || task.queuePhase !== 'merge' || task.reviewFlow !== 'dedicated' ||
+      !validateV2ExecutionEligibility(task).eligible || isReviewerBootstrapPending(task) ||
+      task.reviewBlocked || (task.reviewWake && !task.reviewWake.gaveUp) || (task.decision && !task.decision.answer) ||
+      findInFlightRound(task) || task.mergeHistory?.length) return undefined;
+
+  // A merge blocked at admission has neither spent its budget nor started a transaction.
+  if (!execution || execution.phase !== 'merge' || execution.purpose || execution.run || execution.attempt !== 0 ||
+      execution.autoRetriesUsed !== 0 || execution.budget?.spentActiveMs !== 0 || execution.lastOutcome ||
+      execution.queue?.reason !== 'merge_lock' || execution.queue.notBefore !== undefined ||
+      next?.phase !== 'merge' || next.purpose || next.round !== execution.round ||
+      !Number.isSafeInteger(next.round) || next.round <= 0 ||
+      !Number.isSafeInteger(execution.generation) || execution.generation < 1 ||
+      !task.rounds?.some((round) => round.round === next.round && round.status === 'completed')) return undefined;
+
+  if (worktree?.mergePending !== true || !snapshot || worktree.approvedCommit !== snapshot.commit ||
+      worktree.validation || worktree.mergeResolutionPath || worktree.mergeResolutionSubmitted ||
+      integration?.phase !== 'waiting' || integration.sourceCommit !== snapshot.commit ||
+      integration.targetOldCommit || integration.targetCommit || integration.candidateCommit || integration.mergedCommit ||
+      integration.landingRecoveryPending || integration.stashRecoveryPending || integration.stashRecoveryLockHeld ||
+      integration.stashRestore || (integration as { recoveryRequired?: unknown }).recoveryRequired) return undefined;
+
+  if (!/^[A-Za-z0-9_-]+$/.test(task.threadId) ||
+      ![snapshot.commit, snapshot.tree, snapshot.sourceCommit].every((sha) => typeof sha === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha))) {
+    throw new Error('The approved snapshot or task candidate ref identity is invalid.');
+  }
+  const target = requireDeliveryTarget(worktree);
+  if (!worktree.commonDir || !path.isAbsolute(worktree.commonDir)) throw new Error('The task has no pinned Git common directory.');
+  const { commonDir } = resolveGitMergeLockIdentity(target.repositoryPath, worktree.commonDir, storageDir);
+  resolveGitMergeLockIdentity(worktree.path, worktree.commonDir, storageDir);
+  verifyGitMergeTargetRef(target.repositoryPath, target.ref, storageDir);
+  const git = (...args: string[]) => gitOutput(target.repositoryPath, args, storageDir);
+  const candidate = git('show-ref', '--verify', '--hash', `refs/mesh/candidates/${task.threadId}`);
+  if (candidate !== snapshot.commit ||
+      git('rev-list', '--parents', '-n', '1', snapshot.commit) !== `${snapshot.commit} ${snapshot.sourceCommit}` ||
+      git('rev-parse', '--verify', `${snapshot.commit}^{tree}`) !== snapshot.tree) {
+    throw new Error('The pinned Git candidate does not match the approved commit, parent and tree.');
+  }
+  return {
+    threadId: task.threadId, operationId: execution.operationId, generation: execution.generation, round: next.round,
+    sourceRunId: next.sourceRunId, approvedCommit: snapshot.commit, commonDir, targetRef: target.ref,
+  };
+}
+
 /** Pure, read-only cutover decision. An omitted/unverifiable identity or
  * component version is a blocker, never an implicit green result. */
 export function inspectShutdownPreflight(input: {
@@ -543,9 +604,11 @@ export function inspectShutdownPreflight(input: {
   expectedVersion: string;
   components?: PreflightComponentVersion[];
   requiredComponents?: string[];
+  mergeLockCutover?: boolean;
   probe?: (pid: number, birthId?: string) => 'alive' | 'exited' | 'unknown';
 }): ShutdownPreflightReport {
   const blockers: CutoverBlocker[] = [];
+  const preservedMergeHandoffs: PreservedMergeHandoff[] = [];
   const components = input.components || [];
   const required = input.requiredComponents || ['extension-host', 'standalone-mcp'];
   for (const name of required) {
@@ -599,25 +662,36 @@ export function inspectShutdownPreflight(input: {
     }
   }
   for (const thread of input.tasks) {
+    let preserved: PreservedMergeHandoff | undefined;
+    if (input.mergeLockCutover && input.storageDir &&
+        !blockers.some((item) => item.threadId === thread.threadId) &&
+        !input.pendingMergeTransactions?.some((item) => item.threadId === thread.threadId)) {
+      try {
+        preserved = inspectUnstartedMergeHandoff(thread, input.storageDir);
+      } catch (error: any) {
+        blockers.push({ code: 'QUEUED_MERGE_HANDOFF_UNVERIFIED', threadId: thread.threadId, evidence: String(error?.message || error) });
+      }
+      if (preserved) preservedMergeHandoffs.push(preserved);
+    }
     if (thread.status === 'paused') blockers.push({ code: 'PAUSED_TASK', threadId: thread.threadId, evidence: 'Task is paused and requires old-version resume or explicit disposition.' });
     if (thread.status === 'wait_decision') blockers.push({ code: 'WAITING_FOR_DECISION', threadId: thread.threadId, evidence: 'Task has a pending user decision.' });
-    if (!['completed'].includes(thread.status)) blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: `Task status is ${thread.status}; delivery/terminal disposition is incomplete.` });
+    if (!preserved && thread.status !== 'completed') blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: `Task status is ${thread.status}; delivery/terminal disposition is incomplete.` });
     if (thread.reviewWake && !thread.reviewWake.gaveUp) blockers.push({ code: 'PENDING_WAKE', threadId: thread.threadId,
       evidence: `Reviewer wake for round ${thread.reviewWake.round} is pending${thread.reviewWake.autoRetryAt ? ` until ${thread.reviewWake.autoRetryAt}` : ''}.` });
-    if (thread.worktree?.approvedCommit && !['merged', 'no_changes'].includes(thread.worktree.integration?.phase || '')) {
+    if (!preserved && thread.worktree?.approvedCommit && !['merged', 'no_changes'].includes(thread.worktree.integration?.phase || '')) {
       blockers.push({ code: 'UNDELIVERED_APPROVAL', threadId: thread.threadId,
         evidence: `Approved commit ${thread.worktree.approvedCommit} is not recorded as merged or no_changes.` });
     }
     const deliveryProblem = thread.status === 'completed' ? historicalDeliveryProblem(thread, input.storageDir) : undefined;
     if (deliveryProblem) blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: deliveryProblem });
-    if (thread.execution?.next) blockers.push({ code: 'PENDING_HANDOFF', threadId: thread.threadId,
+    if (!preserved && thread.execution?.next) blockers.push({ code: 'PENDING_HANDOFF', threadId: thread.threadId,
       evidence: `Durable ${thread.execution.next.phase} handoff from ${thread.execution.next.sourceRunId || 'unknown source run'} is unconsumed.` });
     const inFlight = (thread.rounds || []).filter((round) => round.status === 'running');
     for (const round of inFlight) blockers.push({ code: 'IN_FLIGHT_ROUND', threadId: thread.threadId,
       evidence: `Round ${round.round} (${round.type}) is still recorded running, regardless of thread terminal status.` });
     if (thread.decision && !thread.decision.answer) blockers.push({ code: 'PENDING_DECISION', threadId: thread.threadId,
       evidence: `Decision ${thread.decision.id} for ${thread.decision.phase} has no durable answer.` });
-    if (thread.execution?.queue) blockers.push({ code: 'PENDING_RETRY_OR_QUEUE', threadId: thread.threadId,
+    if (!preserved && thread.execution?.queue) blockers.push({ code: 'PENDING_RETRY_OR_QUEUE', threadId: thread.threadId,
       evidence: `Execution is queued for ${thread.execution.queue.reason}${thread.execution.queue.notBefore ? ` until ${thread.execution.queue.notBefore}` : ''}.` });
     if (thread.reviewBootstrap && ['pending', 'launching'].includes(thread.reviewBootstrap.phase)) blockers.push({ code: 'PENDING_BOOTSTRAP', threadId: thread.threadId,
       evidence: `Reviewer bootstrap is ${thread.reviewBootstrap.phase}.` });
@@ -672,7 +746,10 @@ export function inspectShutdownPreflight(input: {
   const mergeTransactions = input.pendingMergeTransactions || [];
   for (const transaction of mergeTransactions) blockers.push({ code: 'GIT_RECOVERY_PENDING', threadId: transaction.threadId,
     evidence: `${transaction.path} is in phase ${transaction.phase || 'unknown'} and requires merge recovery.` });
-  return { ready: blockers.length === 0, checkedAt: new Date().toISOString(), expectedVersion: input.expectedVersion, components, blockers };
+  return {
+    ready: blockers.length === 0, checkedAt: new Date().toISOString(), expectedVersion: input.expectedVersion, components, blockers,
+    ...(input.mergeLockCutover ? { preservedMergeHandoffs } : {}),
+  };
 }
 
 /**
