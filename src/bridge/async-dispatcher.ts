@@ -16,7 +16,7 @@ import { ensureTaskDataDir, removeTaskDataDir } from './task-data-dir';
 import { resolveReviewFlow, writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { TaskStore } from './task-store';
 import { ActiveAgentResolver } from './active-agent-resolver';
-import { resolveGitRepository, resolveMainWorkspaceRoot, createTaskWorktree, removeTaskWorktree } from './git-worktree';
+import { resolveGitRepository, resolveMainWorkspaceRoot, createTaskWorktree } from './git-worktree';
 import { resolveConfiguredModel, resolveInitiatorModel } from './model-catalog';
 import { ModelApprovalHandler, resolveDispatchModel } from './model-approval';
 import { assertCanExecute } from './agent-capabilities';
@@ -239,9 +239,9 @@ export class AsyncDispatcher {
       this.taskStore.upsertTask(thread);
     } catch (error) {
       // The ledger row is the durable entry point; without it the worktree and
-      // task directory are orphans, so clean both before surfacing the failure.
-      try { removeTaskWorktree(worktree); } catch {}
-      removeTaskDataDir(taskDirs.artifactDir, true);
+      // task directory are orphans. Keep the Git worktree and refs here: this
+      // path has no durable cleanup owner, so it cannot safely perform common
+      // dir writes without acquiring and recording the repository tree lease.
       throw error;
     }
 

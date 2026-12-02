@@ -69,7 +69,7 @@ Reviewer 通过专用 MCP 控制面工具请求决定。桥接校验它是该任
 ```mermaid
 stateDiagram-v2
   reviewing --> queued: Reviewer 批准并固化候选快照（queuePhase=merge）
-  queued --> merging: 取得全局合入锁
+  queued --> merging: 取得同仓库/ref 目标锁
   merging --> completed: Git 合并与组合验证成功，目标 ref CAS 更新成功
   merging --> reviewing: 合并失败，唤醒 Reviewer 分析
   reviewing --> wait_decision: Reviewer 请求用户裁决
@@ -147,3 +147,16 @@ stateDiagram-v2
 6. worker 的非零退出、空输出、流停滞、warning、限流、超时/看门狗、权限/认证/启动失败均按策略传给 Reviewer；用户中断不被自动重试，warning 不被当成失败。
 7. 同一 fingerprint 连续第六次 retry 失败后进入 `failed` (failure.stage=merge)、清空活跃锁并停止自动唤醒；界面只允许重试合并或删除。重试沿用快照和合并工作区，保留历史并开启新一代失败计数。其他 fingerprint 的失败不错误继承计数。
 8. 多次合并尝试、返修和决定均按时间顺序保留；详情面板、分页日志、归档和删除生命周期一致。
+
+## Repository/ref merge lock domains (2026-12-01)
+
+The previous single `merge.lock` description is superseded for the new protocol by two lock domains:
+
+- **Target lock:** `<bridge-home>/merge-locks/target/<sha256(canonicalGitCommonDir + NUL + fullDeliveryTargetRef)>.lock`. The common dir is obtained from Git with `rev-parse --path-format=absolute --git-common-dir`, canonicalized with `realpath`, and checked against the persisted worktree identity. The ref is the immutable local `deliveryTarget.ref` captured at dispatch and must exactly match Git's `for-each-ref` spelling. On Windows files storage, refuse case-equivalent packed/loose refs that resolve to one loose write path (or whose directory case rules are unknown) before worktree creation and recheck at merge admission/CAS. Exact different refs on case-sensitive backends/directories remain separate. Linked worktrees and path aliases share a repository identity; missing/legacy delivery targets are never inferred.
+- **Repository mutation lock:** `<bridge-home>/merge-locks/repository/<sha256(canonicalGitCommonDir)>.lock`. It protects landing into checked-out targets, checkout synchronization, stash refs/reflog, stash restoration, crash recovery, and conflicting cleanup/deletion.
+
+Acquire run/role admission first, then target lock, then repository mutation lock. Never hold a task short-write lock while waiting. Same target stays in queue-time/thread-id order; a busy or unverifiable domain does not stop scanning independent candidates. Target lock covers fresh target read, approved SHA verification, combined validation, CAS update, and target transaction settlement. Repository lock is acquired only for shared landing/recovery; other refs in the repository may prepare and validate in parallel.
+
+Cancellation releases a lock only after its exact helper and registered subtree have exited. Unknown helper identity, failed release receipt, or unconfirmed child exit quarantines that domain. Restart and deletion retain the lock while a landing transaction, stash restoration, or conflicting cleanup is unresolved. POSIX flock helpers and Windows mutex/host Job receipts carry the same lock path/domain and durable run identity.
+
+**Cutover is a separate operation.** With no gate, v1 merge entrypoints keep the old `merge.lock` for the whole operation. The new scoped protocol is available only after `agent-bridge-preflight --enable-merge-lock-protocol` writes a gate from successful read-only shutdown preflight and runtime component verification, and each new host explicitly sets `MESH_MERGE_LOCK_PROTOCOL=repo-ref-v1`. A gate without that process opt-in blocks merge and Git cleanup instead of falling back to the old path. Old binaries do not read the gate, so production must stop/drain every old host first, prove old `merge.lock` owner/helper/channel and subtree exit, disposition all v1/v2 runs and merge transactions, complete or preserve stash recovery, clear pending deletion/cleanup, and verify exact component versions. A missing, unreadable, active, or unverifiable old lock or transaction blocks cutover. No active task ledger is migrated as part of this lock change.

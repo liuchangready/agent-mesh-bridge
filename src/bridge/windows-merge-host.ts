@@ -160,6 +160,27 @@ class WindowsMergeHost {
     this.idleTimer.unref?.();
   }
 
+  private async startForRequest(expectedHost?: ExpectedHost): Promise<ChildProcessWithoutNullStreams> {
+    try { return this.start(expectedHost); }
+    catch (error) {
+      // A new lease may arrive in the short interval after an idle host has
+      // closed stdin and before its process emits exit. Wait for that exact
+      // process to exit before starting a replacement. Requests carrying an
+      // existing lease identity must never migrate to a replacement host.
+      if (expectedHost || !/channel is closed/i.test(String((error as Error)?.message || error))) throw error;
+      const previous = this.child;
+      if (!previous || (previous.exitCode !== null || previous.signalCode !== null)) return this.start();
+      await new Promise<void>((resolveExit, reject) => {
+        const onExit = () => { cleanup(); resolveExit(); };
+        const cleanup = () => { clearTimeout(timer); previous.removeListener('exit', onExit); };
+        const timer = setTimeout(() => { cleanup(); reject(new Error('Closed native merge host did not exit before a new lease admission.')); }, 5_000);
+        previous.once('exit', onExit);
+        if (previous.exitCode !== null || previous.signalCode !== null) onExit();
+      });
+      return this.start();
+    }
+  }
+
   private hasHeld(child: ChildProcessWithoutNullStreams): boolean {
     for (const owner of this.held.values()) if (owner === child) return true;
     return false;
@@ -200,12 +221,12 @@ class WindowsMergeHost {
     }, () => { this.syncReference(pending.owner); });
   }
 
-  public request(
+  public async request(
   operation: 'ping' | 'acquire' | 'reserve' | 'register' | 'finish' | 'stop' | 'release', name = '', token = '', timeoutMs = 5_000,
     statePath?: string, identity?: Record<string, unknown>, launcher?: Record<string, unknown>, indexPath?: string,
     expectedHost?: ExpectedHost,
   ): Promise<HostReply> {
-    const child = this.start(expectedHost);
+    const child = await this.startForRequest(expectedHost);
     child.ref();
     return new Promise((resolveReply, reject) => {
       const id = ++this.sequence;

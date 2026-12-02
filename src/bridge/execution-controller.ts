@@ -1,6 +1,6 @@
 import { inspectWindowsProcessScopeEvidence, windowsJobFinished, windowsJobOf } from './windows-job';
 import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
-import { assertDedicatedTask } from './types';
+import { assertDedicatedTask, requireDeliveryTarget } from './types';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -32,8 +32,9 @@ import { AutonomousRunner } from './autonomous-runner';
 import { CallbackManager } from './callback-manager';
 import { MergeCoordinator, MergeFailureReview, recordMergeFailureReview } from './merge-coordinator';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
-import { MeshFileLock, MeshLockAcquisitionError, MeshLockHelperEvidence } from './mesh-file-lock';
+import { MeshFileLock, MeshLockAcquisitionError, MeshLockHelperEvidence, meshTargetMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef } from './mesh-file-lock';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
+import { isMergeLockProtocolEnabled } from './merge-lock-protocol';
 import {
   confirmProcessTreeExit,
   getProcessBirthId,
@@ -410,8 +411,7 @@ export class ExecutionController {
     const scopeExit = hasAuthoritativeProcessScopeExit(run);
     if (run.unconfirmed && !scopeExit) return false;
     const helperReleased = !run.mergeLockHelper || this.mergeLock.confirmHelperExit({
-      pid: run.mergeLockHelper.pid, birthId: run.mergeLockHelper.birthId, channelPath: run.mergeLockHelper.channelPath,
-      native: run.mergeLockHelper.native,
+      ...run.mergeLockHelper,
     });
     const noSpawn = !run.child?.pid && !run.spawnIntentAt && run.step === 'starting';
     const processTreeExited = noSpawn || (run.child?.pid
@@ -578,7 +578,7 @@ export class ExecutionController {
       }
       const helper = sourceRun.mergeLockHelper;
       if (!helper) return { started: false, reason: 'run_busy', run: sourceRun };
-      const confirmed = this.mergeLock.confirmHelperExit({ pid: helper.pid, birthId: helper.birthId, channelPath: helper.channelPath, native: helper.native });
+      const confirmed = this.mergeLock.confirmHelperExit({ ...helper });
       if (!confirmed) return { started: false, reason: 'merge_lock_unconfirmed', run: sourceRun };
       const sourceExecution = thread.execution;
       const sourceNext = sourceExecution.next ? structuredClone(sourceExecution.next) : undefined;
@@ -614,9 +614,10 @@ export class ExecutionController {
               JSON.stringify(control.lastOutcome) !== JSON.stringify(sourceOutcome) ||
               JSON.stringify(task.interruption) !== JSON.stringify(sourceInterruption) ||
               JSON.stringify(run) !== JSON.stringify(sourceRun) ||
-              run.mergeLockHelper?.channelPath !== helper.channelPath || run.mergeLockHelper.pid !== helper.pid ||
+              run.mergeLockHelper?.channelPath !== helper.channelPath || run.mergeLockHelper.lockPath !== helper.lockPath ||
+              JSON.stringify(run.mergeLockHelper.lockDomain) !== JSON.stringify(helper.lockDomain) || run.mergeLockHelper.pid !== helper.pid ||
               run.mergeLockHelper.birthId !== helper.birthId ||
-              !this.mergeLock.confirmHelperExit({ pid: helper.pid, birthId: helper.birthId, channelPath: helper.channelPath, native: helper.native })) {
+              !this.mergeLock.confirmHelperExit({ ...helper })) {
             throw new Error('Merge helper identity changed before confirmed settlement.');
           }
           if (this.activeExecutions.has(threadId)) throw new Error('The local execution worker has not acknowledged settlement.');
@@ -652,6 +653,7 @@ export class ExecutionController {
           ? 'review'
           : 'develop');
     const role: 'developer' | 'reviewer' = phase === 'develop' ? 'developer' : 'reviewer';
+    let runMergeLock = this.mergeLock;
 
     if (options?.onMergeAdmission && phase !== 'merge') return { started: false, reason: 'candidate_changed' };
     const blocker = this.v2StartBlocker(thread, phase);
@@ -1020,7 +1022,24 @@ export class ExecutionController {
       }
     } else if (phase === 'merge') {
       options?.onMergeAdmission?.();
-      const ownerFile = `${this.mergeLock.lockPath}.owner.json`;
+      try {
+        // V2 may use scoped domains only after explicit cutover enablement has
+        // recorded a successful full shutdown preflight and consistent hosts.
+        // A probe/release of merge.lock is not a fence against an old host.
+        if (!isMergeLockProtocolEnabled(this.storageDir)) {
+          await this.releaseStartingRunV2(threadId, finalRunId, finalOperationId, finalGeneration, 'merge_lock', pendingNext);
+          return { started: false, reason: 'MERGE_LOCK_PROTOCOL_NOT_ENABLED' };
+        }
+        const target = requireDeliveryTarget(thread.worktree!);
+        verifyGitMergeTargetRef(target.repositoryPath, target.ref, this.storageDir);
+        const identity = resolveGitMergeLockIdentity(target.repositoryPath, thread.worktree?.commonDir, this.storageDir);
+        runMergeLock = new MeshFileLock(meshTargetMergeLockPath(this.storageDir, identity.commonDir, target.ref));
+      } catch (error: any) {
+        await this.releaseStartingRunV2(threadId, finalRunId, finalOperationId, finalGeneration, 'invalidated_before_spawn', pendingNext);
+        await this.recordMergeLockError(threadId, `Cannot verify repository/ref lock identity: ${error?.message || error}`);
+        return { started: false, reason: 'merge_identity_error' };
+      }
+      const ownerFile = `${runMergeLock.lockPath}.owner.json`;
       let ownerText: string | undefined;
       try {
         ownerText = fs.readFileSync(ownerFile, 'utf8');
@@ -1038,7 +1057,7 @@ export class ExecutionController {
           // cross-process owner record is only a hint when both process
           // identities are positively verified; otherwise the OS try-lock
           // handshake below decides busy vs helper failure.
-          if (this.mergeLock.hasLocalOwner()) {
+          if (runMergeLock.hasLocalOwner()) {
             await this.releaseStartingRunV2(threadId, finalRunId, finalOperationId, finalGeneration, 'merge_lock', pendingNext);
             return { started: false, reason: 'merge_lock_busy' };
           }
@@ -1069,8 +1088,10 @@ export class ExecutionController {
         // The native host journal requires the pinned real target. Historical
         // and unit fixtures without one stay on the legacy lock protocol; the
         // MergeCoordinator still refuses Git writes without deliveryTarget.
-        mergeRelease = await this.mergeLock.acquire(undefined, () => this.isDisposed, 2_000, true, Boolean(deliveryTarget), deliveryTarget ? {
+        const commonDir = deliveryTarget ? resolveGitMergeLockIdentity(deliveryTarget.repositoryPath, thread.worktree?.commonDir, this.storageDir).commonDir : undefined;
+        mergeRelease = await runMergeLock.acquire(undefined, () => this.isDisposed, 2_000, true, Boolean(deliveryTarget), deliveryTarget && commonDir ? {
           threadId, runId: finalRunId, operationId: finalOperationId, generation: finalGeneration, deliveryTarget,
+          lockDomain: { kind: 'target', commonDir, ref: deliveryTarget.ref },
         } : undefined);
       } catch (error: any) {
         if (error instanceof MeshLockAcquisitionError && error.certainty === 'unconfirmed') {
@@ -1085,7 +1106,7 @@ export class ExecutionController {
         await this.releaseStartingRunV2(threadId, finalRunId, finalOperationId, finalGeneration, 'merge_lock', pendingNext);
         return { started: false, reason: 'merge_lock_busy' };
       }
-      const acquiredHelper = this.mergeLock.getActiveHelperEvidence?.();
+      const acquiredHelper = runMergeLock.getActiveHelperEvidence?.();
       try {
         await this.transitionTask(threadId, (task) => {
           if (task.execution?.run?.id !== finalRunId || task.execution.run.state !== 'starting' || task.cleanup ||
@@ -1096,11 +1117,11 @@ export class ExecutionController {
           task.status = 'merging';
         });
       } catch {
-        const released = await this.mergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
+        const released = await runMergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
         mergeRelease = undefined;
         if (!released) {
           await this.markMergeHelperUnconfirmed(threadId, finalRunId, finalOperationId, finalGeneration, pendingNext,
-            acquiredHelper || { channelPath: this.mergeLock.lockPath }, 'Merge run was invalidated after helper acquisition but helper release was not acknowledged.');
+            acquiredHelper || { channelPath: runMergeLock.lockPath }, 'Merge run was invalidated after helper acquisition but helper release was not acknowledged.');
           return { started: false, reason: 'merge_lock_unconfirmed' };
         }
         await this.releaseStartingRunV2(threadId, finalRunId, finalOperationId, finalGeneration, 'invalidated_before_spawn', pendingNext);
@@ -1118,12 +1139,12 @@ export class ExecutionController {
       check.archivedAt ||
       check.execution?.run?.id !== finalRunId
     ) {
-        const helper = mergeRelease ? this.mergeLock.getActiveHelperEvidence?.() : undefined;
+        const helper = mergeRelease ? runMergeLock.getActiveHelperEvidence?.() : undefined;
       let mergeReleased = true;
-      if (mergeRelease) mergeReleased = await this.mergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
+      if (mergeRelease) mergeReleased = await runMergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
       if (!mergeReleased && check?.execution?.run?.id === finalRunId) {
         await this.markMergeHelperUnconfirmed(threadId, finalRunId, finalOperationId, finalGeneration, pendingNext,
-          helper || { channelPath: this.mergeLock.lockPath }, 'Pre-spawn invalidation could not confirm merge helper release.');
+          helper || { channelPath: runMergeLock.lockPath }, 'Pre-spawn invalidation could not confirm merge helper release.');
         return { started: false, reason: 'merge_lock_unconfirmed' };
       }
       if (check?.execution?.run?.id === finalRunId && check.status !== 'paused' && !check.cleanup) {
@@ -1154,12 +1175,12 @@ export class ExecutionController {
         t.execution.queue = undefined;
       });
     } catch (spawnIntentErr: any) {
-      const helper = mergeRelease ? this.mergeLock.getActiveHelperEvidence() : undefined;
+      const helper = mergeRelease ? runMergeLock.getActiveHelperEvidence() : undefined;
       let mergeReleased = true;
-      if (mergeRelease) mergeReleased = await this.mergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
+      if (mergeRelease) mergeReleased = await runMergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
       if (!mergeReleased) {
         await this.markMergeHelperUnconfirmed(threadId, finalRunId, finalOperationId, finalGeneration, pendingNext,
-          helper || { channelPath: this.mergeLock.lockPath }, `Spawn intent persistence failed and merge helper release was not confirmed: ${spawnIntentErr?.message || spawnIntentErr}`);
+          helper || { channelPath: runMergeLock.lockPath }, `Spawn intent persistence failed and merge helper release was not confirmed: ${spawnIntentErr?.message || spawnIntentErr}`);
         return { started: false, reason: 'merge_lock_unconfirmed' };
       }
       await this.releaseStartingRunV2(threadId, finalRunId, finalOperationId, finalGeneration, 'invalidated_before_spawn', pendingNext);
@@ -1191,6 +1212,7 @@ export class ExecutionController {
       ownerIdentity: { pid: ownerPid, birthId: ownerBirthId },
       role,
       mergeRelease,
+      mergeLock: runMergeLock,
       registration,
       purpose: options?.purpose,
     }).catch((err) => {
@@ -1376,11 +1398,13 @@ export class ExecutionController {
     ownerIdentity: ProcessIdentity;
     role: 'developer' | 'reviewer';
     mergeRelease: (() => void) | undefined;
+    mergeLock: MeshFileLock;
     registration: TaskExecutionRegistration;
     purpose?: 'bootstrap' | 'merge_resolution';
   }): Promise<void> {
     const { threadId, phase, runId, operationId, generation, round, role, registration } = params;
     let { mergeRelease } = params;
+    const runMergeLock = params.mergeLock;
     let aborted = false;
     let abortReason = '';
     let unconfirmedMergeHelper: MeshLockHelperEvidence | undefined;
@@ -1425,8 +1449,8 @@ export class ExecutionController {
     stopTrackedChildren = async (): Promise<boolean> => {
       if (stopTrackedInFlight) return stopTrackedInFlight;
       const operation = (async () => {
-        if (mergeRelease && this.mergeLock.getNativeJobLease()) {
-          const stopped = await this.mergeLock.stopNativeJobSubtree(PROCESS_STOP_TIMEOUT_MS);
+        if (mergeRelease && runMergeLock.getNativeJobLease()) {
+          const stopped = await runMergeLock.stopNativeJobSubtree(PROCESS_STOP_TIMEOUT_MS);
           if (!stopped || registrationUnconfirmed) return false;
           for (const tracked of trackedChildren.values()) tracked.stopConfirmed = true;
           return true;
@@ -1592,7 +1616,7 @@ export class ExecutionController {
         childEnumerationUnconfirmed: tracked.enumerationUnconfirmed,
         childProcess,
         attachLeases: async (p) => {
-          if (mergeRelease) await this.mergeLock.attachChildPid(p, undefined, candidateBirthId);
+          if (mergeRelease) await runMergeLock.attachChildPid(p, undefined, candidateBirthId);
           await this.executionRegistry.attachChildPid(p, registration, candidateBirthId);
         },
       });
@@ -1679,6 +1703,7 @@ export class ExecutionController {
           confirmedOnChildPid,
           mergeRelease,
           { operationId, generation, round },
+          runMergeLock,
         );
       }
 
@@ -1743,13 +1768,13 @@ export class ExecutionController {
 
       if (!unconfirmedStop && mergeRelease) {
         try {
-          const helper = this.mergeLock.getActiveHelperEvidence();
-          const mergeReleased = await this.mergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
-          if (!mergeReleased) { unconfirmedStop = true; unconfirmedMergeHelper = this.mergeLock.getActiveHelperEvidence() || helper; }
+          const helper = runMergeLock.getActiveHelperEvidence();
+          const mergeReleased = await runMergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
+          if (!mergeReleased) { unconfirmedStop = true; unconfirmedMergeHelper = runMergeLock.getActiveHelperEvidence() || helper; }
           else mergeRelease = undefined;
         } catch {
           unconfirmedStop = true;
-          unconfirmedMergeHelper = this.mergeLock.getActiveHelperEvidence();
+          unconfirmedMergeHelper = runMergeLock.getActiveHelperEvidence();
         }
       }
       const localScopes = this.activeExecutions.get(threadId)?.processScopes || [];
@@ -2300,6 +2325,7 @@ export class ExecutionController {
     onChildPid?: (pid: number | undefined, childProcess?: ChildProcess, childBirthId?: string) => void | Promise<void>,
     mergeRelease?: () => void,
     identity?: { operationId?: string; generation?: number; round?: number },
+    runMergeLock?: MeshFileLock,
   ): Promise<PhaseResult> {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -2333,7 +2359,7 @@ export class ExecutionController {
     }
 
     try {
-      const mergeResult = await this.mergeCoordinator.mergeApprovedAttempt(threadId, onChildPid, mergeRelease);
+      const mergeResult = await this.mergeCoordinator.mergeApprovedAttempt(threadId, onChildPid, mergeRelease, false, runMergeLock);
       if (mergeResult.status === 'merged' || mergeResult.status === 'no_changes') {
         if (this.taskStore.getTask(threadId)?.worktree?.integration?.stashRecoveryPending) {
           return { ok: true, recoveryPending: 'stash_metadata' };
@@ -2369,7 +2395,7 @@ export class ExecutionController {
       if (hasPendingStashJournal && !stashRecovery) {
         return {
           ok: false, code: 'STASH_RECOVERY_JOURNAL_UNVERIFIED',
-          reason: 'A durable stash cleanup journal remains pending, but its landed commit and pinned target could not be verified.',
+          reason: `A durable stash cleanup journal remains pending, but its landed commit and pinned target could not be verified. Cause: ${err?.message || String(err)}`,
           stage: 'merge', transient: false,
         };
       }
@@ -3248,10 +3274,7 @@ export class ExecutionController {
         throw new Error(`Cannot pause task ${threadId}: execution generation or operation changed.`);
       }
       const helperExitConfirmed = (run?: ExecutionRun): boolean => !run?.mergeLockHelper || this.mergeLock.confirmHelperExit({
-        pid: run.mergeLockHelper.pid,
-        birthId: run.mergeLockHelper.birthId,
-        channelPath: run.mergeLockHelper.channelPath,
-        native: run.mergeLockHelper.native,
+        ...run.mergeLockHelper,
       });
       const captured = thread.execution;
       const capturedRun = captured.run ? structuredClone(captured.run) : undefined;
@@ -3577,7 +3600,6 @@ export class ExecutionController {
     const tasks = this.taskStore.getAllTasks();
     const tasksById = new Map(tasks.map(task => [task.threadId, task]));
     const mergeCandidates: DelegationThread[] = [];
-    let mergeAdmissionPending = false;
     const scheduleQueuedV2 = (task: DelegationThread, phase: ExecutionPhase) => {
       if (this.v2StartBlocker(task, phase)) return;
       if (phase === 'merge') mergeCandidates.push(task);
@@ -3601,10 +3623,6 @@ export class ExecutionController {
           continue;
         }
         const ownerStatus = await this.probeRunOwner(thread.execution.run.owner);
-        if (thread.execution.phase === 'merge' && thread.execution.run.state === 'starting' &&
-            !thread.execution.run.unconfirmed && thread.execution.run.purpose !== 'native_maintenance' && ownerStatus === 'alive') {
-          mergeAdmissionPending = true;
-        }
         if (ownerStatus === 'exited') {
           if (await this.settleExitedDevelopment(thread)) continue;
           if (phase === 'review' && await this.settleExitedReview(thread)) continue;
@@ -3644,20 +3662,17 @@ export class ExecutionController {
       }
     }
 
-    if (mergeAdmissionPending || this.mergeLock.hasLocalOwner()) return;
     mergeCandidates.sort((a, b) => mergeQueueTime(a) - mergeQueueTime(b) || a.threadId.localeCompare(b.threadId));
     for (const candidate of mergeCandidates) {
-      let attempted = false;
-      const result = await this.startExecution(candidate.threadId, 'merge', { onMergeAdmission: () => { attempted = true; } });
-      // Skip a task that changed or was blocked on its own prerequisites.
-      // Once global-lock admission was attempted, wait for a release or next scan.
-      if (attempted || result.started || result.reason === 'merge_lock_busy' ||
-          result.reason === 'merge_lock_error' || result.reason === 'merge_lock_unconfirmed') break;
+      const result = await this.startExecution(candidate.threadId, 'merge');
+      // Contention and unverifiable ownership are scoped to this repository/ref.
+      // Keep scanning candidates whose lock domains can proceed independently.
+      if (result.started) continue;
       if (result.reason === 'run_busy') {
         const current = this.taskStore.getTask(candidate.threadId)?.execution;
         const run = current?.run;
         if (current?.phase === 'merge' && run?.state === 'starting' && !run.unconfirmed &&
-            run.purpose !== 'native_maintenance' && await this.probeRunOwner(run.owner) === 'alive') break;
+            run.purpose !== 'native_maintenance' && await this.probeRunOwner(run.owner) === 'alive') continue;
       }
     }
   }

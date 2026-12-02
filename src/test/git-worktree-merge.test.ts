@@ -6,6 +6,8 @@ import * as path from 'path';
 import { resolveGitRepository, createTaskWorktree, commitTaskChanges, gitOutput, removeTaskWorktree, snapshotTaskWorktree } from '../bridge/git-worktree';
 import * as gitWorktree from '../bridge/git-worktree';
 import { MergeCoordinator, MeshFileLock, validationNodeDirs } from '../bridge/merge-coordinator';
+import { meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
+import { enableTestMergeLockProtocol as enableMergeLockProtocol } from './merge-lock-fixture';
 import { TaskRoleLock } from '../bridge/task-role-lock';
 import { TaskStore } from '../bridge/task-store';
 import { TaskControlService } from '../bridge/task-control';
@@ -343,10 +345,14 @@ test('two tasks edit the same file in independent worktrees and integrate serial
   const signals = path.join(root, 'signals');
   fs.mkdirSync(signals);
   initRepo(repository);
+  const linked = path.join(root, 'linked-checkout');
+  git(repository, 'worktree', 'add', '-b', 'mesh-lock-alias-checkout', linked, 'HEAD');
   const target = resolveGitRepository(repository, storage);
   const base = target.baseCommit;
   const a = createTaskWorktree(target, 'thread_merge_A', storage);
   const b = createTaskWorktree(target, 'thread_merge_B', storage);
+  a.deliveryTarget!.repositoryPath = path.join(repository, '..', path.basename(repository));
+  b.deliveryTarget!.repositoryPath = linked;
   assert.notStrictEqual(a.path, b.path);
   assert.notStrictEqual(a.taskBranch, b.taskBranch);
   assert.strictEqual(a.targetRef, b.targetRef);
@@ -374,6 +380,12 @@ test('two tasks edit the same file in independent worktrees and integrate serial
   store.upsertTask(thread('thread_merge_A', a));
   store.upsertTask(thread('thread_merge_B', b));
   const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'merge.lock')));
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test',
+    components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }],
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test', components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'), components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] } });
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
   const previousSignalDir = process.env.MESH_VALIDATION_SIGNAL_DIR;
   const previousHoldThread = process.env.MESH_VALIDATION_HOLD_THREAD;
   process.env.MESH_VALIDATION_SIGNAL_DIR = signals;
@@ -456,6 +468,8 @@ test('two tasks edit the same file in independent worktrees and integrate serial
     else process.env.MESH_VALIDATION_SIGNAL_DIR = previousSignalDir;
     if (previousHoldThread === undefined) delete process.env.MESH_VALIDATION_HOLD_THREAD;
     else process.env.MESH_VALIDATION_HOLD_THREAD = previousHoldThread;
+    if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+    else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
   }
 });
 
@@ -497,6 +511,73 @@ test('delivery remains pinned after the user checks out a different branch', asy
   assert.equal(git(repository, 'rev-parse', 'other'), base);
   assert.equal(store.getTask('thread_pinned_target')!.worktree!.integration!.targetPath, undefined);
   assert.equal(store.getTask('thread_pinned_target')!.worktree!.deliveryTarget!.checkoutPath, undefined);
+});
+
+test('Windows merge admission rejects a case alias and preserves a dirty checked-out target and ledger', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-windows-ref-case-merge-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const target = resolveGitRepository(repository, storage, 'feature/caller');
+  const initialRef = git(repository, 'rev-parse', target.targetRef);
+  const worktree = createTaskWorktree(target, 'thread_windows_ref_case_merge', storage);
+  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'approved candidate\nmiddle\nbeta\n', 'utf8');
+  worktree.headCommit = commitTaskChanges(worktree, 'approved candidate for case alias test');
+  const store = new TaskStore(storage);
+  store.upsertTask(thread('thread_windows_ref_case_merge', worktree));
+  t.after(() => { store.dispose(); removeTaskWorktree(worktree); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+
+  const before = store.getTask('thread_windows_ref_case_merge')!;
+  const alias = structuredClone(before);
+  alias.worktree!.targetRef = 'refs/heads/FEATURE/CALLER';
+  alias.worktree!.deliveryTarget = { ...alias.worktree!.deliveryTarget!, branch: 'FEATURE/CALLER',
+    ref: 'refs/heads/FEATURE/CALLER', checkoutPath: undefined };
+  store.upsertTask(alias);
+  const pinnedBeforeAttempt = structuredClone(store.getTask('thread_windows_ref_case_merge')!.worktree!.deliveryTarget);
+  const userFile = path.join(repository, 'tracked.txt');
+  fs.writeFileSync(userFile, 'user data in the real target checkout\n');
+  const coordinator = new MergeCoordinator(store, storage);
+
+  await assert.rejects(coordinator.mergeApproved('thread_windows_ref_case_merge'), /case alias|exact stored spelling/i);
+  const after = store.getTask('thread_windows_ref_case_merge')!;
+  assert.equal(after.status, 'queued', 'rejected alias leaves the original merge admission state unchanged');
+  assert.deepEqual(after.worktree!.deliveryTarget, pinnedBeforeAttempt, 'the rejected fixed target fields remain intact for review');
+  assert.equal(fs.readFileSync(userFile, 'utf8'), 'user data in the real target checkout\n', 'dirty checkout data is untouched');
+  assert.equal(git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads').split(/\r?\n/).includes('refs/heads/feature/caller'), true);
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/feature/caller'), initialRef, 'the physical lowercase target ref was not changed');
+  assert.equal(fs.existsSync(worktree.path), true, 'the approved task worktree remains available');
+});
+
+test('Windows merge admission rejects packed and loose case-equivalent refs before validation or CAS', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-windows-packed-loose-ref-merge-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const target = resolveGitRepository(repository, storage, 'feature/caller');
+  const targetSha = git(repository, 'rev-parse', target.targetRef);
+  const worktree = createTaskWorktree(target, 'thread_windows_packed_loose_ref_merge', storage);
+  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'approved candidate\nmiddle\nbeta\n', 'utf8');
+  worktree.headCommit = commitTaskChanges(worktree, 'approved candidate before ref collision');
+  const store = new TaskStore(storage);
+  store.upsertTask(thread('thread_windows_packed_loose_ref_merge', worktree));
+  t.after(() => { store.dispose(); removeTaskWorktree(worktree); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+
+  git(repository, 'pack-refs', '--all');
+  git(repository, 'branch', 'FEATURE/CALLER', 'feature/caller');
+  const refs = git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads').split(/\r?\n/);
+  assert.ok(refs.includes('refs/heads/feature/caller'));
+  assert.ok(refs.includes('refs/heads/FEATURE/CALLER'));
+  const uppercaseSha = git(repository, 'rev-parse', 'refs/heads/FEATURE/CALLER');
+  const userFile = path.join(repository, 'tracked.txt');
+  fs.writeFileSync(userFile, 'dirty checked-out user data must survive\n');
+  const before = store.getTask('thread_windows_packed_loose_ref_merge')!;
+  const beforeHistoryLength = before.mergeHistory?.length || 0;
+
+  await assert.rejects(new MergeCoordinator(store, storage).mergeApproved('thread_windows_packed_loose_ref_merge'), /ambiguous.*packed\/loose|shared write path/i);
+  const after = store.getTask('thread_windows_packed_loose_ref_merge')!;
+  assert.equal(after.status, 'queued');
+  assert.equal(after.mergeHistory?.length || 0, beforeHistoryLength, 'conflicting refs are rejected before validation starts');
+  assert.equal(after.worktree!.deliveryTarget!.ref, 'refs/heads/feature/caller', 'the existing fixed target remains unchanged');
+  assert.equal(fs.readFileSync(userFile, 'utf8'), 'dirty checked-out user data must survive\n');
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/feature/caller'), targetSha, 'packed lower ref SHA is unchanged');
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/FEATURE/CALLER'), uppercaseSha, 'loose upper ref SHA is unchanged');
+  assert.equal(fs.existsSync(worktree.path), true, 'existing task worktree remains available for a safe retry');
 });
 
 test('historical records without deliveryTarget refuse Git execution', async (t) => {
@@ -646,4 +727,252 @@ test('combined validation resolves node even when the bridge environment has no 
 
   assert.equal(result.status, 'merged', result.message);
   assert.equal(gitOutput(repository, ['show', `${worktree.targetRef!}:readme.txt`]).replace(/\r\n/g, '\n'), 'changed');
+});
+
+test('different refs in one repo validate concurrently and wait for the shared landing lock', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-ref-parallel-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); const signals = path.join(root, 'signals');
+  fs.mkdirSync(signals); initRepo(repository); git(repository, 'branch', 'releaseA'); git(repository, 'branch', 'releaseB');
+  const baseTarget = resolveGitRepository(repository, storage);
+  const a = createTaskWorktree(baseTarget, 'thread_merge_A', storage);
+  const b = createTaskWorktree(baseTarget, 'thread_merge_B', storage);
+  a.deliveryTarget = { branch: 'releaseA', ref: 'refs/heads/releaseA', repositoryPath: repository };
+  b.deliveryTarget = { branch: 'releaseB', ref: 'refs/heads/releaseB', repositoryPath: repository };
+  a.targetRef = a.deliveryTarget.ref; b.targetRef = b.deliveryTarget.ref;
+  fs.writeFileSync(path.join(a.path, 'shared.txt'), 'A on releaseA\nmiddle\nbeta\n');
+  fs.writeFileSync(path.join(b.path, 'shared.txt'), 'B on releaseB\nmiddle\nbeta\n');
+  a.headCommit = commitTaskChanges(a, 'release A'); b.headCommit = commitTaskChanges(b, 'release B');
+  const store = new TaskStore(storage); const itemA = thread('thread_merge_A', a); const itemB = thread('thread_merge_B', b);
+  storeApprovedGitSnapshot(store, itemA); storeApprovedGitSnapshot(store, itemB);
+  const coordinator = new MergeCoordinator(store, storage, new MeshFileLock(path.join(root, 'legacy-merge.lock')));
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test',
+    components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }],
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test', components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'), components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] } });
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  const previousSignalDir = process.env.MESH_VALIDATION_SIGNAL_DIR; process.env.MESH_VALIDATION_SIGNAL_DIR = signals;
+  const repositoryIdentity = resolveGitMergeLockIdentity(repository, baseTarget.commonDir, storage);
+  const landingLock = new MeshFileLock(meshRepositoryMergeLockPath(storage, repositoryIdentity.commonDir));
+  const landingRelease = await landingLock.acquire(); assert.ok(landingRelease);
+  let mergeA: Promise<any> | undefined; let mergeB: Promise<any> | undefined;
+  t.after(async () => {
+    try { await landingLock.releaseAndConfirm(landingRelease); } catch {}
+    await Promise.allSettled([mergeA, mergeB].filter(Boolean) as Promise<any>[]);
+    store.dispose();
+    if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
+    if (previousSignalDir === undefined) delete process.env.MESH_VALIDATION_SIGNAL_DIR; else process.env.MESH_VALIDATION_SIGNAL_DIR = previousSignalDir;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  mergeA = coordinator.mergeApproved('thread_merge_A'); mergeB = coordinator.mergeApproved('thread_merge_B');
+  await waitForValidationStart(path.join(signals, 'thread_merge_A.entered'), mergeA);
+  try { await waitForValidationStart(path.join(signals, 'thread_merge_B.entered'), mergeB, 15_000); }
+  catch (error) {
+    const item = store.getTask('thread_merge_B');
+    throw new Error(`${String(error)}; status=${item?.status}; history=${JSON.stringify(item?.mergeHistory)}; ` +
+      `locks=${JSON.stringify(fs.existsSync(path.join(storage, 'merge-locks')) ? fs.readdirSync(path.join(storage, 'merge-locks'), { recursive: true }) : [])}`);
+  }
+  assert.equal(store.getTask('thread_merge_A')?.status, 'merging');
+  assert.equal(store.getTask('thread_merge_B')?.status, 'merging');
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/releaseA'), baseTarget.baseCommit);
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/releaseB'), baseTarget.baseCommit);
+  const oldHostScript = `const {TaskStore}=require(process.argv[1]),{MergeCoordinator}=require(process.argv[2]);const s=new TaskStore(process.argv[3]);new MergeCoordinator(s,process.argv[3]).mergeApproved(process.argv[4]).then(()=>{console.error('unexpected merge');process.exitCode=2},e=>{console.log(e.message);s.dispose()})`;
+  const oldHostEnv = { ...process.env }; delete oldHostEnv.MESH_MERGE_LOCK_PROTOCOL;
+  const oldHostAttempt = require('child_process').spawnSync(process.execPath, ['-e', oldHostScript,
+    path.resolve(__dirname, '../bridge/task-store.js'), path.resolve(__dirname, '../bridge/merge-coordinator.js'), storage, itemA.threadId],
+  { encoding: 'utf8', windowsHide: true, timeout: 30_000, env: oldHostEnv });
+  assert.equal(oldHostAttempt.status, 0, oldHostAttempt.stderr || oldHostAttempt.error?.message);
+  assert.match(oldHostAttempt.stdout, /gate exists but is invalid|did not explicitly opt in/);
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/releaseA'), baseTarget.baseCommit,
+    'a host with old protocol settings cannot mutate a repository while split-protocol validation is active');
+  await landingLock.releaseAndConfirm(landingRelease);
+  const [resultA, resultB] = await Promise.all([mergeA, mergeB]);
+  assert.equal(resultA.status, 'merged', resultA.message); assert.equal(resultB.status, 'merged', resultB.message);
+  assert.match(git(repository, 'show', 'refs/heads/releaseA:shared.txt'), /A on releaseA/);
+  assert.match(git(repository, 'show', 'refs/heads/releaseB:shared.txt'), /B on releaseB/);
+});
+
+test('direct v1 entry waits for a cross-process legacy helper holding merge.lock', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-old-lock-fence-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_old_lock_fence', storage);
+  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A fenced delivery\n');
+  const store = new TaskStore(storage); const approved = thread('thread_old_lock_fence', worktree);
+  storeApprovedGitSnapshot(store, approved);
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL; delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+  const releaseFile = path.join(root, 'release-old-helper'); const heldFile = path.join(root, 'old-helper-held');
+  const modulePath = path.resolve(__dirname, '../bridge/mesh-file-lock.js');
+  const code = `const fs=require('fs'),{MeshFileLock}=require(process.argv[1]);(async()=>{const l=new MeshFileLock(process.argv[2]);const r=await l.acquire(undefined,undefined,15000);if(!r)throw Error('old helper acquire returned no lease');const evidence=l.getActiveHelperEvidence();const owner=JSON.parse(fs.readFileSync(l.lockPath+'.owner.json','utf8'));fs.writeFileSync(process.argv[3],JSON.stringify({token:owner.token,helperPid:evidence&&evidence.pid,helperBirthId:evidence&&evidence.birthId}));while(!fs.existsSync(process.argv[4]))await new Promise(x=>setTimeout(x,20));r();process.exit(0)})().catch(e=>{console.error(e&&e.stack||e);process.exitCode=3})`;
+  const { spawn } = require('child_process') as typeof import('child_process');
+  const helper = spawn(process.execPath, ['-e', code, modulePath, path.join(storage, 'merge.lock'), heldFile, releaseFile], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, MESH_MERGE_LOCK_PROTOCOL: '' } });
+  let helperStdout = ''; let helperStderr = '';
+  helper.stdout.on('data', (chunk: Buffer) => { helperStdout += chunk.toString(); });
+  helper.stderr.on('data', (chunk: Buffer) => { helperStderr += chunk.toString(); });
+  const helperClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    helper.once('close', (code, signal) => resolve({ code, signal })));
+  t.after(async () => { if (helper.exitCode === null && helper.signalCode === null) { fs.writeFileSync(releaseFile, 'release'); await helperClosed; } store.dispose(); if (previousProtocol !== undefined) process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol; fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const readyDeadline = Date.now() + 20_000;
+  while (!fs.existsSync(heldFile) && Date.now() < readyDeadline && helper.exitCode === null && helper.signalCode === null) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(fs.existsSync(heldFile), `real old helper did not publish its post-acquire ready proof; exit=${helper.exitCode}/${helper.signalCode}; stderr=${helperStderr}; stdout=${helperStdout}`);
+  const heldProof = JSON.parse(fs.readFileSync(heldFile, 'utf8'));
+  assert.ok(heldProof.token && heldProof.helperPid && heldProof.helperBirthId, 'helper readiness includes exact owner and helper process identity');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(storage, 'merge.lock.owner.json'), 'utf8')).token, heldProof.token);
+  const before = git(repository, 'rev-parse', target.targetRef);
+  const pending = new MergeCoordinator(store, storage).mergeApproved('thread_old_lock_fence');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(git(repository, 'rev-parse', target.targetRef), before, 'merge did not enter the new scoped protocol while the old helper held its lock');
+  fs.writeFileSync(releaseFile, 'release');
+  const result = await pending;
+  assert.equal(result.status, 'merged', result.message);
+  assert.equal(helper.exitCode, 0);
+});
+
+test('cross-process v1 waiter revalidates the protocol after a late cutover gate is published', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-late-cutover-waiter-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_late_cutover', storage);
+  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'approved late delivery\n');
+  const store = new TaskStore(storage); const approved = thread('thread_late_cutover', worktree); storeApprovedGitSnapshot(store, approved);
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL; delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+  const pauseFile = path.join(root, 'allow-old-entry'); const waitingFile = path.join(root, 'old-waiter-ready');
+  t.after(() => {
+    store.dispose(); if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+  });
+  const moduleStore = require.resolve('../bridge/task-store'); const moduleCoordinator = require.resolve('../bridge/merge-coordinator');
+  const script = `const fs=require('node:fs'),{TaskStore}=require(${JSON.stringify(moduleStore)}),{MergeCoordinator}=require(${JSON.stringify(moduleCoordinator)});\n` +
+    `const s=new TaskStore(process.argv[1]),c=new MergeCoordinator(s,process.argv[1]);const l=c.lock;const acquire=l.acquire.bind(l);\n` +
+    `l.acquire=async(...args)=>{fs.writeFileSync(process.argv[2],'ready');while(!fs.existsSync(process.argv[3]))await new Promise(r=>setTimeout(r,10));return acquire(...args)};\n` +
+    `c.mergeApproved(process.argv[4]).then(r=>{console.log(JSON.stringify(r));s.dispose()},e=>{console.error(e);s.dispose();process.exitCode=3});`;
+  const child = require('node:child_process').spawn(process.execPath, ['-e', script, storage, waitingFile, pauseFile, approved.threadId], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, MESH_MERGE_LOCK_PROTOCOL: '' },
+  });
+  let stdout = ''; let stderr = ''; child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); }); child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  const deadline = Date.now() + 10_000;
+  while (!fs.existsSync(waitingFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(fs.existsSync(waitingFile), true, `old v1 process did not reach its pre-lock wait: ${stderr}`);
+  const components = [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }];
+  enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test', components,
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test', components, blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'), components, blockers: [] } });
+  fs.writeFileSync(pauseFile, 'continue');
+  const code = await new Promise<number>((resolve) => child.once('close', (value: number | null) => resolve(value ?? -1)));
+  assert.equal(code, 0, stderr);
+  assert.match(stdout, /protocol changed while waiting for the legacy fence/);
+  assert.equal(git(repository, 'rev-parse', target.targetRef), target.baseCommit, 'the late v1 waiter releases the fence without touching the delivery ref');
+});
+
+test('public deletion of a split-mode historical task takes only the verified repository lock and is retryable', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-historical-delete-repo-lock-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger');
+  initRepo(repository);
+  const target = resolveGitRepository(repository, storage);
+  const worktree = createTaskWorktree(target, 'thread_historical_repo_delete', storage);
+  const store = new TaskStore(storage);
+  const item = thread('thread_historical_repo_delete', worktree);
+  item.status = 'completed'; item.queuePhase = undefined;
+  delete item.worktree!.deliveryTarget;
+  item.worktree!.integration = { phase: 'merged', updatedAt: new Date().toISOString() };
+  store.upsertTask(item);
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  const components = [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }];
+  enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test', components,
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test', components, blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'), components, blockers: [] } });
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  const identity = resolveGitMergeLockIdentity(repository, worktree.commonDir, storage);
+  const repoLock = new MeshFileLock(meshRepositoryMergeLockPath(storage, identity.commonDir));
+  const release = await repoLock.acquire(); assert.ok(release);
+  t.after(async () => {
+    if (release) await repoLock.releaseAndConfirm(release).catch(() => false);
+    store.dispose(); repoLock.dispose();
+    if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+  });
+
+  const control = new TaskControlService(store, undefined, undefined, storage, undefined, new MeshFileLock(path.join(storage, 'merge.lock')));
+  const first = await control.deleteTask(item.threadId, 'remove historical task', 'test', true);
+  assert.equal(first.status, 'DELETED');
+  assert.equal(fs.existsSync(worktree.path), true, 'the public delete entry retains the worktree while a real repo lock is held');
+  assert.equal(git(repository, 'show-ref', '--verify', `refs/heads/${worktree.taskBranch}`) !== '', true, 'the task branch remains while repo landing is active');
+  assert.equal(store.isTaskTombstoned(item.threadId), true);
+
+  assert.equal(await repoLock.releaseAndConfirm(release), true);
+  const originalReleaseAndConfirm = MeshFileLock.prototype.releaseAndConfirm;
+  let reportedUnconfirmed = false;
+  MeshFileLock.prototype.releaseAndConfirm = async function(lease, timeoutMs) {
+    const confirmed = await originalReleaseAndConfirm.call(this, lease, timeoutMs);
+    if (path.resolve(this.lockPath) === path.resolve(repoLock.lockPath) && !reportedUnconfirmed) {
+      reportedUnconfirmed = true;
+      return false;
+    }
+    return confirmed;
+  };
+  try {
+    const pending = await (control as any).resumeTombstonedCleanup(item.threadId, true);
+    assert.equal(pending.status, 'DELETED');
+    assert.match(pending.message, /release was not confirmed/i);
+    const tombstone = fs.readFileSync(path.join(storage, 'deleted_tasks.log'), 'utf8').split(/\r?\n/).filter(Boolean)
+      .map((line) => JSON.parse(line)).filter((entry: any) => entry.threadId === item.threadId).slice(-1)[0];
+    assert.equal(tombstone.cleanupManifest.stage, 'pending');
+    assert.equal(tombstone.cleanupManifest.retainResources, true);
+  } finally { MeshFileLock.prototype.releaseAndConfirm = originalReleaseAndConfirm; }
+  const retried = await control.deleteTask(item.threadId, 'retry cleanup', 'test', true);
+  assert.equal(retried.status, 'DELETED');
+  assert.equal(fs.existsSync(worktree.path), false, retried.message);
+  assert.throws(() => git(repository, 'show-ref', '--verify', `refs/heads/${worktree.taskBranch}`));
+
+  const targetTask = { ...item, worktree: { ...item.worktree!, deliveryTarget: target.deliveryTarget } };
+  const originalAcquire = MeshFileLock.prototype.acquire;
+  let targetLeaseReleased = false;
+  MeshFileLock.prototype.acquire = async function() {
+    if (path.resolve(this.lockPath) === path.resolve(meshTargetMergeLockPath(storage, identity.commonDir, target.deliveryTarget!.ref))) return () => {};
+    if (path.resolve(this.lockPath) === path.resolve(repoLock.lockPath)) throw new Error('injected repository lock acquisition failure');
+    throw new Error(`unexpected lock path ${this.lockPath}`);
+  };
+  MeshFileLock.prototype.releaseAndConfirm = async function(release) {
+    release?.(); targetLeaseReleased = true; return true;
+  };
+  try {
+    await assert.rejects((control as any).tryGitCleanupLease(targetTask), /injected repository lock acquisition failure/);
+    assert.equal(targetLeaseReleased, true, 'repository admission failure releases the earlier target lock');
+  } finally {
+    MeshFileLock.prototype.acquire = originalAcquire;
+    MeshFileLock.prototype.releaseAndConfirm = originalReleaseAndConfirm;
+  }
+
+  const unverifiableWorktree = createTaskWorktree(target, 'thread_historical_repo_identity_unverified', storage);
+  const unverifiable = thread('thread_historical_repo_identity_unverified', unverifiableWorktree);
+  unverifiable.status = 'completed'; delete unverifiable.worktree!.deliveryTarget;
+  unverifiable.worktree!.commonDir = path.join(root, 'not-the-git-common-dir');
+  store.upsertTask(unverifiable);
+  const retained = await control.deleteTask(unverifiable.threadId, 'unverified repo identity', 'test', true);
+  assert.equal(retained.status, 'DELETED');
+  assert.equal(fs.existsSync(unverifiableWorktree.path), true, 'unverifiable common-dir identity retains the task worktree');
+  assert.equal(git(repository, 'show-ref', '--verify', `refs/heads/${unverifiableWorktree.taskBranch}`) !== '', true,
+    'unverifiable common-dir identity retains the task branch');
+});
+
+test('a host without explicit cutover opt-in cannot enter the old lock protocol after split activation', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-old-host-fence-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const target = resolveGitRepository(repository, storage); const worktree = createTaskWorktree(target, 'thread_old_host_fence', storage);
+  fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A remains unchanged\n');
+  const store = new TaskStore(storage); const approved = thread('thread_old_host_fence', worktree);
+  storeApprovedGitSnapshot(store, approved);
+  const previousProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: 'test',
+    components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }],
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: 'test', components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'), components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] } });
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  t.after(() => { store.dispose(); if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol; fs.rmSync(root, { recursive: true, force: true }); });
+  const script = `const {TaskStore}=require(process.argv[1]),{MergeCoordinator}=require(process.argv[2]);const s=new TaskStore(process.argv[3]);new MergeCoordinator(s,process.argv[3]).mergeApproved(process.argv[4]).then(()=>{console.error('unexpected merge');process.exitCode=2},e=>{console.log(e.message);s.dispose()})`;
+  const env = { ...process.env }; delete env.MESH_MERGE_LOCK_PROTOCOL;
+  const result = require('child_process').spawnSync(process.execPath, ['-e', script,
+    path.resolve(__dirname, '../bridge/task-store.js'), path.resolve(__dirname, '../bridge/merge-coordinator.js'), storage, approved.threadId],
+  { encoding: 'utf8', windowsHide: true, timeout: 30_000, env });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  assert.match(result.stdout, /gate exists but is invalid|did not explicitly opt in/);
+  assert.equal(git(repository, 'rev-parse', target.targetRef), target.baseCommit, 'old host attempt left the target ref untouched');
 });
