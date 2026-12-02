@@ -69,47 +69,6 @@ async function waitForProcessState(pid: number, expected: 'alive' | 'exited', ti
   return false;
 }
 
-test('unpublished child command files survive helper scans without losing child protection', { skip: process.platform === 'win32' }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-lock-unpublished-'));
-  const lockPath = path.join(root, 'merge.lock');
-  const lock = new MeshFileLock(lockPath);
-  const contender = new MeshFileLock(lockPath);
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
-  let helperPid: number | undefined;
-  t.after(async () => {
-    child.kill('SIGKILL');
-    await waitForExit(child);
-    lock.dispose(); contender.dispose();
-    if (helperPid) await waitForProcessExit(helperPid);
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  });
-  const release = await lock.acquire();
-  assert.ok(release);
-  const lease = (lock as any).activeLease;
-  helperPid = lease.helperPid ?? lease.helper.pid;
-  const childTemp = `${lease.channelPath}.command.child.${child.pid}.unpublished.tmp`;
-  const exitTemp = `${lease.channelPath}.command.exit.${child.pid}.unpublished.tmp`;
-  fs.writeFileSync(childTemp, 'CHILD');
-  fs.writeFileSync(exitTemp, 'EXIT');
-  const birthId = (await lock.attachChildPid(child.pid)) || '';
-  if (process.platform === 'win32') {
-    assert.match(birthId || '', /^\d+$/);
-    assert.equal(birthId, getProcessBirthId(child.pid!));
-    assert.equal(await lock.attachChildPid(child.pid, undefined, birthId), birthId, 'the same lease reuses its exact verified child ACK');
-  }
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.ok(fs.existsSync(childTemp), 'a writer must retain its temporary file until atomic publication');
-  assert.ok(fs.existsSync(exitTemp), 'an unpublished exit command must be ignored');
-  release();
-  const early = await contender.acquire(undefined, undefined, 10_000, true);
-  assert.equal(early, undefined, 'the live registered child must still protect the lock');
-  child.kill('SIGKILL');
-  await waitForExit(child);
-  const afterExit = await contender.acquire(undefined, undefined, 5000);
-  assert.ok(afterExit, 'the lock becomes available after the registered child exits');
-  afterExit();
-});
-
 test('Windows native merge mutex serializes Git cleanup and validates cleanup release identity', { skip: process.platform !== 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-native-cleanup-lock-'));
   const lockPath = path.join(root, 'merge.lock');

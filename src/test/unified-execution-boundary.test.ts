@@ -804,64 +804,6 @@ describe('Unified Execution Boundary Tests', () => {
     }
   });
 
-  // Scenario 21: MergeCoordinator lock sharing and external lease avoids self-deadlock
-  test('Scenario 21: MergeCoordinator lock sharing and external lease avoids self-deadlock', { skip: process.platform === 'win32' }, async () => {
-    const fixture = await setupFixture();
-    try {
-      const thread = createThread('thread_s21', 'merge');
-      thread.status = 'queued';
-      thread.queuePhase = 'merge';
-      thread.worktree = {
-        path: thread.workspace.executionPath,
-        mainPath: thread.workspace.rootPath,
-        repositoryPath: thread.workspace.rootPath,
-        baseCommit: 'commit_base',
-        headCommit: 'commit_head',
-        approvedCommit: 'commit_approved',
-        targetRef: 'refs/heads/master',
-        branch: 'mesh/task/thread_s21',
-      };
-      fixture.store.upsertTask(thread);
-
-      // In controller, mergeLock is shared from mergeCoordinator.getLock()
-      assert.strictEqual(
-        (fixture.controller as any).mergeLock,
-        (fixture.controller as any).mergeCoordinator.getLock(),
-        'ExecutionController and MergeCoordinator must share identical MeshFileLock instance'
-      );
-
-      // Acquire lock with lease
-      const release = await (fixture.controller as any).mergeLock.acquire();
-      assert.ok(release, 'Merge lock acquired');
-
-      // executeMergeAdapter with external lease must not deadlock on lock acquisition
-      let mockGitCalled = false;
-      (fixture.controller as any).mergeCoordinator.mergeApprovedAttempt = async (
-        id: string,
-        onPid?: any,
-        extLease?: any,
-      ) => {
-        mockGitCalled = true;
-        assert.ok(extLease, 'externalLease must be passed to mergeApprovedAttempt');
-        return { status: 'merged', message: 'OK' };
-      };
-
-      const outcome = await (fixture.controller as any).executeMergeAdapter(
-        'thread_s21',
-        'run_merge_1',
-        undefined,
-        undefined,
-        release,
-      );
-      assert.strictEqual(outcome.ok, true);
-      assert.strictEqual(mockGitCalled, true);
-
-      release();
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
   // Scenario 22: TaskStore CAS Lock mutual exclusion and immune to mtime backdating while held
   test('Scenario 22: TaskStore CAS Lock mutual exclusion and immune to mtime backdating while held', async () => {
     const fixture = await setupFixture();

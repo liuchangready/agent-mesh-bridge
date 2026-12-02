@@ -1081,7 +1081,7 @@ describe('Unified Execution Integration Tests', () => {
     }
   });
 
-  test('v2 approval recovers merge only after the reviewer and its recorded descendant exit', { timeout: 90_000 }, async () => {
+  test('v2 approval recovers merge only after the reviewer and its recorded descendant exit', { timeout: 90_000 }, async (t) => {
     const fixture = await setupFixture();
     const rework = new ReworkController(fixture.store, fixture.callbackManager);
     const descendantFile = path.join(fixture.dir, 'reviewer-descendant.pid');
@@ -1159,9 +1159,19 @@ describe('Unified Execution Integration Tests', () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       assert.equal(probeProcessIdentity(descendant.pid, descendant.birthId), 'exited');
+      const coordinator: MergeCoordinator = (fixture.controller as any).mergeCoordinator;
+      const mergeLock = coordinator.getLock();
+      assert.equal((fixture.controller as any).mergeLock, mergeLock);
+      const acquire = t.mock.method(mergeLock, 'acquire');
+      const merge = t.mock.method(coordinator, 'mergeApprovedAttempt');
       const started = await fixture.controller.startExecution(thread.threadId, 'merge');
       assert.equal(started.started, true, started.reason);
       const final = await waitForTask(fixture, thread.threadId, (task) => task.status === 'completed' && !task.execution?.run);
+      assert.equal(acquire.mock.callCount(), 1, 'the real merge must not acquire the global lock again');
+      assert.equal(merge.mock.callCount(), 1);
+      const lease = await acquire.mock.calls[0].result;
+      assert.ok(lease, 'the controller acquired the real global lock');
+      assert.equal(merge.mock.calls[0].arguments[2], lease, 'the coordinator received the controller lease');
       assert.equal(final.execution?.next, undefined);
       assert.equal(final.mergeHistory?.filter((entry) => entry.result === 'merged').length, 1);
       assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8').replace(/\r\n/g, '\n'), 'Approved change\n');
