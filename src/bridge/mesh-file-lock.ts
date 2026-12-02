@@ -3,9 +3,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawn } from 'child_process';
+import { spawnSync } from 'child_process';
 import { windowsMeshMutexName } from './windows-process-helper';
-import { getProcessBirthId, probeProcessIdentity, probeProcessIdentityAsync } from './platform';
+import { collectDescendantsAsync, getProcessBirthId, getProcessBirthIds, probeProcessIdentity, probeProcessIdentityAsync } from './platform';
 import { requestWindowsMergeHost } from './windows-merge-host';
+import { gitExecutable, verifyExactLocalBranchRef } from './git-worktree';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const CHILD_ACK_TIMEOUT_MS = 10_000;
@@ -15,16 +17,132 @@ export interface NativeMergeRunIdentity {
   operationId: string;
   generation: number;
   deliveryTarget: { branch: string; ref: string; repositoryPath: string; checkoutPath?: string; baseCommit?: string };
+  lockDomain?: { kind: 'target'; commonDir: string; ref: string } | { kind: 'repository'; commonDir: string };
 }
 const lockPathKey = (value: string): string => {
   const resolved = path.resolve(value);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
 
+/** Resolve a lock identity only from Git's view of the checked-out repository.
+ * realpath folds linked worktrees and path aliases onto the common Git dir. */
+export function resolveGitMergeLockIdentity(repositoryPath: string, expectedCommonDir?: string, storageDir?: string): { commonDir: string } {
+  if (!path.isAbsolute(repositoryPath)) throw new Error(`Cannot identify merge lock domain: repository path is not absolute (${repositoryPath}).`);
+  const result = spawnSync(gitExecutable(storageDir), ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+    { cwd: repositoryPath, encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+  if (result.error || result.status !== 0) throw new Error(`Cannot identify merge lock domain for ${repositoryPath}: ${String(result.stderr || result.error?.message || `git exit ${result.status}`).trim()}`);
+  const reported = String(result.stdout || '').trim();
+  if (!path.isAbsolute(reported)) throw new Error(`Git returned a non-absolute common dir for ${repositoryPath}: ${reported || '(empty)'}.`);
+  let commonDir: string;
+  try { commonDir = fs.realpathSync(reported); }
+  catch (error: any) { throw new Error(`Cannot canonicalize Git common dir ${reported}: ${error?.message || error}`); }
+  if (expectedCommonDir) {
+    let expected: string;
+    try { expected = fs.realpathSync(expectedCommonDir); }
+    catch (error: any) { throw new Error(`Recorded Git common dir ${expectedCommonDir} cannot be verified: ${error?.message || error}`); }
+    if (lockPathKey(commonDir) !== lockPathKey(expected)) throw new Error(`Git common dir mismatch: recorded ${expected}, verified ${commonDir}.`);
+  }
+  return { commonDir: process.platform === 'win32' ? commonDir.toLowerCase() : commonDir };
+}
+
+export function verifyGitMergeTargetRef(repositoryPath: string, ref: string, storageDir?: string): void {
+  verifyExactLocalBranchRef(repositoryPath, ref, storageDir);
+}
+
+function lockDomainPath(storageDir: string, kind: 'repository' | 'target', commonDir: string, ref?: string): string {
+  if (kind === 'target' && (!ref || !ref.startsWith('refs/heads/'))) throw new Error(`Cannot derive target lock without a full local branch ref: ${ref || '(missing)'}.`);
+  const digest = crypto.createHash('sha256').update(process.platform === 'win32' ? commonDir.toLowerCase() : commonDir)
+    .update('\0').update(ref || '').digest('hex');
+  return path.join(path.resolve(storageDir), 'merge-locks', kind, `${digest}.lock`);
+}
+
+function protectedTreeIsEmpty(tree: ScopedMeshLockOwnerRecord['protectedTrees'][number]): boolean {
+  if (tree.state !== 'bound') return false;
+  if (tree.kind === 'windows-native-job') {
+    if (process.platform !== 'win32') return false;
+    try {
+      const receipt = JSON.parse(fs.readFileSync(tree.statePath, 'utf8'));
+      const sameRun = (left: any, right: any) => left?.threadId === right?.threadId && left?.runId === right?.runId &&
+        left?.operationId === right?.operationId && left?.generation === right?.generation &&
+        left?.deliveryTarget?.branch === right?.deliveryTarget?.branch && left?.deliveryTarget?.ref === right?.deliveryTarget?.ref &&
+        left?.deliveryTarget?.repositoryPath === right?.deliveryTarget?.repositoryPath && left?.deliveryTarget?.checkoutPath === right?.deliveryTarget?.checkoutPath &&
+        left?.deliveryTarget?.baseCommit === right?.deliveryTarget?.baseCommit && JSON.stringify(left?.lockDomain) === JSON.stringify(right?.lockDomain);
+      return receipt?.state === 'active' && receipt?.mutexName === tree.mutexName && receipt?.token === tree.token &&
+        receipt?.jobName === tree.jobName && receipt?.hostPid === tree.hostPid && receipt?.hostBirthId === tree.hostBirthId &&
+        receipt?.admissionClosed === true && receipt?.stopExitConfirmed === true && sameRun(receipt?.run, tree.identity) &&
+        Array.isArray(receipt?.launchers) && receipt.launchers.every((item: any) => item?.state === 'finished' && item?.jobName === tree.jobName &&
+          Number.isSafeInteger(item?.pid) && typeof item?.birthId === 'string' && !!item.birthId);
+    } catch { return false; }
+  }
+  if (tree.kind === 'posix-process-group') {
+    try { process.kill(-tree.processGroupId, 0); return false; }
+    catch (error: any) { return error?.code === 'ESRCH'; }
+  }
+  if (process.platform !== 'win32' || !tree.jobName || !tree.guardianPid || !tree.guardianBirthId) return false;
+  const executable = path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const result = spawnSync(executable, ['--query-tree', tree.jobName], { encoding: 'utf8', windowsHide: true, timeout: 5_000 });
+  return !result.error && (result.status === 0 || result.status === 2);
+}
+
+/** Shared fail-closed proof for released repository owner receipts. The same
+ * durable fields are checked by release confirmation, mutex takeover and the
+ * read-only startup preflight. A consumed ACK is not needed once exact helper,
+ * child and process-tree exit has been independently re-probed. */
+export function verifyScopedRepositoryOwnerExitReceipt(owner: any, lockPath: string,
+  domain: Extract<NativeMergeRunIdentity['lockDomain'], { kind: 'repository' }>): { confirmed: boolean; reason?: string } {
+  const key = (value: string) => lockPathKey(value);
+  const exactChannel = typeof owner?.token === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(owner.token) &&
+    typeof owner?.channelPath === 'string' && key(owner.channelPath) === key(`${lockPath}.${owner.token}`);
+  const run = owner?.runIdentity;
+  const context = owner?.ownerContext;
+  const runBound = run === undefined || (run?.threadId === context?.threadId && run?.runId === context?.runId &&
+    run?.operationId === context?.operationId && run?.generation === context?.generation && run?.lockDomain?.kind === 'repository' &&
+    key(run.lockDomain.commonDir || '') === key(domain.commonDir));
+  if (owner?.version !== 1 || typeof owner?.lockPath !== 'string' || key(owner.lockPath) !== key(lockPath) || owner?.lockDomain?.kind !== 'repository' ||
+      key(owner.lockDomain.commonDir || '') !== key(domain.commonDir) || !exactChannel || typeof owner.releaseRequested !== 'boolean' ||
+      !Number.isSafeInteger(owner.ownerPid) || typeof owner.ownerBirthId !== 'string' || !owner.ownerBirthId ||
+      !Number.isSafeInteger(owner.helperPid) || typeof owner.helperBirthId !== 'string' || !owner.helperBirthId ||
+      !context || typeof context.threadId !== 'string' || !context.threadId || !runBound ||
+      !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.protectedTrees) || owner.protectedTreeScanError) {
+    return { confirmed: false, reason: 'repository owner receipt is incomplete, mismatched, or not released' };
+  }
+  const ownerState = probeProcessIdentity(owner.ownerPid, owner.ownerBirthId);
+  if (ownerState !== 'exited' && owner.releaseRequested !== true) return { confirmed: false, reason: `repository owner is ${ownerState} without a durable release request` };
+  const helperState = probeProcessIdentity(owner.helperPid, owner.helperBirthId);
+  if (helperState !== 'exited') return { confirmed: false, reason: `repository helper is ${helperState}` };
+  for (const child of owner.protectedChildren) {
+    if (!Number.isSafeInteger(child?.pid) || typeof child?.birthId !== 'string' || !child.birthId || child.state !== 'registered' ||
+        probeProcessIdentity(child.pid, child.birthId) !== 'exited') return { confirmed: false, reason: 'a protected child is live, unknown, or lacks an exact exit identity' };
+  }
+  for (const tree of owner.protectedTrees) {
+    if (!protectedTreeIsEmpty(tree)) return { confirmed: false, reason: 'a protected process tree is live or cannot be verified empty' };
+    if (tree.kind === 'windows-job' && (!tree.guardianPid || !tree.guardianBirthId ||
+        probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'exited')) return { confirmed: false, reason: 'repository tree guardian exit is not confirmed' };
+  }
+  if (owner.predecessorReceipt) {
+    const predecessor = verifyScopedRepositoryOwnerExitReceipt({ ...owner.predecessorReceipt, version: 1, lockPath }, lockPath, domain);
+    if (!predecessor.confirmed) return { confirmed: false, reason: `predecessor receipt is unresolved: ${predecessor.reason || 'unknown proof failure'}` };
+  }
+  return { confirmed: true };
+}
+
+export function meshRepositoryMergeLockPath(storageDir: string, commonDir: string): string {
+  return lockDomainPath(storageDir, 'repository', commonDir);
+}
+
+export function meshTargetMergeLockPath(storageDir: string, commonDir: string, ref: string): string {
+  return lockDomainPath(storageDir, 'target', commonDir, ref);
+}
+
 export interface MeshLockHelperEvidence {
   pid?: number;
   birthId?: string;
   channelPath: string;
+  lockPath?: string;
+  lockDomain?: { kind: 'target'; commonDir: string; ref: string } | { kind: 'repository'; commonDir: string };
+  ownerToken?: string;
+  runIdentity?: NativeMergeRunIdentity;
+  ownerContext?: MeshLockOwnerContext;
   reason?: string;
   native?: { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity };
 }
@@ -55,7 +173,8 @@ function hasCompleteNativeReleaseReceipt(receipt: any): boolean {
     run.deliveryTarget?.branch === proofRun.deliveryTarget?.branch && run.deliveryTarget?.ref === proofRun.deliveryTarget?.ref &&
     run.deliveryTarget?.repositoryPath === proofRun.deliveryTarget?.repositoryPath &&
     run.deliveryTarget?.checkoutPath === proofRun.deliveryTarget?.checkoutPath &&
-    run.deliveryTarget?.baseCommit === proofRun.deliveryTarget?.baseCommit;
+    run.deliveryTarget?.baseCommit === proofRun.deliveryTarget?.baseCommit &&
+    JSON.stringify(run.lockDomain) === JSON.stringify(proofRun.lockDomain);
   return completeRun && receipt?.version === 2 && receipt?.state === 'released' && typeof receipt?.mutexName === 'string' &&
     typeof receipt?.token === 'string' && !!receipt.token && typeof receipt?.jobName === 'string' && !!receipt.jobName &&
     Number.isSafeInteger(receipt?.hostPid) && typeof receipt?.hostBirthId === 'string' && !!receipt.hostBirthId &&
@@ -82,10 +201,65 @@ interface MeshLockLease {
   helperPid?: number;
   helperBirthId?: string;
   channelPath: string;
+  lockDomain?: NativeMergeRunIdentity['lockDomain'];
+  ownerContext?: MeshLockOwnerContext;
+  ownerFile: string;
+  ownerRecord: ScopedMeshLockOwnerRecord;
   childAcks: Map<number, { resolve: (birthId?: string) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; timeout: NodeJS.Timeout }>;
   childBirthIds: Map<number, string>;
   detachedChildren: Set<number>;
   releasePromise?: Promise<boolean>;
+  nativeJobBoundary?: { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity };
+  protectedTreeWatchers: Map<number, NodeJS.Timeout>;
+  protectedTreeScans: Set<number>;
+}
+
+export interface MeshLockOwnerContext {
+  threadId?: string;
+  runId?: string;
+  operationId?: string;
+  generation?: number;
+  deliveryTarget?: NativeMergeRunIdentity['deliveryTarget'];
+  purpose?: 'merge' | 'cleanup' | 'recovery';
+}
+
+interface ScopedMeshLockOwnerRecord {
+  version: 1;
+  token: string;
+  lockPath: string;
+  lockDomain: NativeMergeRunIdentity['lockDomain'];
+  channelPath: string;
+  ownerPid: number;
+  ownerBirthId: string;
+  pid: number;
+  birthId: string;
+  helperPid: number;
+  helperBirthId: string;
+  ownerContext?: MeshLockOwnerContext;
+  runIdentity?: NativeMergeRunIdentity;
+  acquiredAt: number;
+  releaseRequested: boolean;
+  protectedChildren: Array<{ pid: number; birthId: string; state: 'registered' }>;
+  protectedTrees: Array<
+    | { kind: 'windows-job'; pid: number; birthId: string; guardianPid?: number; guardianBirthId?: string; jobName: string; state: 'enrolling' | 'bound' }
+    | { kind: 'posix-process-group'; pid: number; birthId: string; processGroupId: number; state: 'bound' }
+    | { kind: 'windows-native-job'; mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity; state: 'bound' }
+  >;
+  predecessorReceipt?: {
+    token: string;
+    channelPath: string;
+    ownerPid: number;
+    ownerBirthId: string;
+    helperPid: number;
+    helperBirthId: string;
+    lockDomain: NativeMergeRunIdentity['lockDomain'];
+    runIdentity?: NativeMergeRunIdentity;
+    ownerContext?: MeshLockOwnerContext;
+    protectedChildren: Array<{ pid: number; birthId: string; state: 'registered' }>;
+    protectedTrees: ScopedMeshLockOwnerRecord['protectedTrees'];
+    releaseRequested: boolean;
+    confirmedAt: string;
+  };
 }
 
 interface NativeMeshLockLease {
@@ -113,16 +287,17 @@ open my $ready, ">", "$channel.ready" or die $!;
 print $ready "ready";
 close $ready;
 print "LOCKED\\n";
-my @children;
+my @children; my @groups;
 my $release=0;
 while(!$release){
   my $line=<STDIN>;
   if(!defined $line){$release=1;last}
   if($line=~/^RELEASE/){$release=1}
-  elsif($line=~/^CHILD (\\d+)/){push @children,$1;open my $ack, ">", "$channel.child.$1" or die $!;print $ack "tracked";close $ack;print "CHILD-TRACKED $1\\n"}
+  elsif($line=~/^CHILD (\\d+) (\\d+)/){push @children,$1;push @groups,$2;open my $ack, ">", "$channel.child.$1" or die $!;print $ack "tracked";close $ack;print "CHILD-TRACKED $1\\n"}
+  elsif($line=~/^CHILD (\\d+)/){push @children,$1;push @groups,$1;open my $ack, ">", "$channel.child.$1" or die $!;print $ack "tracked";close $ack;print "CHILD-TRACKED $1\\n"}
   elsif($line=~/^EXIT (\\d+)/){my $pid=$1;@children=grep{$_!=$pid}@children}
 }
-while(@children){@children=grep{kill(0,$_)}@children;usleep(100000)}
+while(@children || @groups){@children=grep{kill(0,$_)}@children;@groups=grep{kill(0,-$_)}@groups;usleep(100000)}
 unlink "$channel.ready";
 unlink glob "$channel.child.*"`;
   return { command: 'perl', args: tryOnly ? ['-e', script, lockPath, channelPath, '1'] : ['-e', script, lockPath, channelPath] };
@@ -152,10 +327,227 @@ export function meshMergeLockPath(storageDir: string): string {
 export class MeshFileLock {
   private static readonly locallyHeldPaths = new Set<string>();
   readonly lockPath: string;
+  readonly lockDomain?: NativeMergeRunIdentity['lockDomain'];
   private activeLease?: MeshLockLease;
   private activeNativeLease?: NativeMeshLockLease;
-  constructor(lockPath = path.join(os.homedir(), '.agent-mesh-bridge', 'merge.lock')) {
+  constructor(lockPath = path.join(os.homedir(), '.agent-mesh-bridge', 'merge.lock'), lockDomain?: NativeMergeRunIdentity['lockDomain']) {
     this.lockPath = lockPath;
+    this.lockDomain = lockDomain;
+  }
+
+  private writeOwnerRecord(ownerFile: string, record: ScopedMeshLockOwnerRecord): void {
+    const temp = `${ownerFile}.${process.pid}.${record.token}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(record));
+    fs.renameSync(temp, ownerFile);
+  }
+
+  private retireOwnerRecord(lease: MeshLockLease): boolean {
+    try {
+      const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+      if (owner?.token !== lease.token || owner?.channelPath !== lease.channelPath) {
+        const predecessor = owner?.predecessorReceipt;
+        return predecessor?.token === lease.token && predecessor?.channelPath === lease.channelPath &&
+          predecessor?.helperPid === lease.helperPid && predecessor?.helperBirthId === lease.helperBirthId &&
+          predecessor?.ownerPid === lease.ownerRecord.ownerPid && predecessor?.ownerBirthId === lease.ownerRecord.ownerBirthId &&
+          JSON.stringify(predecessor?.lockDomain) === JSON.stringify(lease.lockDomain) && typeof predecessor?.confirmedAt === 'string';
+      }
+      // Repository owner receipts are the durable recovery journal. Leave the
+      // last confirmed owner in place; the next repository owner will verify
+      // it under the acquired OS mutex and atomically publish its predecessor
+      // receipt with the new owner. This avoids a release/next-acquire unlink
+      // race that could erase the evidence being checked by the successor.
+      if (lease.lockDomain?.kind === 'repository') return true;
+      fs.unlinkSync(lease.ownerFile);
+      return true;
+    } catch (error: any) { return error?.code === 'ENOENT'; }
+  }
+
+  private async waitForIdentityExit(pid: number, birthId: string, timeoutMs: number): Promise<'exited' | 'alive' | 'unknown'> {
+    const deadline = Date.now() + timeoutMs;
+    let state = await probeProcessIdentityAsync(pid, birthId);
+    while (state !== 'exited' && Date.now() < deadline) {
+      await sleep(25);
+      state = await probeProcessIdentityAsync(pid, birthId);
+    }
+    return state;
+  }
+
+  private protectedTreeIsEmpty(tree: ScopedMeshLockOwnerRecord['protectedTrees'][number]): boolean {
+    return protectedTreeIsEmpty(tree);
+  }
+
+  private startProtectedTreeWatcher(lease: MeshLockLease, rootPid: number, rootBirthId: string): void {
+    if (lease.lockDomain?.kind !== 'repository' || lease.protectedTreeWatchers.has(rootPid)) return;
+    const timer = setInterval(() => {
+      if (lease.protectedTreeScans.has(rootPid)) return;
+      lease.protectedTreeScans.add(rootPid);
+      void (async () => {
+        try {
+          const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+          if (owner?.token !== lease.token || owner?.channelPath !== lease.channelPath || owner?.lockDomain?.kind !== 'repository') return;
+          const known = new Map<number, string>([[rootPid, rootBirthId]]);
+          for (const child of owner.protectedChildren || []) if (Number.isSafeInteger(child?.pid) && child.birthId) known.set(child.pid, child.birthId);
+          const discovered = new Map<number, string>();
+          for (const [pid, birthId] of known) {
+            if (await probeProcessIdentityAsync(pid, birthId) !== 'alive') continue;
+            for (const descendant of await collectDescendantsAsync(pid, birthId)) {
+              const ids = await getProcessBirthIds([descendant]);
+              const childBirth = ids.get(descendant);
+              if (!childBirth) {
+                const state = probeProcessIdentity(descendant);
+                if (state === 'exited') continue;
+                throw new Error(`Process-tree descendant ${descendant} has no exact birth identity (${state}).`);
+              }
+              discovered.set(descendant, childBirth);
+            }
+          }
+          const latest = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+          if (latest?.token !== lease.token || latest?.channelPath !== lease.channelPath || latest?.lockDomain?.kind !== 'repository') return;
+          const children = Array.isArray(latest.protectedChildren) ? latest.protectedChildren : [];
+          for (const [pid, birthId] of discovered) {
+            const prior = children.find((item: any) => item.pid === pid);
+            if (prior && prior.birthId !== birthId) throw new Error(`Protected descendant PID ${pid} was reused.`);
+            if (!prior) children.push({ pid, birthId, state: 'registered' });
+          }
+          latest.protectedChildren = children;
+          delete latest.protectedTreeScanError;
+          this.writeOwnerRecord(lease.ownerFile, latest);
+          lease.ownerRecord = latest;
+        } catch (error) {
+          try {
+            const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+            if (owner?.token === lease.token) { owner.protectedTreeScanError = String((error as Error)?.message || error); this.writeOwnerRecord(lease.ownerFile, owner); }
+          } catch {}
+        } finally { lease.protectedTreeScans.delete(rootPid); }
+      })();
+    }, 25);
+    timer.unref?.();
+    lease.protectedTreeWatchers.set(rootPid, timer);
+  }
+
+  private stopProtectedTreeWatchers(lease: MeshLockLease): void {
+    for (const timer of lease.protectedTreeWatchers.values()) clearInterval(timer);
+    lease.protectedTreeWatchers.clear();
+  }
+
+  private async confirmRepositoryLeaseSubtreeExit(lease: MeshLockLease, timeoutMs = CHILD_ACK_TIMEOUT_MS): Promise<boolean> {
+    if (lease.lockDomain?.kind !== 'repository') return true;
+    let current: any;
+    try { current = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')); } catch { return false; }
+    if (current?.token !== lease.token || current?.channelPath !== lease.channelPath) {
+      const predecessor = current?.predecessorReceipt;
+      if (!(predecessor?.token === lease.token && predecessor?.channelPath === lease.channelPath &&
+        predecessor?.helperPid === lease.helperPid && predecessor?.helperBirthId === lease.helperBirthId &&
+        predecessor?.ownerPid === lease.ownerRecord.ownerPid && predecessor?.ownerBirthId === lease.ownerRecord.ownerBirthId &&
+        JSON.stringify(predecessor?.lockDomain) === JSON.stringify(lease.lockDomain) &&
+        typeof predecessor?.confirmedAt === 'string' && !Number.isNaN(Date.parse(predecessor.confirmedAt)))) return false;
+      return verifyScopedRepositoryOwnerExitReceipt({ ...predecessor, version: 1, lockPath: this.lockPath }, this.lockPath, lease.lockDomain).confirmed;
+    }
+    if (current?.token !== lease.token || current?.channelPath !== lease.channelPath || current?.lockPath !== this.lockPath ||
+        current?.lockDomain?.kind !== 'repository' || lockPathKey(current.lockDomain.commonDir || '') !== lockPathKey(lease.lockDomain.commonDir) ||
+        current?.releaseRequested !== true || !Array.isArray(current?.protectedChildren) || !Array.isArray(current?.protectedTrees) || current?.protectedTreeScanError) return false;
+    if (!lease.helperPid || !lease.helperBirthId || await this.waitForIdentityExit(lease.helperPid, lease.helperBirthId, timeoutMs) !== 'exited') return false;
+    const ownerState = await probeProcessIdentityAsync(current.ownerPid, current.ownerBirthId);
+    if (ownerState !== 'exited' && current.releaseRequested !== true) return false;
+    for (const child of current.protectedChildren) {
+      if (!Number.isSafeInteger(child?.pid) || !child?.birthId || child?.state !== 'registered' ||
+          await this.waitForIdentityExit(child.pid, child.birthId, timeoutMs) !== 'exited') return false;
+    }
+    for (const tree of current.protectedTrees) {
+      if (!this.protectedTreeIsEmpty(tree)) return false;
+      if (tree.kind === 'windows-job' && await this.waitForIdentityExit(tree.guardianPid!, tree.guardianBirthId!, timeoutMs) !== 'exited') return false;
+    }
+    return verifyScopedRepositoryOwnerExitReceipt(current, this.lockPath, lease.lockDomain).confirmed;
+  }
+
+  private async confirmPreviousRepositoryOwner(ownerFile: string, domain: Extract<NativeMergeRunIdentity['lockDomain'], { kind: 'repository' }>, timeoutMs = CHILD_ACK_TIMEOUT_MS): Promise<ScopedMeshLockOwnerRecord | undefined> {
+    let previous: any;
+    try { previous = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); }
+    catch (error: any) {
+      if (error?.code === 'ENOENT') return undefined;
+      throw new Error(`Prior repository lock owner evidence is unreadable: ${error?.message || error}`);
+    }
+    const sameCommonDir = typeof previous?.lockDomain?.commonDir === 'string' &&
+      lockPathKey(previous.lockDomain.commonDir) === lockPathKey(domain.commonDir);
+    const exactChannel = typeof previous?.channelPath === 'string' &&
+      lockPathKey(previous.channelPath).startsWith(`${lockPathKey(this.lockPath)}.`) &&
+      typeof previous?.token === 'string' && lockPathKey(previous.channelPath) === lockPathKey(`${this.lockPath}.${previous.token}`);
+    if (previous?.protectedTreeScanError && Array.isArray(previous?.protectedTrees) && Array.isArray(previous?.protectedChildren)) {
+      // Rebuild a complete descendant snapshot from the durable root birth ID.
+      // On Windows this can still discover children after the owner and root
+      // have exited because process-table ancestry retains ParentProcessId.
+      // Never clear an error without a successful exact-identity scan.
+      try {
+        for (const tree of previous.protectedTrees) {
+          if (tree.kind !== 'windows-job') continue;
+          const descendants = await collectDescendantsAsync(tree.pid, tree.birthId);
+          const identities = await getProcessBirthIds(descendants);
+          for (const pid of descendants) {
+            const birthId = identities.get(pid);
+            if (!birthId) {
+              if (probeProcessIdentity(pid) === 'exited') continue;
+              throw new Error(`Process-tree descendant ${pid} still has no exact birth identity.`);
+            }
+            const prior = previous.protectedChildren.find((child: any) => child.pid === pid);
+            if (prior && prior.birthId !== birthId) throw new Error(`Protected descendant PID ${pid} was reused.`);
+            if (!prior) previous.protectedChildren.push({ pid, birthId, state: 'registered' });
+          }
+        }
+        delete previous.protectedTreeScanError;
+        this.writeOwnerRecord(ownerFile, previous);
+      } catch (error) {
+        throw new Error(`Prior repository process-tree scan remains unresolved after a fresh recovery scan: ${(error as Error)?.message || error}`);
+      }
+    }
+    const contextMatchesRun = !previous?.runIdentity || (previous.runIdentity.threadId === previous?.ownerContext?.threadId &&
+      previous.runIdentity.runId === previous?.ownerContext?.runId && previous.runIdentity.operationId === previous?.ownerContext?.operationId &&
+      previous.runIdentity.generation === previous?.ownerContext?.generation && previous.runIdentity.lockDomain?.kind === 'repository' &&
+      lockPathKey(previous.runIdentity.lockDomain.commonDir || '') === lockPathKey(previous?.lockDomain?.commonDir || ''));
+    if (previous?.version !== 1 || lockPathKey(previous?.lockPath || '') !== lockPathKey(this.lockPath) || previous?.lockDomain?.kind !== 'repository' ||
+        !sameCommonDir || !exactChannel || !Number.isSafeInteger(previous?.ownerPid) || !previous?.ownerBirthId ||
+        !Number.isSafeInteger(previous?.helperPid) || !previous?.helperBirthId ||
+        (previous?.runIdentity?.lockDomain?.kind !== 'repository' && !(typeof previous?.ownerContext?.threadId === 'string' && previous.ownerContext.threadId)) ||
+        (previous?.runIdentity?.lockDomain?.kind === 'repository' && lockPathKey(previous.runIdentity.lockDomain.commonDir || '') !== lockPathKey(domain.commonDir)) ||
+        !contextMatchesRun || (previous?.ownerContext && (!previous.ownerContext.runId || !previous.ownerContext.operationId || !Number.isSafeInteger(previous.ownerContext.generation))) ||
+        !Array.isArray(previous?.protectedChildren) || !Array.isArray(previous?.protectedTrees) || previous?.protectedTreeScanError || typeof previous?.releaseRequested !== 'boolean') {
+      const details = [
+        previous?.protectedTreeScanError ? `tree scan: ${previous.protectedTreeScanError}` : undefined,
+        !Array.isArray(previous?.protectedChildren) ? 'protectedChildren missing' : undefined,
+        !Array.isArray(previous?.protectedTrees) ? 'protectedTrees missing' : undefined,
+        previous?.runIdentity?.lockDomain?.kind !== 'repository' && !previous?.ownerContext?.threadId ? 'run identity missing' : undefined,
+      ].filter(Boolean).join('; ');
+      throw new Error(`Prior repository lock owner is missing an exact run, helper, domain, or protected-subtree receipt.${details ? ` ${details}` : ''}`);
+    }
+    const helperState = await this.waitForIdentityExit(previous.helperPid, previous.helperBirthId, timeoutMs);
+    if (helperState !== 'exited') throw new Error(`Prior repository helper is ${helperState}; the domain remains quarantined.`);
+    for (const child of previous.protectedChildren) {
+      if (!Number.isSafeInteger(child?.pid) || !child?.birthId || child?.state !== 'registered') {
+        throw new Error('Prior repository lock has an incomplete protected-subtree identity; the domain remains quarantined.');
+      }
+      const childState = await this.waitForIdentityExit(child.pid, child.birthId, timeoutMs);
+      if (childState !== 'exited') throw new Error(`Prior repository protected child ${child.pid} is ${childState}; the domain remains quarantined.`);
+    }
+    for (const tree of previous.protectedTrees) {
+      if (!this.protectedTreeIsEmpty(tree)) throw new Error('Prior repository process-tree boundary is active or unverifiable; the domain remains quarantined.');
+      if (tree.kind === 'windows-job' && (!tree.guardianPid || !tree.guardianBirthId ||
+          await this.waitForIdentityExit(tree.guardianPid, tree.guardianBirthId, timeoutMs) !== 'exited')) {
+        throw new Error('Prior repository tree guardian is not confirmed exited; the domain remains quarantined.');
+      }
+    }
+    const ownerState = await probeProcessIdentityAsync(previous.ownerPid, previous.ownerBirthId);
+    if (ownerState !== 'exited' && previous.releaseRequested !== true) {
+      throw new Error(`Prior repository owner is ${ownerState} without a durable release request; the domain remains quarantined.`);
+    }
+    const exitReceipt = verifyScopedRepositoryOwnerExitReceipt(previous, this.lockPath, domain);
+    if (!exitReceipt.confirmed) throw new Error(`Prior repository exit receipt is not confirmed: ${exitReceipt.reason || 'unknown proof failure'}.`);
+    // The mutex/flock has already been acquired by this helper. Keep the exact
+    // predecessor receipt in the successor owner record so a concurrent
+    // release confirmer can distinguish verified handoff from an overwrite.
+    const current = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    if (current?.token !== previous.token || current?.channelPath !== previous.channelPath) {
+      throw new Error('Prior repository owner changed during exit verification; the domain remains quarantined.');
+    }
+    return previous as ScopedMeshLockOwnerRecord;
   }
 
   get isHeld(): boolean {
@@ -175,10 +567,21 @@ export class MeshFileLock {
         native: { mutexName: native.mutexName, token: native.token, statePath: native.statePath, jobName: native.jobName,
           hostPid: native.hostPid, hostBirthId: native.hostBirthId, identity: native.identity } };
     }
-    return lease ? { pid: lease.helperPid, birthId: lease.helperBirthId, channelPath: lease.channelPath } : undefined;
+    return lease ? { pid: lease.helperPid, birthId: lease.helperBirthId, channelPath: lease.channelPath,
+      lockPath: this.lockPath, lockDomain: lease.lockDomain, ownerToken: lease.token,
+      runIdentity: lease.ownerRecord.runIdentity, ownerContext: lease.ownerRecord.ownerContext } : undefined;
   }
 
   public confirmHelperExit(evidence: MeshLockHelperEvidence): boolean {
+    if (evidence.lockDomain) {
+      const domain = evidence.lockDomain;
+      const storageDir = path.dirname(path.dirname(path.dirname(path.resolve(evidence.lockPath || ''))));
+      const expectedPath = domain.kind === 'repository'
+        ? meshRepositoryMergeLockPath(storageDir, domain.commonDir)
+        : meshTargetMergeLockPath(storageDir, domain.commonDir, domain.ref);
+      if (!evidence.lockPath || path.resolve(expectedPath) !== path.resolve(evidence.lockPath) ||
+          !evidence.channelPath.startsWith(`${path.resolve(evidence.lockPath)}.`)) return false;
+    }
     if (evidence.native) {
       try {
         const receipt = JSON.parse(fs.readFileSync(evidence.native.statePath, 'utf8'));
@@ -187,7 +590,8 @@ export class MeshFileLock {
           left?.operationId === right?.operationId && left?.generation === right?.generation &&
           left?.deliveryTarget?.branch === right?.deliveryTarget?.branch && left?.deliveryTarget?.ref === right?.deliveryTarget?.ref &&
           left?.deliveryTarget?.repositoryPath === right?.deliveryTarget?.repositoryPath && left?.deliveryTarget?.checkoutPath === right?.deliveryTarget?.checkoutPath &&
-          left?.deliveryTarget?.baseCommit === right?.deliveryTarget?.baseCommit;
+          left?.deliveryTarget?.baseCommit === right?.deliveryTarget?.baseCommit &&
+          JSON.stringify(left?.lockDomain) === JSON.stringify(right?.lockDomain);
         const sameIdentity = sameRun(receipt?.run, evidence.native.identity) && sameRun(proof?.run, evidence.native.identity);
         return hasCompleteNativeReleaseReceipt(receipt) && receipt?.mutexName === evidence.native.mutexName &&
           receipt?.token === evidence.native.token && receipt?.jobName === evidence.native.jobName && receipt?.hostPid === evidence.native.hostPid &&
@@ -201,6 +605,23 @@ export class MeshFileLock {
     if (state !== 'exited') return false;
     const released = readOptionalText(`${evidence.channelPath}.released`)?.trim().split(':');
     if (released && (Number(released[0]) !== evidence.pid || released[1] !== evidence.birthId)) return false;
+    if (evidence.lockDomain?.kind === 'repository') {
+      if (!evidence.lockPath || !evidence.ownerToken) return false;
+      try {
+        const owner = JSON.parse(fs.readFileSync(`${evidence.lockPath}.owner.json`, 'utf8'));
+        const current = owner?.token === evidence.ownerToken && owner?.channelPath === evidence.channelPath ? owner : undefined;
+        const predecessor = owner?.predecessorReceipt?.token === evidence.ownerToken && owner?.predecessorReceipt?.channelPath === evidence.channelPath
+          ? owner.predecessorReceipt : undefined;
+        const receipt: any = current || predecessor;
+        if (!receipt || receipt.helperPid !== evidence.pid || receipt.helperBirthId !== evidence.birthId ||
+            receipt.lockDomain?.kind !== 'repository' || lockPathKey(receipt.lockDomain.commonDir || '') !== lockPathKey(evidence.lockDomain.commonDir) ||
+            !Array.isArray(receipt.protectedChildren) || !Array.isArray(receipt.protectedTrees) || receipt.protectedTreeScanError ||
+            JSON.stringify(receipt.runIdentity) !== JSON.stringify(evidence.runIdentity) || JSON.stringify(receipt.ownerContext) !== JSON.stringify(evidence.ownerContext)) return false;
+        const normalized = { ...receipt, version: 1, lockPath: evidence.lockPath,
+          channelPath: evidence.channelPath };
+        if (!verifyScopedRepositoryOwnerExitReceipt(normalized, evidence.lockPath, evidence.lockDomain).confirmed) return false;
+      } catch { return false; }
+    }
     // Exact helper process exit releases the OS mutex/flock even if it crashed
     // before publishing the optional acknowledgement file.
     return true;
@@ -229,6 +650,9 @@ export class MeshFileLock {
       const lease = this.activeLease;
       lease.releasePromise = this.waitForLeaseRelease(lease);
       this.signalRelease(lease);
+      void lease.releasePromise.then(async (confirmed) => {
+        if (confirmed && await this.confirmRepositoryLeaseSubtreeExit(lease)) this.retireOwnerRecord(lease);
+      });
       MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
       this.activeLease = undefined;
     }
@@ -245,7 +669,12 @@ export class MeshFileLock {
       try { release(); } catch { return false; }
       const pending = native.releasePromise;
       if (!pending) return false;
-      const confirmed = await Promise.race([pending, new Promise<boolean>((resolve) => { const timer = setTimeout(() => resolve(false), timeoutMs); timer.unref?.(); })]);
+      // This awaited boundary must keep the host alive until release evidence
+      // arrives or the bounded timeout fires. An unref'ed timeout lets Node
+      // exit with the durable run still awaiting subtree confirmation.
+      let timer: NodeJS.Timeout | undefined;
+      const confirmed = await Promise.race([pending, new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
+      if (timer) clearTimeout(timer);
       if (confirmed && this.activeNativeLease === native) { this.activeNativeLease = undefined; MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath)); }
       return confirmed;
     }
@@ -258,17 +687,14 @@ export class MeshFileLock {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(false), timeoutMs);
-      timer.unref?.();
     });
     const confirmed = await Promise.race([pending, timeout]);
     if (timer) clearTimeout(timer);
     if (!confirmed) return false;
-    try {
-      const owner = JSON.parse(fs.readFileSync(`${this.lockPath}.owner.json`, 'utf8'));
-      return owner?.token !== lease.token;
-    } catch (error: any) {
-      return error?.code === 'ENOENT';
-    }
+    if (!await this.confirmRepositoryLeaseSubtreeExit(lease, timeoutMs)) return false;
+    const retired = this.retireOwnerRecord(lease);
+    if (retired) this.stopProtectedTreeWatchers(lease);
+    return retired;
   }
 
   public getNativeJobLease(): { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity } | undefined {
@@ -338,7 +764,8 @@ export class MeshFileLock {
     } catch (error) { lease.releaseError = (error as Error)?.message || String(error); return false; }
   }
 
-  async acquire(onWait?: () => void, cancelled?: () => boolean, timeoutMs?: number, tryOnly = false, nativeWindowsV2TryLock = false, nativeRunIdentity?: NativeMergeRunIdentity): Promise<(() => void) | undefined> {
+  async acquire(onWait?: () => void, cancelled?: () => boolean, timeoutMs?: number, tryOnly = false, nativeWindowsV2TryLock = false,
+    nativeRunIdentity?: NativeMergeRunIdentity, ownerContext?: MeshLockOwnerContext): Promise<(() => void) | undefined> {
     if (cancelled?.()) return undefined;
     // The native V2 lease owns admission through the complete merge operation.
     if (process.platform === 'win32' && tryOnly && nativeWindowsV2TryLock) {
@@ -526,6 +953,22 @@ export class MeshFileLock {
       try { fs.unlinkSync(`${channelPath}.busy`); } catch {}
       return undefined;
     }
+    const effectiveDomain = nativeRunIdentity?.lockDomain || this.lockDomain;
+    let previousRepositoryOwner: ScopedMeshLockOwnerRecord | undefined;
+    if (effectiveDomain?.kind === 'repository') {
+      const provisionalLease = { helper: child, channelPath, helperPid: process.platform === 'win32' ? windowsHelperIdentity?.pid : child.pid } as MeshLockLease;
+      try {
+        previousRepositoryOwner = await this.confirmPreviousRepositoryOwner(`${this.lockPath}.owner.json`, effectiveDomain, timeoutMs ?? CHILD_ACK_TIMEOUT_MS);
+      } catch (error: any) {
+        this.signalRelease(provisionalLease);
+        await this.waitForLeaseRelease(provisionalLease);
+        let prior: any;
+        try { prior = JSON.parse(fs.readFileSync(`${this.lockPath}.owner.json`, 'utf8')); } catch {}
+        throw new MeshLockAcquisitionError(`Repository lock domain is quarantined by unresolved predecessor evidence: ${error?.message || error}`,
+          'unconfirmed', { pid: prior?.helperPid, birthId: prior?.helperBirthId,
+            lockPath: this.lockPath, channelPath: prior?.channelPath || `${this.lockPath}.owner.json`, lockDomain: effectiveDomain }, { cause: error });
+      }
+    }
     const ownerFile = `${this.lockPath}.owner.json`;
     const temp = `${ownerFile}.${process.pid}.${token}.tmp`;
     const helperPid = process.platform === 'win32' ? windowsHelperIdentity?.pid : child.pid;
@@ -534,49 +977,69 @@ export class MeshFileLock {
       helperBirthId = process.platform === 'win32'
         ? windowsHelperIdentity?.birthId
         : (helperPid ? getProcessBirthId(helperPid) : undefined);
-      fs.writeFileSync(temp, JSON.stringify({ token, pid: process.pid, birthId: getProcessBirthId(process.pid), helperPid, helperBirthId, acquiredAt: Date.now() }));
-      fs.renameSync(temp, ownerFile);
+      const ownerBirthId = getProcessBirthId(process.pid);
+      if (effectiveDomain?.kind === 'repository' && (!helperPid || !helperBirthId || !ownerBirthId ||
+          (!ownerContext?.threadId && !nativeRunIdentity?.threadId))) {
+        throw new Error('Repository lock owner cannot be persisted without exact owner, helper, run and domain identities.');
+      }
+      const ownerRecord: ScopedMeshLockOwnerRecord = { version: 1, token, lockPath: this.lockPath,
+        lockDomain: effectiveDomain, channelPath, ownerPid: process.pid, ownerBirthId: ownerBirthId || '', pid: process.pid, birthId: ownerBirthId || '',
+        helperPid: helperPid || 0, helperBirthId: helperBirthId || '', ownerContext, runIdentity: nativeRunIdentity,
+        acquiredAt: Date.now(), releaseRequested: false, protectedChildren: [], protectedTrees: [],
+        ...(previousRepositoryOwner ? { predecessorReceipt: { token: previousRepositoryOwner.token,
+          channelPath: previousRepositoryOwner.channelPath, ownerPid: previousRepositoryOwner.ownerPid,
+          ownerBirthId: previousRepositoryOwner.ownerBirthId, helperPid: previousRepositoryOwner.helperPid,
+          helperBirthId: previousRepositoryOwner.helperBirthId, lockDomain: previousRepositoryOwner.lockDomain,
+          runIdentity: previousRepositoryOwner.runIdentity, ownerContext: previousRepositoryOwner.ownerContext,
+          protectedChildren: previousRepositoryOwner.protectedChildren, protectedTrees: previousRepositoryOwner.protectedTrees,
+          releaseRequested: previousRepositoryOwner.releaseRequested,
+          confirmedAt: new Date().toISOString() } } : {}) };
+      this.writeOwnerRecord(ownerFile, ownerRecord);
+      try { fs.unlinkSync(temp); } catch {}
+      const lease: MeshLockLease = { token, helper: child, helperPid, helperBirthId, channelPath,
+        lockDomain: effectiveDomain, ownerContext, ownerFile, ownerRecord, childAcks, childBirthIds, detachedChildren,
+        protectedTreeWatchers: new Map(), protectedTreeScans: new Set() };
+      this.activeLease = lease;
+      MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
+      const release = () => {
+        if (this.activeLease !== lease) return;
+        try {
+          const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+          if (owner.token === token) {
+            owner.releaseRequested = true;
+            this.writeOwnerRecord(ownerFile, owner);
+            lease.ownerRecord = owner;
+          }
+        } catch {}
+        this.activeLease = undefined;
+        MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
+        lease.releasePromise = this.waitForLeaseRelease(lease);
+        this.signalRelease(lease);
+      };
+      if (process.platform === 'win32' && !nativeWindowsV2TryLock) {
+        const nativeStatePath = `${this.lockPath}.native-host.json`;
+        try {
+          const previous = JSON.parse(fs.readFileSync(nativeStatePath, 'utf8'));
+          if (previous?.mutexName !== windowsMeshMutexName(this.lockPath) || !hasCompleteNativeReleaseReceipt(previous)) {
+            throw new Error('A prior native merge lease is not backed by a complete release receipt.');
+          }
+        } catch (error: any) {
+          if (error?.code !== 'ENOENT') {
+            await this.releaseAndConfirm(release, CHILD_ACK_TIMEOUT_MS);
+            throw new MeshLockAcquisitionError(`Native merge lease evidence is unresolved: ${error?.message || error}`,
+              'unconfirmed', { channelPath: nativeStatePath }, { cause: error });
+          }
+        }
+      }
+      return release;
     } catch (error) {
       try { fs.unlinkSync(temp); } catch {}
       const stopped = await this.stopUnleasedHelper(child, channelPath, windowsHelperIdentity);
       throw new MeshLockAcquisitionError(String((error as Error)?.message || error), stopped.confirmed ? 'not_acquired' : 'unconfirmed', stopped.evidence, { cause: error });
     }
-    const lease: MeshLockLease = { token, helper: child, helperPid, helperBirthId, channelPath, childAcks, childBirthIds, detachedChildren };
-    this.activeLease = lease;
-    MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
-    const release = () => {
-      if (this.activeLease !== lease) return;
-      try {
-        const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
-        if (owner.token === token) fs.unlinkSync(ownerFile);
-      } catch {}
-      this.activeLease = undefined;
-      MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
-      lease.releasePromise = this.waitForLeaseRelease(lease);
-      this.signalRelease(lease);
-    };
-    // Check persisted native evidence only after this request owns the shared
-    // mutex. A still-live V2 owner must be reported as ordinary contention;
-    // an exited owner with an unresolved receipt is quarantined before writes.
-    if (process.platform === 'win32' && !nativeWindowsV2TryLock) {
-      const nativeStatePath = `${this.lockPath}.native-host.json`;
-      try {
-        const previous = JSON.parse(fs.readFileSync(nativeStatePath, 'utf8'));
-        if (previous?.mutexName !== windowsMeshMutexName(this.lockPath) || !hasCompleteNativeReleaseReceipt(previous)) {
-          throw new Error('A prior native merge lease is not backed by a complete release receipt.');
-        }
-      } catch (error: any) {
-        if (error?.code !== 'ENOENT') {
-          await this.releaseAndConfirm(release, CHILD_ACK_TIMEOUT_MS);
-          throw new MeshLockAcquisitionError(`Native merge lease evidence is unresolved: ${error?.message || error}`,
-            'unconfirmed', { channelPath: nativeStatePath }, { cause: error });
-        }
-      }
-    }
-    return release;
   }
 
-  attachChildPid(pid: number | undefined, cancelled?: () => boolean, expectedBirthId?: string): Promise<string | void> {
+  async attachChildPid(pid: number | undefined, cancelled?: () => boolean, expectedBirthId?: string): Promise<string | void> {
     const lease = this.activeLease;
     if (!pid || !lease) return Promise.resolve();
     if (cancelled?.()) return Promise.reject(new Error('Child registration cancelled because the merge task is no longer active.'));
@@ -585,9 +1048,78 @@ export class MeshFileLock {
         !fs.existsSync(`${lease.channelPath}.error`) && !fs.existsSync(`${lease.channelPath}.done`)) {
       return Promise.resolve(registeredBirthId);
     }
+    const childBirthId = expectedBirthId || getProcessBirthId(pid);
+    let trackedPid = pid;
+    let trackedBirthId = childBirthId;
+    let processGroupId: number | undefined;
+    if (lease.lockDomain?.kind === 'repository') {
+      const initialState = childBirthId ? probeProcessIdentity(pid, childBirthId) : probeProcessIdentity(pid);
+      if (initialState === 'exited') return Promise.resolve(childBirthId);
+      if (!childBirthId || initialState !== 'alive') {
+        return Promise.reject(new Error(`Cannot register repository-protected child ${pid} without a live exact birth identity.`));
+      }
+      try {
+        const current = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+        if (current?.token !== lease.token || current?.channelPath !== lease.channelPath ||
+            current?.lockDomain?.kind !== 'repository' || lockPathKey(current.lockDomain.commonDir || '') !== lockPathKey(lease.lockDomain.commonDir)) {
+          throw new Error('Repository owner record changed before child registration.');
+        }
+        current.protectedTrees = Array.isArray(current.protectedTrees) ? current.protectedTrees : [];
+        if (process.platform === 'win32') {
+          const jobName = `Local\\AgentMeshRepoTree-${lease.token.replace(/-/g, '')}-${pid}`;
+          const treePrefix = `${lease.channelPath}.tree.${pid}`;
+          const tree: ScopedMeshLockOwnerRecord['protectedTrees'][number] = { kind: 'windows-job', pid, birthId: childBirthId, jobName, state: 'enrolling' };
+          current.protectedTrees.push(tree);
+          this.writeOwnerRecord(lease.ownerFile, current);
+          lease.ownerRecord = current;
+          const guardian = spawn(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+            ['--protect-tree', jobName, String(pid), childBirthId, treePrefix], { stdio: ['ignore', 'ignore', 'pipe'], detached: true, windowsHide: true });
+          let guardianError = '';
+          guardian.stderr?.on('data', (chunk: Buffer) => { guardianError += chunk.toString(); });
+          guardian.unref?.();
+          if (!guardian.pid) throw new Error('Repository process-tree guardian did not start.');
+          const guardianBirthId = getProcessBirthId(guardian.pid);
+          const boundPath = `${treePrefix}.bound`;
+          const deadline = Date.now() + CHILD_ACK_TIMEOUT_MS;
+          let bound = false;
+          while (Date.now() < deadline) {
+            const marker = readOptionalText(boundPath)?.trim();
+            if (marker === `${pid}:${childBirthId}:${jobName}` && guardianBirthId && probeProcessIdentity(guardian.pid, guardianBirthId) === 'alive') { bound = true; break; }
+            if (guardian.exitCode !== null || guardian.signalCode !== null) break;
+            await sleep(20);
+          }
+          if (!bound) throw new Error(`Windows repository Job did not durably confirm process-tree enrollment. ${guardianError.trim()}`);
+          tree.guardianPid = guardian.pid;
+          tree.guardianBirthId = guardianBirthId!;
+          tree.state = 'bound';
+          current.protectedChildren = Array.isArray(current.protectedChildren) ? current.protectedChildren : [];
+          current.protectedChildren.push({ pid, birthId: childBirthId, state: 'registered' });
+          current.protectedChildren.push({ pid: guardian.pid, birthId: guardianBirthId!, state: 'registered' });
+          current.protectedTrees[current.protectedTrees.length - 1] = tree;
+          this.writeOwnerRecord(lease.ownerFile, current);
+          lease.ownerRecord = current;
+          trackedPid = guardian.pid;
+          trackedBirthId = guardianBirthId;
+        } else {
+          const observedGroup = Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', windowsHide: true, timeout: 3_000 }).stdout?.trim());
+          if (!Number.isSafeInteger(observedGroup) || observedGroup !== pid) {
+            throw new Error(`Repository-protected child ${pid} is not an isolated process-group leader; shared Git writes are refused.`);
+          }
+          processGroupId = observedGroup;
+          const prior = current.protectedTrees.find((entry: any) => entry.pid === pid);
+          if (prior && (prior.birthId !== childBirthId || prior.processGroupId !== processGroupId)) throw new Error(`Repository child PID ${pid} was reused before registration completed.`);
+          if (!prior) current.protectedTrees.push({ kind: 'posix-process-group', pid, birthId: childBirthId, processGroupId, state: 'bound' });
+          current.protectedChildren = Array.isArray(current.protectedChildren) ? current.protectedChildren : [];
+          if (!current.protectedChildren.some((entry: any) => entry.pid === pid && entry.birthId === childBirthId)) current.protectedChildren.push({ pid, birthId: childBirthId, state: 'registered' });
+          this.writeOwnerRecord(lease.ownerFile, current);
+          lease.ownerRecord = current;
+        }
+      } catch (error) { return Promise.reject(error); }
+      this.startProtectedTreeWatcher(lease, pid, childBirthId);
+    }
     lease.detachedChildren.delete(pid);
     return new Promise<string | void>((resolve, reject) => {
-      const ackPath = `${lease.channelPath}.child.${pid}`;
+      const ackPath = `${lease.channelPath}.child.${trackedPid}`;
       const finish = (error?: Error, birthId?: string) => {
         const pending = lease.childAcks.get(pid);
         if (!pending) return;
@@ -605,9 +1137,13 @@ export class MeshFileLock {
           try {
             const ack = process.platform === 'win32' ? fs.readFileSync(ackPath, 'utf8') : 'missing';
             fs.unlinkSync(ackPath);
-            const birthId = /^tracked:([0-9]+)$/.exec(ack)?.[1];
-            if (!birthId && ack !== 'missing') throw new Error('Invalid mesh lock child acknowledgement.');
-            finish(undefined, birthId);
+            const acknowledgedBirthId = /^tracked:([0-9]+)$/.exec(ack)?.[1];
+            if (!acknowledgedBirthId && ack !== 'missing') throw new Error('Invalid mesh lock child acknowledgement.');
+            if (acknowledgedBirthId && trackedBirthId && acknowledgedBirthId !== trackedBirthId) throw new Error('Mesh lock helper acknowledged a different child process birth identity.');
+            if (lease.lockDomain?.kind === 'repository' && (!childBirthId || probeProcessIdentity(pid, childBirthId) === 'unknown')) {
+              throw new Error('Repository-protected child identity became unknown during helper registration.');
+            }
+            finish(undefined, childBirthId || acknowledgedBirthId);
           } catch (error) { finish(error as Error); }
           return;
         }
@@ -640,7 +1176,7 @@ export class MeshFileLock {
       lease.childAcks.set(pid, { resolve, reject, timer, timeout });
       if (process.platform === 'win32') {
         try {
-          const commandPath = `${lease.channelPath}.command.child.${pid}`;
+          const commandPath = `${lease.channelPath}.command.child.${trackedPid}`;
           const tempPath = `${commandPath}.${crypto.randomUUID()}.tmp`;
           fs.writeFileSync(tempPath, 'CHILD');
           fs.renameSync(tempPath, commandPath);
@@ -649,7 +1185,7 @@ export class MeshFileLock {
         }
       } else {
         try {
-          lease.helper.stdin!.write(`CHILD ${pid}\n`, (error) => {
+        lease.helper.stdin!.write(`CHILD ${trackedPid}${processGroupId ? ` ${processGroupId}` : ''}\n`, (error) => {
             if (error) finish(error);
           });
         } catch (error) {

@@ -6,6 +6,7 @@ import { probeProcessIdentity } from './platform';
 import { gitOutput } from './git-worktree';
 import { TASK_DATA_ROOT_DIRNAME } from './task-data-dir';
 import { windowsMeshMutexName } from './windows-process-helper';
+import { meshRepositoryMergeLockPath, verifyScopedRepositoryOwnerExitReceipt } from './mesh-file-lock';
 
 export interface PreflightComponentVersion {
   component: string;
@@ -36,6 +37,7 @@ export interface RuntimeComponentExpectation {
 
 export interface RuntimeActivationReport {
   ready: boolean;
+  checkedAt: string;
   inventoryPath: string;
   blockers: CutoverBlocker[];
   components: RuntimeComponentExpectation[];
@@ -52,6 +54,9 @@ interface PreflightOwnerRecord {
   helperReleaseAck?: string;
   helperChildPids?: number[];
   mergeToken?: string;
+  runIdentity?: any;
+  scopedRepositoryReceipt?: 'confirmed' | 'unresolved';
+  repositoryReceiptReason?: string;
   channelHelperPid?: number;
   channelHelperBirthId?: string;
   threadId?: string;
@@ -217,6 +222,7 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
       ...(path.basename(channelPath).match(/^merge\.lock\.([A-Za-z0-9-]{8,128})$/)?.[1]
         ? { mergeToken: path.basename(channelPath).match(/^merge\.lock\.([A-Za-z0-9-]{8,128})$/)![1] } : {}),
       ...(owner && typeof owner.threadId === 'string' ? { threadId: owner.threadId } : {}),
+      ...(owner?.runIdentity && typeof owner.runIdentity === 'object' ? { runIdentity: owner.runIdentity } : {}),
       source,
     } as PreflightOwnerRecord;
   };
@@ -256,6 +262,65 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
     if (mergeOwnerSeen.has(token)) continue;
     owners.push(readMergeChannel(`${mergeLockPath}.${token}`, `unpublished merge helper channel ${token}`));
   }
+  // The repo/ref lock tree is a separate admission domain. Inspect every
+  // durable owner and helper channel, including unpublished owner windows;
+  // cutover must prove both the old global lock and all scoped locks drained.
+  const scopedLockRoot = path.join(storageDir, 'merge-locks');
+  const scanScopedLocks = (directory: string) => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
+    catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`${path.relative(storageDir, directory)}: ${error?.message || error}`); return; }
+    for (const entry of entries) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) { scanScopedLocks(file); continue; }
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith('.owner.json')) {
+        try {
+          const item = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (!item || typeof item.token !== 'string' || !/^[A-Za-z0-9-]{8,128}$/.test(item.token)) throw new Error('scoped lock owner has no valid token');
+          const channelPath = file.slice(0, -'.owner.json'.length) + `.${item.token}`;
+          const relativeOwnerPath = path.relative(scopedLockRoot, file).replace(/\\/g, '/');
+          const source = `merge-locks/${relativeOwnerPath}`;
+          const owner = readMergeChannel(channelPath, source, item);
+          if (relativeOwnerPath.startsWith('repository/')) {
+            if (item?.lockDomain?.kind !== 'repository' || typeof item.lockDomain.commonDir !== 'string' || !path.isAbsolute(item.lockDomain.commonDir)) {
+              throw new Error('repository owner receipt has no absolute, verified common-dir identity');
+            }
+            const lockPath = meshRepositoryMergeLockPath(storageDir, item.lockDomain.commonDir);
+            const proof = verifyScopedRepositoryOwnerExitReceipt(item, lockPath, item.lockDomain);
+            owner.scopedRepositoryReceipt = proof.confirmed ? 'confirmed' : 'unresolved';
+            owner.repositoryReceiptReason = proof.reason;
+            owner.threadId = item?.runIdentity?.threadId || item?.ownerContext?.threadId || owner.threadId;
+          }
+          owners.push(owner);
+        } catch (error: any) { readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
+      } else if (entry.name.endsWith('.native-host.json')) {
+        try {
+          const lockPath = file.slice(0, -'.native-host.json'.length);
+          const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const run = state?.run; const target = run?.deliveryTarget; const proof = state?.releaseProof;
+          if (state?.version !== 2 || state?.mutexName !== windowsMeshMutexName(lockPath) || typeof state?.token !== 'string' ||
+              !['active', 'released'].includes(state?.state) || !Number.isSafeInteger(state?.hostPid) || typeof state?.hostBirthId !== 'string' ||
+              typeof run?.threadId !== 'string' || typeof run?.runId !== 'string' || typeof run?.operationId !== 'string' ||
+              !Number.isSafeInteger(run?.generation) || !target || target.ref !== `refs/heads/${target.branch}` ||
+              typeof target.repositoryPath !== 'string' || !path.isAbsolute(target.repositoryPath)) throw new Error('scoped native merge receipt identity is invalid');
+          if (state.state === 'active') owners.push({ pid: state.hostPid, birthId: state.hostBirthId, threadId: run.threadId,
+            source: 'native merge host lease without release receipt' });
+          else if (proof?.token !== state.token || proof?.mutexName !== state.mutexName || proof?.jobName !== state.jobName ||
+              proof?.hostPid !== state.hostPid || proof?.hostBirthId !== state.hostBirthId || proof?.subtreeExitConfirmed !== true ||
+              proof?.activeProcesses !== 0 || proof?.run?.threadId !== run.threadId || proof?.run?.runId !== run.runId ||
+              proof?.run?.operationId !== run.operationId || proof?.run?.generation !== run.generation || !Array.isArray(state.launchers) ||
+              state.launchers.some((launcher: any) => launcher?.state !== 'finished' || !Number.isSafeInteger(launcher?.pid) || !launcher?.birthId)) {
+            throw new Error('scoped native release receipt does not prove its exact run and complete process subtree');
+          }
+        } catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
+      } else if (/\.lock\.[A-Za-z0-9-]{8,128}\.(?:helper-pid|helper-birth|released|ready|busy|done|error|launch-error|child\.\d+|command\.child\.\d+|command\.exit\.\d+)$/.test(entry.name)) {
+        const channelPath = file.replace(/\.(?:helper-pid|helper-birth|released|ready|busy|done|error|launch-error|child\.\d+|command\.child\.\d+|command\.exit\.\d+)$/, '');
+        if (!owners.some((owner) => owner.helperChannelPath === channelPath)) owners.push(readMergeChannel(channelPath, `unpublished scoped merge helper ${path.relative(scopedLockRoot, channelPath).replace(/\\/g, '/')}`));
+      }
+    }
+  };
+  scanScopedLocks(scopedLockRoot);
   const transactionDir = path.join(storageDir, 'merge-transactions');
   let transactionFiles: string[] = [];
   try { transactionFiles = fs.readdirSync(transactionDir).filter((name) => name.endsWith('.json')); }
@@ -664,13 +729,17 @@ export function inspectV2RuntimeActivation(input: {
     const leaseOwner = /^(roles|native-sessions|executions|leases)\//.test(source) && !!owner.pid && !!owner.birthId && matches(owner.pid, owner.birthId) &&
       (!owner.childPid || !!owner.childBirthId && matches(owner.childPid, owner.childBirthId));
     const helper = run.mergeLockHelper;
-    const exactChannel = !!helper && !!owner.mergeToken && !!owner.helperChannelPath &&
-      path.resolve(owner.helperChannelPath) === path.resolve(input.storageDir, `merge.lock.${owner.mergeToken}`) &&
-      path.resolve(owner.helperChannelPath) === path.resolve(helper.channelPath);
-    const exactMergeOwner = source === 'merge.lock.owner.json' && task?.status === 'merging' && task.execution?.phase === 'merge' &&
+    const exactChannel = !!helper && !!owner.helperChannelPath &&
+      path.resolve(owner.helperChannelPath) === path.resolve(helper.channelPath) &&
+      (!owner.mergeToken || path.basename(owner.helperChannelPath).includes(`.${owner.mergeToken}`));
+    const exactMergeOwner = (source === 'merge.lock.owner.json' || source.startsWith('merge-locks/')) && task?.status === 'merging' && task.execution?.phase === 'merge' &&
       ['starting', 'active', 'stopping'].includes(run.state) && owner.pid === run.owner.pid && owner.birthId === run.owner.birthId &&
       !!helper && owner.helperPid === helper.pid && owner.helperBirthId === helper.birthId &&
       owner.channelHelperPid === helper.pid && owner.channelHelperBirthId === helper.birthId && exactChannel &&
+      (source === 'merge.lock.owner.json' || (owner.runIdentity?.threadId === task.threadId && owner.runIdentity?.runId === run.id &&
+        owner.runIdentity?.operationId === task.execution?.operationId && owner.runIdentity?.generation === task.execution?.generation &&
+        owner.runIdentity?.deliveryTarget?.ref === task.worktree?.deliveryTarget?.ref &&
+        owner.runIdentity?.deliveryTarget?.repositoryPath === task.worktree?.deliveryTarget?.repositoryPath)) &&
       (!owner.childPid || matches(owner.childPid, owner.childBirthId)) &&
       (!owner.helperChildPids?.length || owner.helperChildPids.every((pid) => identities.some((identity) => identity.pid === pid)));
     if (leaseOwner || exactMergeOwner) protectedV2OwnerSources.add(source);
@@ -696,6 +765,14 @@ export function inspectV2RuntimeActivation(input: {
   for (const owner of input.owners || []) {
     const source = owner.source || 'process owner';
     if (protectedV2OwnerSources.has(source)) continue;
+    if (owner.scopedRepositoryReceipt) {
+      if (owner.scopedRepositoryReceipt !== 'confirmed') blockers.push({ code: 'REPOSITORY_LOCK_DOMAIN_QUARANTINED', threadId: owner.threadId,
+        evidence: `${source} does not prove complete exit of its exact repository lock domain: ${owner.repositoryReceiptReason || 'receipt is unresolved'}.` });
+      // A confirmed historical owner receipt is intentionally durable. It is
+      // a release journal, not evidence that the former owner process still
+      // holds a lock; the helper/tree proof above is authoritative.
+      continue;
+    }
     const check = (pid: number | undefined, birthId: string | undefined, label: string) => {
       if (!pid) return;
       const state = birthId ? probe(pid, birthId) : 'unknown';
@@ -789,5 +866,5 @@ export function inspectV2RuntimeActivation(input: {
     blockers.push({ code: 'DELETED_CLEANUP_PENDING', threadId,
       evidence: `Deleted task cleanup is ${manifest.stage || 'pending'} under token ${manifest.token || tombstone.cleanupToken || 'unknown'}.` });
   }
-  return { ready: blockers.length === 0, inventoryPath, blockers, components: input.components };
+  return { ready: blockers.length === 0, checkedAt: new Date().toISOString(), inventoryPath, blockers, components: input.components };
 }

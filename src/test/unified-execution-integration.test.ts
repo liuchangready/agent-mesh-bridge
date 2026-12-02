@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 
-import { MeshFileLock, MeshLockAcquisitionError } from '../bridge/mesh-file-lock';
+import { MeshFileLock, MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
 import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
 import { ReworkController } from '../bridge/rework-controller';
 import { DEFAULT_EXECUTION_BUDGET_MS, MAX_AUTO_RETRIES, ExecutionController } from '../bridge/execution-controller';
@@ -15,8 +15,8 @@ import { NativeSessionLock } from '../bridge/native-session-lock';
 import {
   bindSpawnedChildIdentity,
   getProcessBirthId,
-  setProcessBirthIdProvider,
   probeProcessIdentity,
+  setProcessBirthIdProvider,
   setKillPidTreeProvider,
   setProcessProbeProvider,
 } from '../bridge/platform';
@@ -25,7 +25,7 @@ import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { readRecentTaskLogs, roundExecutionLogPath } from '../bridge/round-log';
 import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
 import { commitTaskChanges, createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
-import { git, initMultiStashRepo, initRepo, thread as createGitThread } from './git-worktree-fixture';
+import { git, initMultiStashRepo, initRepo, storeApprovedGitSnapshot, thread as createGitThread } from './git-worktree-fixture';
 import { MergeCoordinator } from '../bridge/merge-coordinator';
 import { renderStashRecoveryAction } from '../ui/detail-actions';
 import {
@@ -54,9 +54,163 @@ async function waitForTask(
   return task;
 }
 
-describe('Unified Execution Integration Tests', () => {
+describe('Unified Execution Integration Tests', { concurrency: false }, () => {
+  test('unconfirmed repository helper release preserves the V2 run, repository domain and landing transaction', { timeout: 180_000 }, async () => {
+    const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
+    let rework: ReworkController | undefined;
+    try {
+      const threadId = 'thread_v2_repo_helper_release_unconfirmed';
+      const repository = path.join(fixture.dir, 'repo');
+      initRepo(repository);
+      const target = resolveGitRepository(repository, fixture.dir);
+      const worktree = createTaskWorktree(target, threadId, fixture.dir);
+      fs.writeFileSync(path.join(worktree.path, 'shared.txt'), 'A task landing\n');
+      worktree.headCommit = commitTaskChanges(worktree, 'approved change');
+      const thread = createGitThread(threadId, worktree);
+      thread.execution = createThread(threadId, 'merge').execution;
+      thread.status = 'queued'; thread.queuePhase = 'merge';
+      thread.artifactDir = path.join(fixture.dir, 'task-artifacts', threadId);
+      fixture.store.upsertTask(thread);
+
+      const hooksFile = path.join(fixture.dir, 'repository-release-hooks.json');
+      fs.writeFileSync(hooksFile, JSON.stringify({ repositoryReleaseUnconfirmedOnce: true }));
+      const coordinator: MergeCoordinator = (fixture.controller as any).mergeCoordinator;
+      (coordinator as any).__nativeWorkerTestHooksFile = hooksFile;
+      rework = new ReworkController(fixture.store, fixture.callbackManager);
+      let first: any;
+      try { first = await rework.mergeApproved(threadId); }
+      catch (error) {
+        const snapshot = fixture.store.reloadTask(threadId);
+        throw new Error(`${(error as Error).message}; persisted=${JSON.stringify(snapshot?.execution?.run)}`);
+      }
+      assert.equal(first.status, 'blocked');
+
+      const deadline = Date.now() + 120_000;
+      let saved = fixture.store.reloadTask(threadId)!;
+      while (saved.execution?.run?.step !== 'repository_lock_release_unconfirmed' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        saved = fixture.store.reloadTask(threadId)!;
+      }
+      assert.equal(fs.existsSync(hooksFile), true);
+      const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+      assert.equal(hooks.repositoryReleaseUnconfirmedInjected, true,
+        `the real native worker injected an unconfirmed repository helper release: hooks=${JSON.stringify(hooks)} run=${JSON.stringify(saved.execution?.run)}`);
+      assert.equal(saved.execution?.run?.state, 'stopping');
+      assert.equal(saved.execution?.run?.unconfirmed, true);
+      assert.equal(saved.execution?.run?.mergeLockHelper?.lockDomain?.kind, 'repository');
+      assert.equal(saved.execution?.run?.mergeLockHelper?.lockDomain?.commonDir?.toLowerCase(), worktree.commonDir!.toLowerCase());
+      assert.equal(path.resolve(saved.execution?.run?.mergeLockHelper?.lockPath || '').toLowerCase(),
+        path.resolve(meshRepositoryMergeLockPath(fixture.dir, worktree.commonDir!)).toLowerCase());
+      assert.match(saved.execution?.run?.mergeLockHelper?.channelPath || '', /repository/i);
+      assert.equal(saved.execution?.run?.step, 'repository_lock_release_unconfirmed');
+      const transactionFile = path.join(fixture.dir, 'merge-transactions', `${threadId}.json`);
+      assert.equal(fs.existsSync(transactionFile), true, 'durable landing transaction evidence remains available for recovery');
+      const transaction = JSON.parse(fs.readFileSync(transactionFile, 'utf8'));
+      assert.ok(['ledger_written', 'complete', 'committed'].includes(transaction.phase), `unexpected durable transaction phase ${transaction.phase}`);
+      assert.notEqual(git(repository, 'rev-parse', worktree.deliveryTarget!.ref), worktree.deliveryTarget!.baseCommit,
+        'the target ref contains the landed approved change while helper release remains quarantined');
+      assert.equal(git(repository, 'rev-parse', worktree.deliveryTarget!.ref), transaction.candidateCommit,
+        'the target ref equals the exact candidate recorded in the preserved transaction');
+    } finally {
+      await fixture.controller.waitForActiveExecutions(20_000);
+      await fixture.cleanup();
+    }
+  });
+
+  test('an exited repository helper with a live registered subtree blocks same-repo merge and cleanup while another repo lands', { timeout: 180_000 }, async () => {
+    const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
+    const repository = path.join(fixture.dir, 'repo-quarantined');
+    const independentRepository = path.join(fixture.dir, 'repo-independent');
+    initRepo(repository); initRepo(independentRepository);
+    const makeTask = (threadId: string, repo: string, branch?: string) => {
+      if (branch) git(repo, 'branch', branch);
+      const target = resolveGitRepository(repo, fixture.dir, branch);
+      const worktree = createTaskWorktree(target, threadId, fixture.dir);
+      fs.writeFileSync(path.join(worktree.path, 'shared.txt'), `A approved ${threadId}\nmiddle\nbeta\n`);
+      worktree.headCommit = commitTaskChanges(worktree, `approved ${threadId}`);
+      const item = createGitThread(threadId, worktree);
+      item.execution = undefined;
+      item.status = 'queued'; item.queuePhase = 'merge';
+      item.artifactDir = path.join(fixture.dir, 'task-artifacts', threadId);
+      fixture.store.upsertTask(item);
+      return { item, worktree, target };
+    };
+    const secondRefTask = makeTask('thread_repo_quarantine_second_ref', repository, 'release/second');
+    const cleanupTask = makeTask('thread_repo_quarantine_cleanup', repository, 'release/cleanup');
+    const independentTask = makeTask('thread_repo_quarantine_independent', independentRepository);
+    const commonDir = secondRefTask.worktree.commonDir!;
+    const domain = { kind: 'repository' as const, commonDir };
+    const deliveryTarget = secondRefTask.worktree.deliveryTarget!;
+    const runIdentity = { threadId: 'thread_repo_quarantine_owner', runId: 'run_repo_quarantine_owner',
+      operationId: 'operation_repo_quarantine_owner', generation: 1, deliveryTarget, lockDomain: domain };
+    const ownerContext = { threadId: runIdentity.threadId, runId: runIdentity.runId,
+      operationId: runIdentity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+    const blocker = new MeshFileLock(meshRepositoryMergeLockPath(fixture.dir, commonDir), domain);
+    const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+    const childBirthId = child.pid ? getProcessBirthId(child.pid) : undefined;
+    let blockerRelease: (() => void) | undefined;
+    try {
+      blockerRelease = await blocker.acquire(undefined, undefined, undefined, true, false, runIdentity, ownerContext);
+      assert.ok(blockerRelease); assert.ok(child.pid && childBirthId);
+      assert.equal(await blocker.attachChildPid(child.pid, undefined, childBirthId), childBirthId);
+      const persistedOwner = JSON.parse(fs.readFileSync(`${blocker.lockPath}.owner.json`, 'utf8'));
+      process.kill(persistedOwner.helperPid, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
+      const helperDeadline = Date.now() + 15_000;
+      while (probeProcessIdentity(persistedOwner.helperPid, persistedOwner.helperBirthId) !== 'exited' && Date.now() < helperDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(probeProcessIdentity(persistedOwner.helperPid, persistedOwner.helperBirthId), 'exited');
+      assert.equal(probeProcessIdentity(child.pid, childBirthId), 'alive');
+
+      const refBefore = git(repository, 'rev-parse', deliveryTarget.ref);
+      const cleanupRefBefore = git(repository, 'rev-parse', cleanupTask.worktree.deliveryTarget!.ref);
+      const repoHeadBefore = git(repository, 'rev-parse', 'HEAD');
+      const stashBefore = (() => { try { return git(repository, 'rev-parse', 'refs/stash'); } catch { return undefined; } })();
+      const coordinator = new MergeCoordinator(fixture.store, fixture.dir);
+      const blockedMerge = await coordinator.mergeApproved(secondRefTask.item.threadId);
+      assert.ok(['blocked', 'stale', 'validation_failed'].includes(blockedMerge.status), JSON.stringify(blockedMerge));
+      assert.equal(git(repository, 'rev-parse', deliveryTarget.ref), refBefore, 'the second ref CAS must not run');
+      assert.equal(git(repository, 'rev-parse', cleanupTask.worktree.deliveryTarget!.ref), cleanupRefBefore);
+      assert.equal(git(repository, 'rev-parse', 'HEAD'), repoHeadBefore, 'checkout synchronization must not run');
+      assert.equal((() => { try { return git(repository, 'rev-parse', 'refs/stash'); } catch { return undefined; } })(), stashBefore,
+        'the shared stash ref and reflog must not change');
+
+      const control = new TaskControlService(fixture.store, undefined, undefined, fixture.dir, () => ({ removed: [], warnings: [] } as any));
+      const deletion = await control.deleteTask(cleanupTask.item.threadId, 'quarantine regression', 'test', true);
+      assert.equal(deletion.status, 'DELETED');
+      assert.equal(fs.existsSync(cleanupTask.worktree.path), true, 'same-repository deletion retains its worktree while the domain is quarantined');
+      assert.equal(git(repository, 'show-ref', '--verify', '--quiet', `refs/heads/${cleanupTask.worktree.branch!}`) === '', true,
+        'cleanup must retain the task branch while blocked');
+
+      const independentBase = independentTask.worktree.deliveryTarget!.baseCommit;
+      const independentResult = await coordinator.mergeApproved(independentTask.item.threadId);
+      assert.equal(independentResult.status, 'merged', independentResult.message);
+      assert.notEqual(git(independentRepository, 'rev-parse', independentTask.worktree.deliveryTarget!.ref), independentBase,
+        'an independent repository can complete its own CAS while the first repo is quarantined');
+
+      assert.equal(await blocker.releaseAndConfirm(blockerRelease, 1_000), false, 'helper exit cannot confirm the still-live protected child');
+      child.kill();
+      const childDeadline = Date.now() + 15_000;
+      while (probeProcessIdentity(child.pid, childBirthId) !== 'exited' && Date.now() < childDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(probeProcessIdentity(child.pid, childBirthId), 'exited');
+      const recoveryLock = new MeshFileLock(meshRepositoryMergeLockPath(fixture.dir, commonDir), domain);
+      const recovered = await recoveryLock.acquire(undefined, undefined, 5_000, true, false,
+        { ...runIdentity, runId: 'run_repo_quarantine_recovery', operationId: 'operation_repo_quarantine_recovery', generation: 2 },
+        { ...ownerContext, runId: 'run_repo_quarantine_recovery', operationId: 'operation_repo_quarantine_recovery', generation: 2, purpose: 'recovery' });
+      assert.ok(recovered, 'same-repository recovery is admitted only after the exact child exit proof');
+      assert.equal(await recoveryLock.releaseAndConfirm(recovered), true);
+      assert.equal(fs.existsSync(cleanupTask.worktree.path), true, 'the refused public deletion remains conservatively retained for its normal retry path');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      if (blockerRelease) await blocker.releaseAndConfirm(blockerRelease, 1_000).catch(() => false);
+      await fixture.controller.waitForActiveExecutions(20_000);
+      await fixture.cleanup();
+    }
+  });
+
   test('landed V2 native worker recovers stash metadata after publication failure without moving the target twice', async () => {
     const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
     const threadId = 'thread_v2_landed_stash_recovery';
     let rework: ReworkController | undefined;
     try {
@@ -89,7 +243,12 @@ describe('Unified Execution Integration Tests', () => {
       (coordinator as any).__nativeWorkerTestHooksFile = workerHooksFile;
       rework = new ReworkController(fixture.store, fixture.callbackManager);
 
-      const first = await rework.mergeApproved(threadId);
+      let first: any;
+      try { first = await rework.mergeApproved(threadId); }
+      catch (error) {
+        const snapshot = fixture.store.reloadTask(threadId);
+        throw new Error(`${(error as Error).message}; persisted=${JSON.stringify(snapshot?.execution?.run)}`);
+      }
       assert.equal(first.status, 'blocked', 'the initial UI action starts the real V2 merge run');
       const firstRunId = fixture.store.reloadTask(threadId)?.execution?.run?.id;
       assert.ok(firstRunId, 'the first Git landing is owned by a durable V2 run');
@@ -100,7 +259,7 @@ describe('Unified Execution Integration Tests', () => {
         task.status === 'completed' && task.worktree?.integration?.stashRecoveryPending === false && !task.execution?.run,
         stashRecoveryTimeoutMs, diagnostics);
       await fixture.controller.waitForActiveExecutions(60_000);
-      const receiptRoot = path.join(fixture.dir, 'merge.lock.native-receipts');
+      const receiptRoot = `${meshTargetMergeLockPath(fixture.dir, worktree.commonDir!, worktree.deliveryTarget!.ref)}.native-receipts`;
       const mergeReceipt = fs.readdirSync(receiptRoot).map((name) => JSON.parse(fs.readFileSync(path.join(receiptRoot, name), 'utf8')))
         .find((receipt) => receipt.run?.runId === firstRunId);
       assert.ok(mergeReceipt, 'the successful V2 run keeps its own immutable native release receipt');
@@ -487,47 +646,168 @@ describe('Unified Execution Integration Tests', () => {
     }
   });
 
-  // Scenario 5: Two tasks approved simultaneously: only one enters merging, other queued(merge)
-  test('Scenario 5: Two approved tasks serialize on global merge lock; only holder is merging', async () => {
+  test('V2 merge admission without the explicit split protocol gate fails closed', async () => {
     const fixture = await setupFixture();
     try {
-      const taskA = createThread('thread_s5_a', 'merge');
-      const taskB = createThread('thread_s5_b', 'merge');
-      fixture.addRunnableThread(taskA);
-      fixture.addRunnableThread(taskB);
-
-      // Simulate merge lock held by Task A
-      const releaseA = await fixture.mergeLock.acquire();
-      assert.ok(releaseA);
-
-      // Task B tries to start merge while lock is held
-      const resB = await fixture.controller.startExecution('thread_s5_b', 'merge');
-      assert.strictEqual(resB.started, false);
-      assert.strictEqual(resB.reason, 'merge_lock_busy');
-
-      const freshB = fixture.store.getTask('thread_s5_b');
-      assert.strictEqual(freshB?.status, 'queued');
-      assert.strictEqual(freshB?.execution?.phase, 'merge');
-      assert.strictEqual(freshB?.execution?.queue?.reason, 'merge_lock');
-
-      // Release Task A's lock
-      assert.equal(await fixture.mergeLock.releaseAndConfirm(releaseA), true,
-        'the next merge admission starts only after the current OS mutex release is acknowledged');
-
-      // Now Task B can acquire and start
-      const resB2 = await fixture.controller.startExecution('thread_s5_b', 'merge');
-      assert.strictEqual(resB2.started, true);
-      const freshB2 = fixture.store.getTask('thread_s5_b');
-      assert.strictEqual(freshB2?.status, 'merging');
-
-      await fixture.controller.waitForActiveExecutions(3000);
+      const task = createThread('thread_v2_merge_requires_gate', 'merge');
+      fixture.addRunnableThread(task);
+      const result = await fixture.controller.startExecution(task.threadId, 'merge');
+      assert.equal(result.started, false);
+      assert.equal(result.reason, 'MERGE_LOCK_PROTOCOL_NOT_ENABLED');
+      assert.equal(fixture.store.getTask(task.threadId)?.execution?.run, undefined);
     } finally {
       await fixture.cleanup();
     }
   });
 
+  test('normal queue scan continues to independent merge candidates after a busy lock domain', async () => {
+    const fixture = await setupFixture();
+    try {
+      fixture.addRunnableThread(createThread('thread_queue_busy_repo_a', 'merge'));
+      fixture.addRunnableThread(createThread('thread_queue_unconfirmed_repo_b', 'merge'));
+      fixture.addRunnableThread(createThread('thread_queue_independent_repo_c', 'merge'));
+      const attempted: string[] = [];
+      (fixture.controller as any).startExecution = async (threadId: string, _phase: string) => {
+        attempted.push(threadId);
+        if (threadId === 'thread_queue_busy_repo_a') return { started: false, reason: 'merge_lock_busy' };
+        if (threadId === 'thread_queue_unconfirmed_repo_b') return { started: false, reason: 'merge_lock_unconfirmed' };
+        return { started: true };
+      };
+      await fixture.controller.scanAndDrain();
+      assert.deepEqual(attempted, ['thread_queue_busy_repo_a', 'thread_queue_unconfirmed_repo_b', 'thread_queue_independent_repo_c'],
+        'busy and unverifiable candidates do not stop the scheduler from considering an independent candidate');
+    } finally { await fixture.cleanup(); }
+  });
+
+  test('real V2 controller serializes same ref, parallelizes independent refs and repos, then serializes shared landing', { timeout: 300_000 }, async (t) => {
+    const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
+    const previousSignalDir = process.env.MESH_VALIDATION_SIGNAL_DIR;
+    const previousIds = process.env.MESH_TEST_VALIDATION_IDS;
+    const signals = path.join(fixture.dir, 'controller-validation-signals'); fs.mkdirSync(signals);
+    const ids = ['ctrl_same_a', 'ctrl_same_b', 'ctrl_other_repo', 'ctrl_other_repo_peer', 'ctrl_ref_a', 'ctrl_ref_b'];
+    process.env.MESH_VALIDATION_SIGNAL_DIR = signals;
+    process.env.MESH_TEST_VALIDATION_IDS = JSON.stringify(ids);
+    let landingLock: MeshFileLock | undefined;
+    let landingRelease: (() => void) | undefined;
+    const releaseValidation = (...threadIds: string[]) => {
+      for (const id of threadIds) fs.writeFileSync(path.join(signals, `${id}.release`), 'go');
+    };
+    const waitForMarker = async (id: string, phase = 'compile') => {
+      const marker = path.join(signals, `${id}.${phase}.entered`); const deadline = Date.now() + 90_000;
+      while (!fs.existsSync(marker) && Date.now() < deadline) {
+        const current = fixture.store.reloadTask(id);
+        if (current?.status === 'failed' || current?.status === 'reviewing') assert.fail(`${id} failed before validation: ${JSON.stringify(current)}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(fs.existsSync(marker), true, `real controller did not start ${phase} validation for ${id}`);
+    };
+    const waitCompleted = async (id: string) => waitForTask(fixture, id, task => task.status === 'completed' && !task.execution?.run, 120_000,
+      () => ({ status: fixture.store.reloadTask(id)?.status, execution: fixture.store.reloadTask(id)?.execution, integration: fixture.store.reloadTask(id)?.worktree?.integration }));
+
+    const configureRepo = (repository: string) => {
+      initRepo(repository);
+      fs.writeFileSync(path.join(repository, 'shared.txt'), 'A shared baseline\n');
+      fs.writeFileSync(path.join(repository, 'package.json'), JSON.stringify({ scripts: { compile: 'node validate.js compile', test: 'node validate.js test' } }));
+      fs.writeFileSync(path.join(repository, 'validate.js'), [
+        'const fs=require("node:fs"),path=require("node:path");',
+        'const ids=JSON.parse(process.env.MESH_TEST_VALIDATION_IDS||"[]");',
+        'const id=ids.sort((a,b)=>b.length-a.length).find(value=>process.cwd().includes(value));',
+        'if(!id)process.exit(9);',
+        'const signal=path.join(process.env.MESH_VALIDATION_SIGNAL_DIR,id+"."+process.argv[2]+".entered");',
+        'fs.writeFileSync(signal,"yes");',
+        'const release=path.join(process.env.MESH_VALIDATION_SIGNAL_DIR,id+".release");',
+        'while(!fs.existsSync(release))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);',
+      ].join('\n'));
+      git(repository, 'add', '-A'); git(repository, 'commit', '-m', 'controlled V2 validation baseline');
+      return resolveGitRepository(repository, fixture.dir);
+    };
+    const repositoryA = path.join(fixture.dir, 'controller-repo-a');
+    const repositoryB = path.join(fixture.dir, 'controller-repo-b');
+    const targetA = configureRepo(repositoryA); const targetB = configureRepo(repositoryB);
+    git(repositoryA, 'branch', 'target-a'); git(repositoryA, 'branch', 'target-b');
+    git(repositoryA, 'branch', 'target-c');
+    const makeTask = (id: string, target: ReturnType<typeof resolveGitRepository>, deliveryBranch: string, repositoryPath: string) => {
+      const worktree = createTaskWorktree(target, id, fixture.dir);
+      fs.writeFileSync(path.join(worktree.path, `${id}.txt`), `${id}\n`);
+      worktree.headCommit = commitTaskChanges(worktree, `approved ${id}`);
+      worktree.targetRef = `refs/heads/${deliveryBranch}`;
+      worktree.deliveryTarget = { branch: deliveryBranch, ref: worktree.targetRef, repositoryPath, checkoutPath: repositoryPath, baseCommit: git(repositoryPath, 'rev-parse', `refs/heads/${deliveryBranch}`) };
+      const task = createGitThread(id, worktree);
+      task.status = 'queued'; task.queuePhase = 'merge';
+      task.execution = { ...createThread(id, 'merge').execution!, operationId: `approved-${id}`, phase: 'merge', generation: 1,
+        next: { phase: 'merge', round: 1, sourceRunId: `approval-${id}` } };
+      fixture.addRunnableThread(task);
+      storeApprovedGitSnapshot(fixture.store, task);
+      return task;
+    };
+    const a = makeTask(ids[0], targetA, 'target-a', repositoryA);
+    const b = makeTask(ids[1], targetA, 'target-a', repositoryA);
+    const c = makeTask(ids[2], targetA, 'target-a', repositoryA);
+    const d = makeTask(ids[3], targetB, 'feature/caller', repositoryB);
+    const e = makeTask(ids[4], targetA, 'target-b', repositoryA);
+    const f = makeTask(ids[5], targetA, 'target-c', repositoryA);
+    const baseA = git(repositoryA, 'rev-parse', 'refs/heads/target-a');
+    const baseB = git(repositoryA, 'rev-parse', 'refs/heads/target-b');
+    const baseC = git(repositoryA, 'rev-parse', 'refs/heads/target-c');
+    const baseOther = git(repositoryB, 'rev-parse', 'refs/heads/feature/caller');
+    t.after(async () => {
+      releaseValidation(...ids);
+      if (landingLock && landingRelease) await landingLock.releaseAndConfirm(landingRelease).catch(() => false);
+      await fixture.controller.waitForActiveExecutions(120_000).catch(() => {});
+      await fixture.cleanup();
+      if (previousSignalDir === undefined) delete process.env.MESH_VALIDATION_SIGNAL_DIR; else process.env.MESH_VALIDATION_SIGNAL_DIR = previousSignalDir;
+      if (previousIds === undefined) delete process.env.MESH_TEST_VALIDATION_IDS; else process.env.MESH_TEST_VALIDATION_IDS = previousIds;
+    });
+
+    const aStarted = await fixture.controller.startExecution(a.threadId, 'merge'); assert.equal(aStarted.started, true, JSON.stringify(aStarted));
+    await waitForMarker(a.threadId);
+    const sameRefBusy = await fixture.controller.startExecution(b.threadId, 'merge');
+    assert.equal(sameRefBusy.started, false); assert.equal(sameRefBusy.reason, 'merge_lock_busy');
+    assert.equal(fixture.store.reloadTask(b.threadId)?.status, 'queued');
+    releaseValidation(a.threadId); await waitCompleted(a.threadId);
+    const bStarted = await fixture.controller.startExecution(b.threadId, 'merge'); assert.equal(bStarted.started, true, JSON.stringify(bStarted));
+    await waitForMarker(b.threadId); releaseValidation(b.threadId); await waitCompleted(b.threadId);
+    assert.notEqual(git(repositoryA, 'rev-parse', 'refs/heads/target-a'), baseA);
+
+    const cStarted = await fixture.controller.startExecution(c.threadId, 'merge');
+    const dStarted = await fixture.controller.startExecution(d.threadId, 'merge');
+    assert.equal(cStarted.started, true, JSON.stringify(cStarted)); assert.equal(dStarted.started, true, JSON.stringify(dStarted));
+    await Promise.all([waitForMarker(c.threadId), waitForMarker(d.threadId)]);
+    assert.equal(fixture.store.reloadTask(c.threadId)?.status, 'merging');
+    assert.equal(fixture.store.reloadTask(d.threadId)?.status, 'merging');
+    releaseValidation(c.threadId, d.threadId); await Promise.all([waitCompleted(c.threadId), waitCompleted(d.threadId)]);
+    assert.notEqual(git(repositoryA, 'rev-parse', 'refs/heads/target-a'), baseA);
+    assert.notEqual(git(repositoryB, 'rev-parse', 'refs/heads/feature/caller'), baseOther);
+
+    const common = resolveGitMergeLockIdentity(repositoryA, targetA.commonDir, fixture.dir).commonDir;
+    landingLock = new MeshFileLock(meshRepositoryMergeLockPath(fixture.dir, common));
+    landingRelease = await landingLock.acquire(); assert.ok(landingRelease);
+    const eStarted = await fixture.controller.startExecution(e.threadId, 'merge');
+    const fStarted = await fixture.controller.startExecution(f.threadId, 'merge');
+    assert.equal(eStarted.started, true, JSON.stringify(eStarted)); assert.equal(fStarted.started, true, JSON.stringify(fStarted));
+    await Promise.all([waitForMarker(e.threadId), waitForMarker(f.threadId)]);
+    releaseValidation(e.threadId, f.threadId);
+    const waitValidated = async (id: string) => {
+      const file = path.join(fixture.dir, 'merge-transactions', `${id}.json`); const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        try { if (JSON.parse(fs.readFileSync(file, 'utf8')).phase === 'validated') return; } catch {}
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.fail(`${id} did not complete validation while shared repo landing was held`);
+    };
+    await Promise.all([waitValidated(e.threadId), waitValidated(f.threadId)]);
+    assert.equal(git(repositoryA, 'rev-parse', 'refs/heads/target-b'), baseB, 'different-ref validation does not land while the shared repo lock is held');
+    assert.equal(git(repositoryA, 'rev-parse', 'refs/heads/target-c'), baseC, 'different-ref validation does not land while the shared repo lock is held');
+    assert.equal(await landingLock.releaseAndConfirm(landingRelease), true); landingRelease = undefined;
+    await Promise.all([waitCompleted(e.threadId), waitCompleted(f.threadId)]);
+    assert.notEqual(git(repositoryA, 'rev-parse', 'refs/heads/target-b'), baseB);
+    assert.notEqual(git(repositoryA, 'rev-parse', 'refs/heads/target-c'), baseC);
+  });
+
   test('v2 merge retry validates the latest target and hands a failed validation back to the original reviewer', { timeout: 120_000 }, async () => {
     const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
     const rework = new ReworkController(fixture.store, fixture.callbackManager);
     try {
       const repo = path.join(fixture.dir, 'repository');
@@ -623,16 +903,19 @@ describe('Unified Execution Integration Tests', () => {
 
   test('v2 merge lock contention stays queued, bounded, and preserves the durable handoff', async (t) => {
     const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
     let owner: ReturnType<typeof spawn> | undefined;
     try {
       const thread = createThread('thread_v2_merge_lock_busy', 'merge');
       const targetRepo = path.join(fixture.dir, 'native-lock-target');
       initRepo(targetRepo);
+      const targetIdentity = resolveGitMergeLockIdentity(targetRepo, undefined, fixture.dir);
       const targetBranch = git(targetRepo, 'branch', '--show-current');
       thread.worktree = {
         ...(thread.worktree || {} as any),
         path: thread.workspace.executionPath,
         repositoryPath: targetRepo,
+        commonDir: targetIdentity.commonDir,
         deliveryTarget: {
           branch: targetBranch,
           ref: `refs/heads/${targetBranch}`,
@@ -641,6 +924,7 @@ describe('Unified Execution Integration Tests', () => {
           baseCommit: git(targetRepo, 'rev-parse', 'HEAD'),
         },
       } as any;
+      const targetLockPath = meshTargetMergeLockPath(fixture.dir, targetIdentity.commonDir, `refs/heads/${targetBranch}`);
       thread.status = 'queued';
       thread.execution = {
         ...thread.execution!, version: 2, revision: 3, operationId: 'approved-merge-op', phase: 'merge', round: 1,
@@ -649,8 +933,8 @@ describe('Unified Execution Integration Tests', () => {
       };
       fixture.store.upsertTask(thread);
       const ownerScript = `const fs=require('node:fs');const {MeshFileLock}=require(${JSON.stringify(require.resolve('../bridge/mesh-file-lock'))});
-        const lock=new MeshFileLock(${JSON.stringify(fixture.mergeLock.lockPath)});
-        lock.acquire().then(release=>{if(!release){process.exitCode=2;return;}fs.unlinkSync(${JSON.stringify(`${fixture.mergeLock.lockPath}.owner.json`)});process.stdout.write('held\\n');process.stdin.once('data',()=>{process.stdin.pause();release();process.stdout.write('released\\n');setImmediate(()=>process.exit(0));});});`;
+        const lock=new MeshFileLock(${JSON.stringify(targetLockPath)});
+        lock.acquire().then(release=>{if(!release){process.exitCode=2;return;}fs.unlinkSync(${JSON.stringify(`${targetLockPath}.owner.json`)});process.stdout.write('held\\n');process.stdin.once('data',()=>{process.stdin.pause();release();process.stdout.write('released\\n');setImmediate(()=>process.exit(0));});});`;
       const lockOwner = spawn(process.execPath, ['-e', ownerScript], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       owner = lockOwner;
       let ownerOutput = '';
@@ -663,20 +947,21 @@ describe('Unified Execution Integration Tests', () => {
         lockOwner.once('close', (code) => { if (!ownerOutput.includes('held' + String.fromCharCode(10))) { clearTimeout(timer); reject(new Error(`Lock owner exited ${code}: ${ownerOutput}`)); } });
         check();
       });
-      const mergeLock = (fixture.controller as any).mergeLock;
-      const originalStartLockHelper = mergeLock.startLockHelper.bind(mergeLock);
+      const mergeLock = new MeshFileLock(targetLockPath);
+      const meshLockPrototype = MeshFileLock.prototype as any;
+      const originalStartLockHelper = meshLockPrototype.startLockHelper;
       const waiterChannels: string[] = [];
       const nativeHostStartsBefore = windowsMergeHostStartupCount();
       const contentionStartedAt = performance.now();
-      mergeLock.startLockHelper = (token: string, channel: string, tryOnly: boolean) => {
-        waiterChannels.push(channel);
-        return originalStartLockHelper(token, channel, tryOnly);
+      meshLockPrototype.startLockHelper = function(token: string, channel: string, tryOnly: boolean) {
+        if (this.lockPath === targetLockPath) waiterChannels.push(channel);
+        return originalStartLockHelper.call(this, token, channel, tryOnly);
       };
       const result = await fixture.controller.startExecution(thread.threadId, 'merge');
-      mergeLock.startLockHelper = originalStartLockHelper;
+      meshLockPrototype.startLockHelper = originalStartLockHelper;
       assert.equal(result.started, false);
-      assert.equal(result.reason, 'merge_lock_busy', fixture.store.reloadTask(thread.threadId)?.execution?.lastOutcome?.reason);
-      assert.equal(waiterChannels.length, 0, 'native host contention avoids a PowerShell worker launch');
+      assert.equal(result.reason, 'merge_lock_busy', JSON.stringify(fixture.store.reloadTask(thread.threadId)?.execution?.lastOutcome));
+      if (process.platform === 'win32') assert.equal(waiterChannels.length, 0, 'native host contention avoids a PowerShell worker launch');
       assert.ok(performance.now() - contentionStartedAt < 5_000, 'native host busy response is bounded');
       assert.ok(windowsMergeHostStartupCount() - nativeHostStartsBefore <= 1, 'concurrent Bridge requests share at most one native host');
       const hotStartedAt = performance.now();
@@ -686,6 +971,7 @@ describe('Unified Execution Integration Tests', () => {
         operationId: thread.execution!.operationId,
         generation: thread.execution!.generation,
         deliveryTarget: thread.worktree!.deliveryTarget!,
+        lockDomain: { kind: 'target' as const, commonDir: targetIdentity.commonDir, ref: thread.worktree!.deliveryTarget!.ref },
       };
       const hotRetries = await Promise.all([
         mergeLock.acquire(undefined, undefined, 2_000, true, true, hotIdentity),
@@ -704,9 +990,12 @@ describe('Unified Execution Integration Tests', () => {
       owner.stdin!.end('release\n');
       await new Promise<void>((resolve) => owner!.once('close', () => resolve()));
 
-      const originalAcquire = mergeLock.acquire.bind(mergeLock);
+      const originalAcquire = meshLockPrototype.acquire;
       let helperAttempts = 0;
-      mergeLock.acquire = async () => { helperAttempts++; throw new Error('controlled helper launch failure'); };
+      meshLockPrototype.acquire = async function(...args: any[]) {
+        if (this.lockPath === targetLockPath) { helperAttempts++; throw new Error('controlled helper launch failure'); }
+        return originalAcquire.apply(this, args);
+      };
       try {
         const helperFailure = await fixture.controller.startExecution(thread.threadId, 'merge');
         assert.equal(helperFailure.started, false);
@@ -722,7 +1011,7 @@ describe('Unified Execution Integration Tests', () => {
         assert.equal(blocked.reason, 'merge_lock_error_requires_intervention');
         assert.equal(helperAttempts, 1, 'helper error remains blocked rather than replaying on scan or direct start');
       } finally {
-        mergeLock.acquire = originalAcquire;
+        meshLockPrototype.acquire = originalAcquire;
       }
     } finally {
       if (owner && owner.exitCode === null && owner.signalCode === null) {
@@ -736,9 +1025,15 @@ describe('Unified Execution Integration Tests', () => {
 
   test('v2 merge helper with unconfirmed exit retains run and durable next until exact helper exit is proven', async () => {
     const fixture = await setupFixture();
+    fixture.enableSplitMergeProtocol();
     let helper: ReturnType<typeof spawn> | undefined;
     try {
-      const thread = createThread('thread_v2_merge_helper_unconfirmed', 'merge');
+      const repository = path.join(fixture.dir, 'repo'); initRepo(repository);
+      const target = resolveGitRepository(repository, fixture.dir);
+      const worktree = createTaskWorktree(target, 'thread_v2_merge_helper_unconfirmed', fixture.dir);
+      const thread = createGitThread('thread_v2_merge_helper_unconfirmed', worktree);
+      thread.execution = createThread(thread.threadId, 'merge').execution;
+      thread.worktree!.approvedCommit = worktree.headCommit;
       thread.status = 'queued';
       thread.execution = {
         ...thread.execution!, version: 2, revision: 3, operationId: 'approved-merge-unconfirmed', phase: 'merge', round: 1,
@@ -750,16 +1045,19 @@ describe('Unified Execution Integration Tests', () => {
       await new Promise<void>((resolve, reject) => { helper!.once('error', reject); helper!.once('spawn', resolve); });
       const birthId = getProcessBirthId(helper.pid!);
       assert.ok(birthId);
-      const lock = (fixture.controller as any).mergeLock;
-      const originalAcquire = lock.acquire.bind(lock);
+      const originalAcquire = MeshFileLock.prototype.acquire;
+      const lockPath = meshTargetMergeLockPath(fixture.dir, worktree.commonDir!, worktree.deliveryTarget!.ref);
       let attempts = 0;
-      lock.acquire = async () => {
+      MeshFileLock.prototype.acquire = async function(...args) {
+        if (path.resolve(this.lockPath) !== path.resolve(lockPath)) return originalAcquire.apply(this, args);
         attempts++;
         throw new MeshLockAcquisitionError('Busy merge lock helper exit/release acknowledgement is unverified.', 'unconfirmed', {
-          pid: helper!.pid!, birthId, channelPath: path.join(fixture.dir, 'uncertain-helper-channel'),
+          pid: helper!.pid!, birthId, lockPath, lockDomain: { kind: 'target', commonDir: worktree.commonDir!, ref: worktree.deliveryTarget!.ref },
+          channelPath: `${lockPath}.uncertain-helper-channel`,
         });
       };
       try {
+        fixture.store.upsertTask(thread);
         const first = await fixture.controller.startExecution(thread.threadId, 'merge');
         assert.equal(first.started, false);
         assert.equal(first.reason, 'merge_lock_unconfirmed');
@@ -788,7 +1086,7 @@ describe('Unified Execution Integration Tests', () => {
         assert.equal(settled.reason, 'merge_lock_error_requires_intervention');
         assert.equal(attempts, 1);
       } finally {
-        lock.acquire = originalAcquire;
+        MeshFileLock.prototype.acquire = originalAcquire;
       }
     } finally {
       if (helper && helper.exitCode === null && helper.signalCode === null) {
