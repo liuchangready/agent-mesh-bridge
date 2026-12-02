@@ -30,11 +30,25 @@ function gitCandidates(storageDir?: string): string[] {
     .filter((value): value is string => !!value))];
 }
 
+/** Retry an abnormal Windows process exit only for Git identity reads. */
+export function spawnGitSync(executable: string, cwd: string, args: string[], env?: NodeJS.ProcessEnv, timeoutMs = 30_000) {
+  const options = { cwd, env, encoding: 'utf8' as const, windowsHide: true, timeout: timeoutMs };
+  let result = spawnSync(executable, args, options);
+  if (process.platform !== 'win32' || !['check-ref-format', 'rev-parse', 'for-each-ref'].includes(args[0])) return result;
+  for (const backoff of [100, 250]) {
+    const status = (result.status ?? 0) >>> 0;
+    if (result.error || (status !== 0xc00000fd && status !== 0xc0000142)) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, backoff);
+    result = spawnSync(executable, args, options);
+  }
+  return result;
+}
+
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, storageDir?: string): string {
   let result: ReturnType<typeof spawnSync> | undefined;
   let startupError: NodeJS.ErrnoException | undefined;
   for (const executable of gitCandidates(storageDir)) {
-    result = spawnSync(executable, args, { cwd, encoding: 'utf8', windowsHide: true, timeout: 30_000, env });
+    result = spawnGitSync(executable, cwd, args, env);
     const error = result.error as NodeJS.ErrnoException | undefined;
     if (!error || !GIT_LAUNCH_ERRORS.has(error.code || '')) break;
     if (!startupError || startupError.code === 'ENOENT') startupError = error;
@@ -61,6 +75,98 @@ function safePath(value: string): string {
   let resolved = path.resolve(value).replace(/[\\/]+$/, '');
   try { resolved = fs.realpathSync(resolved); } catch {}
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function directoryCaseSensitive(directory: string): boolean | undefined {
+  let names: string[];
+  try { names = fs.readdirSync(directory); } catch { return undefined; }
+  for (const name of names) {
+    const letters = [...name].map((char, index) => /[A-Za-z]/.test(char) ? index : -1).filter((index) => index >= 0);
+    for (const index of letters) {
+      const chars = [...name];
+      const char = chars[index];
+      chars[index] = char === char.toUpperCase() ? char.toLowerCase() : char.toUpperCase();
+      const alternative = chars.join('');
+      if (alternative === name || names.includes(alternative)) continue;
+      try { return !fs.existsSync(path.join(directory, alternative)); }
+      catch { return undefined; }
+    }
+    if (letters.length > 1) {
+      const alternative = [...name].map((char) => /[A-Za-z]/.test(char)
+        ? (char === char.toUpperCase() ? char.toLowerCase() : char.toUpperCase()) : char).join('');
+      if (alternative !== name && !names.includes(alternative)) {
+        try { return !fs.existsSync(path.join(directory, alternative)); }
+        catch { return undefined; }
+      }
+    }
+  }
+  return undefined;
+}
+
+function nearestExistingDirectory(directory: string): string | undefined {
+  let candidate = directory;
+  while (!fs.existsSync(candidate)) {
+    const parent = path.dirname(candidate);
+    if (parent === candidate) return undefined;
+    candidate = parent;
+  }
+  try { return fs.statSync(candidate).isDirectory() ? candidate : path.dirname(candidate); }
+  catch { return undefined; }
+}
+
+function windowsRefNamesMayShareLoosePath(commonDir: string, leftRef: string, rightRef: string): boolean {
+  const left = leftRef.slice('refs/heads/'.length).split('/');
+  const right = rightRef.slice('refs/heads/'.length).split('/');
+  let parent = path.join(commonDir, 'refs', 'heads');
+  let caseDifference = false;
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const a = left[index]; const b = right[index];
+    if (a === undefined || b === undefined) return false;
+    if (a === b) { parent = path.join(parent, a); continue; }
+    if (a.toLowerCase() !== b.toLowerCase()) return false;
+    caseDifference = true;
+    const existingParent = nearestExistingDirectory(parent);
+    const sensitive = existingParent ? directoryCaseSensitive(existingParent) : undefined;
+    // Unknown directory semantics are treated as a possible collision. This
+    // only applies to colliding names on Windows and does not fold ref keys.
+    if (sensitive === undefined) return true;
+    if (sensitive) return false;
+    parent = path.join(parent, a);
+  }
+  return caseDifference;
+}
+
+/** Require the exact ref spelling Git enumerates for this backend. Git for
+ * Windows can resolve a case-altered loose-ref name to the same file, so
+ * rev-parse alone is not enough to define a lock key or checkout identity. */
+export function verifyExactLocalBranchRef(repositoryPath: string, ref: string, storageDir?: string): void {
+  if (!ref.startsWith('refs/heads/')) throw new Error(`Delivery target ${ref || '(missing)'} is not a full local branch ref.`);
+  try { git(repositoryPath, ['check-ref-format', ref], undefined, storageDir); }
+  catch (error) { throw new Error(`Git rejected pinned delivery ref ${ref}: ${String(error)}`); }
+  const refs = git(repositoryPath, ['for-each-ref', '--format=%(refname)', 'refs/heads'], undefined, storageDir)
+    .split(/\r?\n/).filter(Boolean);
+  if (refs.includes(ref)) {
+    if (process.platform === 'win32') {
+      let commonDir: string;
+      try { commonDir = path.resolve(git(repositoryPath, ['rev-parse', '--path-format=absolute', '--git-common-dir'], undefined, storageDir)); }
+      catch (error) { throw new Error(`Cannot verify packed/loose ref storage for ${ref}: ${String(error)}`); }
+      let backend = 'files';
+      try { backend = git(repositoryPath, ['config', '--get', 'extensions.refStorage'], undefined, storageDir); } catch {}
+      if (backend !== 'reftable') {
+        const aliases = refs.filter((candidate) => candidate !== ref && candidate.toLowerCase() === ref.toLowerCase() &&
+          windowsRefNamesMayShareLoosePath(commonDir, ref, candidate));
+        if (aliases.length) {
+          throw new Error(`Delivery ref ${ref} is ambiguous with case-equivalent packed/loose ref ${aliases.join(', ')} on the Windows files ref backend; refusing the shared write path.`);
+        }
+      }
+    }
+    return;
+  }
+  const aliases = process.platform === 'win32' ? refs.filter((candidate) => candidate.toLowerCase() === ref.toLowerCase()) : [];
+  if (aliases.length) {
+    throw new Error(`Delivery ref ${ref} is a case alias of stored local ref ${aliases.join(', ')}; use the exact stored spelling.`);
+  }
+  throw new Error(`Pinned delivery ref ${ref} does not exist as an exact local branch in this Git repository.`);
 }
 
 export function resolveGitRepository(startPath: string, storageDir: string, requestedTargetBranch?: string): GitRepository {
@@ -117,6 +223,7 @@ export function resolveGitRepository(startPath: string, storageDir: string, requ
     deliveryTarget = { branch, ref, repositoryPath, checkoutPath };
     targetRef = ref;
   }
+  verifyExactLocalBranchRef(repositoryPath, targetRef, storageDir);
   let baseCommit: string;
   try { baseCommit = runGit(['rev-parse', '--verify', `${targetRef}^{commit}`]); }
   catch (error) {
@@ -262,6 +369,17 @@ export function removeTaskWorktree(worktree: WorktreeInfo): void {
   if (taskId) { try { git(worktree.mainPath, ['update-ref', '-d', `refs/mesh/resolutions/${taskId}`]); } catch {} }
   try { git(worktree.mainPath, ['worktree', 'remove', '--force', worktree.path]); } catch {}
   try { git(worktree.mainPath, ['branch', '-D', worktree.taskBranch || worktree.branch || '']); } catch {}
+}
+
+/** Remove Git refs/worktrees through a caller-owned admission gate. The caller
+ * must register its gated command launcher with the repository lock before it
+ * releases the launch byte. */
+export async function removeTaskWorktreeWithRunner(worktree: WorktreeInfo, runGit: (cwd: string, args: string[]) => Promise<string>): Promise<void> {
+  const taskId = (worktree.taskBranch || '').match(/^mesh\/task\/([A-Za-z0-9_-]+)$/)?.[1];
+  if (taskId) { try { await runGit(worktree.mainPath, ['update-ref', '-d', `refs/mesh/candidates/${taskId}`]); } catch {} }
+  if (taskId) { try { await runGit(worktree.mainPath, ['update-ref', '-d', `refs/mesh/resolutions/${taskId}`]); } catch {} }
+  try { await runGit(worktree.mainPath, ['worktree', 'remove', '--force', worktree.path]); } catch {}
+  try { await runGit(worktree.mainPath, ['branch', '-D', worktree.taskBranch || worktree.branch || '']); } catch {}
 }
 
 export function defaultWorktreeBase(storageDir: string): string {

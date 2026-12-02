@@ -341,9 +341,55 @@ function windowsDescendants(rootPid: number, rows: unknown): number[] {
   });
 }
 
-export async function collectDescendantsAsync(rootPid: number): Promise<number[]> {
+export async function collectDescendantsAsync(rootPid: number, expectedRootBirthId?: string): Promise<number[]> {
   if (!IS_WINDOWS) return collectDescendants(rootPid);
-  return windowsDescendants(rootPid, await requestWindowsProcessHelper({ operation: 'processTable' }));
+  const rows = await requestWindowsProcessHelper({ operation: 'processTable' }) as any[];
+  if (!Array.isArray(rows) || !rows.length) throw new Error('Windows process table is unavailable.');
+  // A previous owner can crash after its root exits. Keep the exact root start
+  // time from its durable receipt and walk the fresh process table from that
+  // boundary, even when Windows no longer reports a row for the root PID.
+  // CreationDate is occasionally blank in CIM snapshots; retry those exact
+  // PIDs through the native process helper before treating the tree as unknown.
+  const childrenByParent = new Map<number, number[]>();
+  const rowsByPid = new Map<number, any>();
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.ProcessId) || !Number.isSafeInteger(row?.ParentProcessId)) throw new Error('Invalid Windows process table row.');
+    rowsByPid.set(row.ProcessId, row);
+    if (row.ProcessId > 0 && row.ParentProcessId > 0) {
+      const children = childrenByParent.get(row.ParentProcessId);
+      if (children) children.push(row.ProcessId); else childrenByParent.set(row.ParentProcessId, [row.ProcessId]);
+    }
+  }
+  const candidates: number[] = [];
+  const queue = [rootPid]; const seen = new Set<number>(queue);
+  while (queue.length) {
+    const parent = queue.shift()!;
+    for (const child of childrenByParent.get(parent) || []) if (!seen.has(child)) { seen.add(child); candidates.push(child); queue.push(child); }
+  }
+  const missingTimes = candidates.filter((pid) => !/^\d{19}$/.test(String(rowsByPid.get(pid)?.Created || '')));
+  const queried = await getProcessBirthIds([...(expectedRootBirthId ? [] : [rootPid]), ...missingTimes]);
+  const normalizeFileTime = (value: string | undefined): string | undefined => value && /^\d{1,19}$/.test(value) ? value.padStart(19, '0') : undefined;
+  const startTime = (pid: number): string | undefined => {
+    if (pid === rootPid && expectedRootBirthId) return normalizeFileTime(expectedRootBirthId);
+    const value = rowsByPid.get(pid)?.Created;
+    return normalizeFileTime(typeof value === 'string' ? value : undefined) || normalizeFileTime(queried.get(pid));
+  };
+  const included: number[] = [];
+  const accepted = new Set<number>([rootPid]);
+  const ordered = [...candidates];
+  for (const pid of ordered) {
+    const row = rowsByPid.get(pid);
+    if (!row || !accepted.has(row.ParentProcessId)) continue;
+    const parentStart = startTime(row.ParentProcessId); const childStart = startTime(pid);
+    if (!childStart && !childrenByParent.has(pid) && probeProcessIdentity(pid) === 'exited') continue;
+    if (!parentStart || !childStart) throw new Error('Windows process tree creation times are unavailable.');
+    // ParentProcessId may name a recycled PID. Reject edges whose child
+    // predates the exact parent identity, while retaining the original root
+    // birth time when its process has already exited.
+    if (childStart < parentStart) continue;
+    accepted.add(pid); included.push(pid);
+  }
+  return included;
 }
 
 /** Follow Windows parent links from one snapshot, stopping at recycled PIDs. */
@@ -436,6 +482,17 @@ export function getProcessBirthId(pid: number): string | undefined {
   }
   try {
     if (IS_WINDOWS) {
+      // Use the kernel creation time directly. Starting a PowerShell process
+      // for each probe can exhaust startup windows during concurrent merges.
+      const helper = path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+      const native = child_process.spawnSync(helper, ['--process-birth', String(pid)],
+        { encoding: 'utf8', windowsHide: true, timeout: 3_000 });
+      if (!native.error && native.status === 2) return undefined;
+      const nativeBirthId = native.status === 0 ? native.stdout.trim() : '';
+      if (/^\d+$/.test(nativeBirthId)) {
+        if (pid === process.pid) cachedCurrentProcessBirthId = nativeBirthId;
+        return nativeBirthId;
+      }
       const output = child_process.execFileSync(
         windowsPowerShell,
         [

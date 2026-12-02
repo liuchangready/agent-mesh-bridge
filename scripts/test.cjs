@@ -173,10 +173,13 @@ if (requestedLayer) {
   console.log(`[Full Suite] Running ${files.length} test suite(s) across all layers; Windows process-ownership suite runs in its own final wave.`);
 }
 
-const configuredConcurrency = Number.parseInt(process.env.MESH_TEST_CONCURRENCY || '4', 10);
+// Windows integration suites already run multiple real Git, Job and agent
+// processes. Keep the default outer concurrency within the startup budgets.
+const defaultConcurrency = process.platform === 'win32' ? 2 : 4;
+const configuredConcurrency = Number.parseInt(process.env.MESH_TEST_CONCURRENCY || String(defaultConcurrency), 10);
 const concurrency = Number.isSafeInteger(configuredConcurrency) && configuredConcurrency > 0
   ? Math.min(configuredConcurrency, 8)
-  : 4;
+  : defaultConcurrency;
 
 async function runBatch(batchFiles, batchConcurrency) {
   if (!batchFiles.length) return;
@@ -195,8 +198,8 @@ async function runBatch(batchFiles, batchConcurrency) {
     await runBatch(files, concurrency);
     return;
   }
-  // Keep these process-ownership suites in a separate wave. On Windows they
-  // can overlap with each other without competing with the regular Git tests.
+  // Keep the process-ownership suites in a separate wave. Each Windows suite
+  // already exercises concurrent processes inside isolated scenarios.
   const ownershipSuites = new Set(['unique-run-launch.test.js']);
   if (process.platform === 'win32') {
     for (const file of mockAgentE2eSuites) ownershipSuites.add(file);
@@ -205,7 +208,8 @@ async function runBatch(batchFiles, batchConcurrency) {
   const ownershipFiles = files.filter((file) => ownershipSuites.has(basename(file)));
   const concurrentFiles = files.filter((file) => !ownershipSuites.has(basename(file)));
   await runBatch(concurrentFiles, concurrency);
-  await runBatch(ownershipFiles, process.platform === 'win32' ? concurrency : 1);
+  const ownershipConcurrency = process.platform === 'win32' && process.env.MESH_TEST_CONCURRENCY ? concurrency : 1;
+  await runBatch(ownershipFiles, ownershipConcurrency);
 })().catch((error) => {
   console.error('[Full Suite] Test runner failed:', error);
   process.exitCode = 1;

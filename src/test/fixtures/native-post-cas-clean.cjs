@@ -7,6 +7,7 @@ const {git,initMultiStashRepo,thread:makeGitThread} = require('../../../out/test
 const {commitTaskChanges,createTaskWorktree,resolveGitRepository} = require('../../../out/bridge/git-worktree.js');
 const {ReworkController} = require('../../../out/bridge/rework-controller.js');
 const {probeProcessIdentity} = require('../../../out/bridge/platform.js');
+const {meshTargetMergeLockPath, resolveGitMergeLockIdentity} = require('../../../out/bridge/mesh-file-lock.js');
 const read = file => JSON.parse(fs.readFileSync(file,'utf8'));
 async function waitFor(check,ms) {
   const deadline = Date.now() + ms;
@@ -17,6 +18,7 @@ async function waitFor(check,ms) {
 const shellQuote = value => "'" + value.replaceAll('\\','/').replaceAll("'", "'\\''") + "'";
 (async () => {
   const fixture = await setupFixture();
+  fixture.enableSplitMergeProtocol();
   const root = fixture.dir;
   const repo = path.join(root,'repo');
   const id = 'thread_round16_worker_exit_clean_checkout';
@@ -55,7 +57,9 @@ const shellQuote = value => "'" + value.replaceAll('\\','/').replaceAll("'", "'\
     rework = new ReworkController(fixture.store,fixture.callbackManager);
     assert.equal((await rework.mergeApproved(id)).status,'blocked');
     assert.ok(await waitFor(()=>fs.existsSync(barrier)&&fs.statSync(barrier).size>=40,70000),'real Git reference transaction reached the post-CAS barrier');
-    const native = read(path.join(root,'merge.lock.native-host.json'));
+    const { commonDir } = resolveGitMergeLockIdentity(repo, target.commonDir, root);
+    const lockPath = meshTargetMergeLockPath(root, commonDir, target.targetRef);
+    const native = read(lockPath + '.native-host.json');
     const bound = fs.readFileSync(native.launchers[0].prefix+'.child-bound','utf8').trim().split(':');
     const pid = Number(bound[0]);
     const birthId = bound[1];

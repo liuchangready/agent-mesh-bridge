@@ -354,7 +354,7 @@
         "agentMeshBridge.concurrency.enabled": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Apply the configured best-effort concurrency limits when enabled. **OFF (default) means unlimited concurrency**, not single-flight. Every new task runs in its own Git worktree and branch, so tasks from the same repository may edit the same files concurrently. One active role and one active round per task remain enforced; local integration is serialized by a mesh-wide lock."
+          "markdownDescription": "Apply the configured best-effort concurrency limits when enabled. **OFF (default) means unlimited concurrency**, not single-flight. Every new task runs in its own Git worktree and branch, so tasks from the same repository may edit the same files concurrently. One active role and one active round per task remain enforced; same-target integration is serialized by a repository/ref lock, while shared checkout and stash landing work is serialized per repository."
         },
         "agentMeshBridge.concurrency.maxConcurrentTasks": {
           "type": "number",

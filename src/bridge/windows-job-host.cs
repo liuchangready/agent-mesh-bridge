@@ -85,13 +85,13 @@ internal static class WindowsJob
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
-    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")]
@@ -266,6 +266,9 @@ internal static class WindowsJob
     private static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--merge-host") return MergeHost();
+        if (args.Length == 5 && args[0] == "--protect-tree") return ProtectTree(args[1], args[2], args[3], args[4]);
+        if (args.Length == 2 && args[0] == "--query-tree") return QueryTree(args[1]);
+        if (args.Length == 2 && args[0] == "--process-birth") return ProcessBirth(args[1]);
         if (args.Length < 5) return 125;
         string prefix = args[0];
         IntPtr owner = IntPtr.Zero;
@@ -419,6 +422,71 @@ internal static class WindowsJob
             if (job != IntPtr.Zero) CloseHandle(job);
             if (owner != IntPtr.Zero) CloseHandle(owner);
         }
+    }
+
+    // Repository scoped locks enroll an already-created root before it is
+    // allowed to spawn. Job membership is inherited by descendants, so the
+    // named Job is the durable tree boundary even if this guardian or Bridge
+    // owner crashes. A later process can reopen it and query ActiveProcesses.
+    private static int ProtectTree(string jobName, string pidText, string birthId, string prefix)
+    {
+        IntPtr job = IntPtr.Zero, processHandle = IntPtr.Zero;
+        try
+        {
+            uint pid = UInt32.Parse(pidText, CultureInfo.InvariantCulture);
+            job = CreateNamedJobObjectW(IntPtr.Zero, jobName);
+            Check(job != IntPtr.Zero, "Create repository process-tree Job");
+            processHandle = OpenProcess(OwnerAccess | ProcessAssignQuota | ProcessTerminate, false, pid);
+            Check(processHandle != IntPtr.Zero, "Open repository protected process");
+            long created, exited, kernel, user;
+            Check(GetProcessTimes(processHandle, out created, out exited, out kernel, out user), "Read protected process identity");
+            if (created.ToString(CultureInfo.InvariantCulture) != birthId)
+                throw new InvalidOperationException("Protected process birth identity changed before Job enrollment.");
+            Check(AssignProcessToJobObject(job, processHandle), "Enroll repository process tree in Job");
+            PublishMarker(prefix, ".bound", pid.ToString(CultureInfo.InvariantCulture) + ":" + birthId + ":" + jobName);
+            while (ActiveProcesses(job) != 0) Thread.Sleep(20);
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine("Bridge repository Job: " + error.Message);
+            return 125;
+        }
+        finally
+        {
+            if (processHandle != IntPtr.Zero) CloseHandle(processHandle);
+            if (job != IntPtr.Zero) CloseHandle(job);
+        }
+    }
+
+    private static int ProcessBirth(string pidText)
+    {
+        uint pid;
+        if (!UInt32.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid == 0) return 125;
+        const uint queryLimitedInformation = 0x1000;
+        IntPtr process = OpenProcess(queryLimitedInformation, false, pid);
+        if (process == IntPtr.Zero)
+            return Marshal.GetLastWin32Error() == 87 ? 2 : 125;
+        try
+        {
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) return 125;
+            Console.WriteLine(created.ToString(CultureInfo.InvariantCulture));
+            return 0;
+        }
+        finally { CloseHandle(process); }
+    }
+
+    // Exit codes: 0 means the exact named boundary has no active processes;
+    // 2 means its durable kernel object is absent (also empty after the bound
+    // receipt has been written); 3 means active; 125 means unknown/error.
+    private static int QueryTree(string jobName)
+    {
+        IntPtr job = OpenJobObjectW(JobAllAccess, false, jobName);
+        if (job == IntPtr.Zero) return Marshal.GetLastWin32Error() == 2 ? 2 : 125;
+        try { return ActiveProcesses(job) == 0 ? 0 : 3; }
+        catch (Exception error) { Console.Error.WriteLine(error.Message); return 125; }
+        finally { CloseHandle(job); }
     }
 
     // A single native process serves all V2 try-lock requests from one Bridge

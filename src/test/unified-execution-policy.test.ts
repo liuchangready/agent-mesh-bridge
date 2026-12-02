@@ -12,7 +12,9 @@ import {
 import { DelegationThread, ExecutionControl } from '../bridge/types';
 import { getProcessBirthId } from '../bridge/platform';
 import { saveBridgePolicy } from '../bridge/bridge-policy';
-import { MeshFileLock } from '../bridge/mesh-file-lock';
+import { MeshFileLock, meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
+import { createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
+import { git, initRepo } from './git-worktree-fixture';
 import { ReworkController } from '../bridge/rework-controller';
 import {
   confirmReviewerBootstrapTask,
@@ -101,12 +103,18 @@ describe('Unified Execution Policy Tests', () => {
     }
   });
 
-  test('v2 scan makes one merge lock attempt in durable waiting order', async (t) => {
+  test('v2 scan admits eligible merge domains in durable waiting order', async (t) => {
     let now = Date.now();
     const fixture = await setupFixture({ useFastLock: true, wallClockNow: () => now });
     try {
+      fixture.enableSplitMergeProtocol();
+      const repo = path.join(fixture.dir, 'repo');
+      initRepo(repo);
       const waiting = (id: string, waitedMs: number) => {
+        git(repo, 'branch', id);
         const task = createThread(id, 'merge');
+        task.worktree = createTaskWorktree(resolveGitRepository(repo, fixture.dir, id), id, fixture.dir);
+        task.workspace = testWorkspace(task.worktree.path);
         task.execution!.version = 2;
         task.execution!.queue = { reason: 'merge_lock', enteredAt: new Date(now - waitedMs).toISOString() };
         return task;
@@ -127,12 +135,14 @@ describe('Unified Execution Policy Tests', () => {
       timers.set(delayed.threadId, timer);
 
       const attempted: string[] = [];
-      const lock = (fixture.controller as unknown as { mergeLock: MeshFileLock }).mergeLock;
-      t.mock.method(lock, 'acquire', async () => {
-        const claims = fixture.store.getAllTasks().filter(task => task.execution?.phase === 'merge' && task.execution.run);
-        assert.equal(claims.length, 1);
-        assert.equal(claims[0].status, 'queued', 'merging is published only after lock acquisition');
-        attempted.push(claims[0].threadId);
+      const { commonDir } = resolveGitMergeLockIdentity(repo);
+      t.mock.method(MeshFileLock.prototype, 'acquire', async function (this: MeshFileLock, ...args: Parameters<MeshFileLock['acquire']>) {
+        const identity = args[5]!;
+        const claim = fixture.store.getTask(identity.threadId)!;
+        assert.equal(this.lockPath, meshTargetMergeLockPath(fixture.dir, commonDir, claim.worktree!.deliveryTarget!.ref));
+        assert.equal(claim.execution?.run?.id, identity.runId);
+        assert.equal(claim.status, 'queued', 'merging is published only after lock acquisition');
+        attempted.push(claim.threadId);
         return undefined;
       });
 
@@ -142,17 +152,18 @@ describe('Unified Execution Policy Tests', () => {
       await Promise.all([fixture.controller.scanAndDrain(), fixture.controller.scanAndDrain()]);
       now += 60_000;
       await fixture.controller.scanAndDrain();
-      assert.deepEqual(attempted, [first.threadId, first.threadId]);
+      const waitingOrder = [first.threadId, newer.threadId, first.threadId, newer.threadId];
+      assert.deepEqual(attempted, waitingOrder);
       const held = fixture.store.getTask(first.threadId)!;
       assert.equal(held.execution!.queue?.enteredAt, first.execution!.queue?.enteredAt);
       assert.equal(held.execution!.attempt, first.execution!.attempt);
-      assert.equal(fixture.store.getTask(newer.threadId)?.execution?.revision, newer.execution!.revision);
+      assert.equal(fixture.store.getTask(newer.threadId)?.execution?.queue?.enteredAt, newer.execution?.queue?.enteredAt);
       await fixture.store.transitionExecution(held.threadId, held.execution!.revision, task => {
         task.execution!.run = { id: 'merge-handshake', step: 'starting', state: 'starting',
           startedAt: new Date(now).toISOString(), owner: { pid: process.pid, birthId: getProcessBirthId(process.pid)! } };
       });
       await fixture.controller.scanAndDrain();
-      assert.deepEqual(attempted, [first.threadId, first.threadId], 'a live merge handshake keeps peers from contending');
+      assert.deepEqual(attempted, [...waitingOrder, newer.threadId], 'a live merge handshake leaves an independent ref eligible');
     } finally {
       await fixture.cleanup();
     }

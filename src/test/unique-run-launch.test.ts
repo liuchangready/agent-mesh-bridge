@@ -15,6 +15,9 @@ import { TaskRoleLock } from '../bridge/task-role-lock';
 import { NativeSessionLock } from '../bridge/native-session-lock';
 import { nativeSessionNamespace, SessionOwnershipStore } from '../bridge/session-ownership';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
+import { createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
+import { initRepo } from './git-worktree-fixture';
+import { seedTestMergeLockProtocol } from './merge-lock-fixture';
 import { WindowsTaskLock } from '../bridge/windows-process-helper';
 import {
   DelegationThread,
@@ -1579,15 +1582,24 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
     }
   });
 
-  test('V2 leaves stale Bridge session leases untouched and retains runs when merge release is unconfirmed', async () => {
+  test('V2 leaves stale Bridge session leases untouched and retains runs when merge release is unconfirmed', async (t) => {
     const runReleaseFailure = async (kind: 'session' | 'merge') => {
       const storageDir = createTempDir(`release-unconfirmed-${kind}`);
       const threadId = `thread_release_unconfirmed_${kind}`;
       const store = new TaskStore(storageDir);
       let controller: ExecutionController | undefined;
+      const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
       try {
         const thread = createV2Thread(threadId, storageDir, kind === 'merge' ? 'merge' : 'develop');
-        if (kind === 'merge') thread.queuePhase = 'merge';
+        if (kind === 'merge') {
+          const repo = path.join(storageDir, 'repo');
+          initRepo(repo);
+          thread.worktree = createTaskWorktree(resolveGitRepository(repo, storageDir), threadId, storageDir);
+          thread.workspace = testWorkspace(thread.worktree.path);
+          thread.queuePhase = 'merge';
+          seedTestMergeLockProtocol(storageDir);
+          process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+        }
         store.upsertTask(thread);
 
         const registry = new TaskExecutionRegistry(path.join(storageDir, 'registry'));
@@ -1620,23 +1632,23 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
         };
         const fakeMergeLock = {
           acquire: async () => () => { releaseRequested = true; },
-          getNativeJobLease: () => undefined,
           getActiveHelperEvidence: () => ({ pid: process.pid, birthId: getProcessBirthId(process.pid), channelPath: path.join(storageDir, 'fake-helper-channel') }),
-          attachChildPid: async () => undefined,
-          dispose: () => undefined,
           releaseAndConfirm: async (release: (() => void) | undefined) => {
             releaseAttempted = true;
             release?.();
             return false;
           },
-        } satisfies Pick<MeshFileLock, 'acquire' | 'getNativeJobLease' | 'getActiveHelperEvidence' |
-          'attachChildPid' | 'dispose' | 'releaseAndConfirm'>;
-        const mergeCoordinator: any = { getLock: () => fakeMergeLock };
+        } satisfies Pick<MeshFileLock, 'acquire' | 'getActiveHelperEvidence' | 'releaseAndConfirm'>;
+        if (kind === 'merge') {
+          t.mock.method(MeshFileLock.prototype, 'acquire', fakeMergeLock.acquire);
+          t.mock.method(MeshFileLock.prototype, 'getActiveHelperEvidence', fakeMergeLock.getActiveHelperEvidence);
+          t.mock.method(MeshFileLock.prototype, 'releaseAndConfirm', fakeMergeLock.releaseAndConfirm);
+        }
         controller = new ExecutionController(
           store,
           runner,
           {} as any,
-          kind === 'merge' ? mergeCoordinator : undefined,
+          undefined,
           registry,
           { storageDir, standingScanIntervalMs: 0 },
         );
@@ -1679,6 +1691,8 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
         assert.strictEqual(releaseRequested, true);
         assert.ok(registry.getOwner(threadId), 'execution registration remains until release is confirmed');
       } finally {
+        if (previousMergeProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+        else process.env.MESH_MERGE_LOCK_PROTOCOL = previousMergeProtocol;
         controller?.dispose();
         store.dispose();
         cleanTempDir(storageDir);

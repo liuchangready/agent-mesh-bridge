@@ -8,6 +8,7 @@ import { MergeCoordinator } from '../bridge/merge-coordinator';
 import { commitTaskChanges, createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
 import { git, initMultiStashRepo, thread as createGitThread } from './git-worktree-fixture';
 import { createThread, setupFixture } from './unified-execution-fixture';
+import { meshTargetMergeLockPath } from '../bridge/mesh-file-lock';
 
 async function waitForTask(
   fixture: Awaited<ReturnType<typeof setupFixture>>,
@@ -29,6 +30,7 @@ async function waitForTask(
 describe('Native merge pause recovery', () => {
   test('V2 stash metadata barrier preserves pause intent and resumes the same worktree', { skip: process.platform !== 'win32' }, async () => {
       const fixture = await setupFixture();
+      fixture.enableSplitMergeProtocol();
       const threadId = 'thread_v2_stash_barrier_pause';
       let rework: ReworkController | undefined;
       try {
@@ -61,7 +63,8 @@ describe('Native merge pause recovery', () => {
         await waitForTask(fixture, threadId, () => fs.existsSync(barrier), 150_000,
           () => { try { return JSON.parse(fs.readFileSync(hookFile, 'utf8')); } catch { return {}; } });
 
-        const nativeState = JSON.parse(fs.readFileSync(path.join(fixture.dir, 'merge.lock.native-host.json'), 'utf8'));
+        const targetLockPath = meshTargetMergeLockPath(fixture.dir, worktree.commonDir!, worktree.deliveryTarget!.ref);
+        const nativeState = JSON.parse(fs.readFileSync(`${targetLockPath}.native-host.json`, 'utf8'));
         const receipt = JSON.parse(fs.readFileSync(nativeState.receiptPath, 'utf8'));
         const workerLine = receipt.launchers?.map((item: any) => {
           try { return { item, binding: fs.readFileSync(`${item.prefix}.child-bound`, 'utf8').trim().split(':') }; } catch { return undefined; }

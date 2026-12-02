@@ -89,7 +89,7 @@ test('resident Bridge takes over after submitter exits and delivers three rounds
 });
 
 test('Windows native merge recovery lets an unrelated reviewer hand off rework and queue approval over stdio', {
-  skip: process.platform !== 'win32', timeout: 150_000,
+  skip: process.platform !== 'win32', timeout: 240_000,
 }, async t => {
   const owner = 'thread_unrelated_merge';
   let mergeLock: MeshFileLock;
@@ -136,7 +136,7 @@ test('Windows native merge recovery lets an unrelated reviewer hand off rework a
   fs.unlinkSync(path.join(f.storage, 'executions', owner + '.json'));
 
   const completed = await waitForTask(f.root, f.threadId, task => task.status === 'completed' &&
-    task.worktree?.integration?.phase === 'merged' && !task.execution?.run, 60_000);
+    task.worktree?.integration?.phase === 'merged' && !task.execution?.run, 120_000);
   assert.equal(completed.worktree?.validation?.result, 'passed');
   assert.equal(fs.readFileSync(path.join(f.repo, 'result.txt'), 'utf8'), 'round 2\n');
   f.finish();

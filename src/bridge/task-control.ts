@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { spawn } from 'child_process';
 import { AutonomousRunner } from './autonomous-runner';
 import { CancellationRegistry } from './cancellation-registry';
 import { TaskExecutionRegistry } from './task-execution-registry';
@@ -13,18 +14,20 @@ import { SessionOwnershipStore, nativeSessionNamespace } from './session-ownersh
 import { TaskStore } from './task-store';
 import { removeTaskArtifacts } from './task-summary';
 import { removeTaskDataDir } from './task-data-dir';
-import { removeTaskWorktree } from './git-worktree';
+import { removeTaskWorktreeWithRunner } from './git-worktree';
 import { changedFiles, currentHead } from './git-worktree';
 import { gitOutput } from './git-worktree';
-import { MeshFileLock } from './merge-coordinator';
-import { meshMergeLockPath } from './mesh-file-lock';
+import { MeshFileLock, meshMergeLockPath, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, type NativeMergeRunIdentity } from './mesh-file-lock';
+import { mergeLockProtocolStatus } from './merge-lock-protocol';
 import { ExecutionController } from './execution-controller';
-import { getProcessBirthId } from './platform';
+import { getProcessBirthId, killPidTree } from './platform';
 import { probeProcessIdentity } from './platform';
 import { assessRunLaunchEvidence } from './process-binding';
 import { windowsJobFinished } from './windows-job';
 import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
 import { taskValidationDir } from './round-log';
+import { gitExecutable } from './git-worktree';
+import { resolveNodeCommand } from './deepseek-harness';
 import {
   DelegationRound,
   DelegationThread,
@@ -34,6 +37,7 @@ import {
   isMergePending,
   isMergeReview,
   isIsolatedTaskWorktree,
+  requireDeliveryTarget,
 } from './types';
 
 export interface TaskControlResult {
@@ -46,6 +50,11 @@ export interface TaskControlResult {
    * entry. Absent when the task had no resolvable native session.
    */
   nativeSessions?: NativeSessionCleanupResult;
+}
+
+interface GitCleanupLease {
+  release: () => Promise<boolean>;
+  removeAssets: (resolutions: string[]) => Promise<void>;
 }
 
 /**
@@ -80,6 +89,133 @@ export class TaskControlService {
     this.executionRegistry = new TaskExecutionRegistry(this.storageDir);
     this.sessionCleanup = sessionCleanup || ((thread, options) => cleanupThreadNativeSessions(thread, options));
     this.mergeLock = mergeLock || new MeshFileLock(meshMergeLockPath(this.storageDir));
+  }
+
+  private async runCleanupGit(locks: MeshFileLock[], cwd: string, args: string[]): Promise<string> {
+    const script = `const {spawn}=require('node:child_process');let started=false;process.stdin.once('data',data=>{process.stdin.destroy();if(data[0]!==49)return;started=true;const a=JSON.parse(process.argv[1]);const child=spawn(a.command,a.args,{cwd:a.cwd,windowsHide:true,stdio:['ignore','inherit','inherit']});child.on('error',e=>{console.error(e.message);process.exitCode=1});child.on('close',code=>{process.exitCode=code===0?0:code||1})});`;
+    const node = process.versions.electron ? resolveNodeCommand() : process.execPath;
+    const child = spawn(node, ['-e', script, JSON.stringify({ command: gitExecutable(this.storageDir), args, cwd })], {
+      cwd, env: process.env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdout: Buffer[] = []; const stderr: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => stdout.push(Buffer.from(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => stderr.push(Buffer.from(chunk)));
+    const completed = new Promise<{ code: number | null; error?: Error }>((resolve) => {
+      let error: Error | undefined;
+      child.once('error', (failure) => { error = failure; });
+      child.once('close', (code) => resolve({ code, error }));
+    });
+    try {
+      if (!child.pid) throw new Error('Protected cleanup Git launcher did not receive a PID.');
+      const birthId = getProcessBirthId(child.pid);
+      if (!birthId) throw new Error('Protected cleanup Git launcher identity could not be verified.');
+      for (const lock of locks) await lock.attachChildPid(child.pid, undefined, birthId);
+      child.stdin!.end('1');
+      const result = await completed;
+      if (result.error || result.code !== 0) throw new Error(`Protected Git cleanup failed (${args.join(' ')}): ${String(Buffer.concat(stderr).toString().trim() || result.error?.message || `exit ${result.code}`)}`);
+      return Buffer.concat(stdout).toString().trim();
+    } catch (error) {
+      if (child.pid) child.stdin?.destroy();
+      if (child.pid) killPidTree(child.pid);
+      await Promise.race([completed, new Promise(resolve => setTimeout(resolve, 5_000))]);
+      throw error;
+    }
+  }
+
+  /** Try cleanup admission in target -> repository order. Historical records
+   * without a delivery target never gain a synthesized target lock key. */
+  private async tryGitCleanupLease(thread: DelegationThread, cleanupToken?: string): Promise<GitCleanupLease | undefined> {
+    const worktree = thread.worktree;
+    if (!worktree) return undefined;
+    const repositoryPath = worktree.deliveryTarget?.repositoryPath || worktree.repositoryPath || worktree.mainPath;
+    const protocolStatus = mergeLockProtocolStatus(this.storageDir);
+    if (protocolStatus === 'blocked') throw new Error('Merge lock protocol gate is invalid or this process did not explicitly opt in; Git cleanup is stopped.');
+    const removeAssets = async (resolutions: string[], runGit: (cwd: string, args: string[]) => Promise<string>) => {
+      await this.removeMergeResolutions(thread, resolutions, runGit);
+      await removeTaskWorktreeWithRunner(worktree, runGit);
+    };
+    if (protocolStatus === 'legacy' && process.platform === 'win32') {
+      const ownerBirthId = getProcessBirthId(process.pid);
+      if (!ownerBirthId || !cleanupToken) throw new Error('Protected Git cleanup has no durable tombstone identity.');
+      const identity = { threadId: thread.threadId, cleanupToken, ownerPid: process.pid, ownerBirthId, storageDir: this.storageDir,
+        tombstonePath: path.join(this.storageDir, 'deleted_tasks.log') };
+      const release = await this.mergeLock.acquireWindowsCleanupLock(identity);
+      if (!release) return undefined;
+      if (mergeLockProtocolStatus(this.storageDir) !== 'legacy') {
+        await release();
+        return undefined;
+      }
+      return {
+        release: async () => { try { await release(); return true; } catch { return false; } },
+        removeAssets: (resolutions) => this.mergeLock.runWindowsCleanupChild(identity, process.execPath,
+          [path.join(__dirname, 'windows-git-cleanup-worker.js'), JSON.stringify({ threadId: thread.threadId, storageDir: this.storageDir,
+            artifactDir: thread.artifactDir, worktree, resolutions })],
+          this.storageDir, path.join(this.storageDir, 'merge-cleanup-launchers', thread.threadId)),
+      };
+    }
+    if (protocolStatus === 'legacy') {
+      const release = await this.mergeLock.acquire(undefined, undefined, undefined, true);
+      if (!release) return undefined;
+      // A cutover writer and legacy operation share this mutex. Recheck after
+      // admission so a waiter that lost the race cannot enter under stale mode.
+      if (mergeLockProtocolStatus(this.storageDir) !== 'legacy') {
+        const confirmed = await this.mergeLock.releaseAndConfirm(release);
+        if (!confirmed) throw new Error('Legacy cleanup lost the protocol transition race and its old lock release is unconfirmed.');
+        return undefined;
+      }
+      return { release: async () => this.mergeLock.releaseAndConfirm(release), removeAssets: (resolutions) => removeAssets(resolutions, async (cwd, args) => gitOutput(cwd, args)) };
+    }
+    const identity = resolveGitMergeLockIdentity(repositoryPath, worktree.commonDir, this.storageDir);
+    const locks: Array<{ lock: MeshFileLock; runIdentity?: NativeMergeRunIdentity }> = [];
+    const execution = thread.execution?.version === 2 ? thread.execution : undefined;
+    const run = execution?.run;
+    const runIdentityFor = (domain: NativeMergeRunIdentity['lockDomain']): NativeMergeRunIdentity | undefined => {
+      if (!run || !execution || !worktree.deliveryTarget) return undefined;
+      return { threadId: thread.threadId, runId: run.id, operationId: execution.operationId,
+        generation: execution.generation, deliveryTarget: worktree.deliveryTarget, lockDomain: domain };
+    };
+    if (worktree.deliveryTarget) {
+      const target = requireDeliveryTarget(worktree);
+      locks.push({ lock: new MeshFileLock(meshTargetMergeLockPath(this.storageDir, identity.commonDir, target.ref)),
+        runIdentity: runIdentityFor({ kind: 'target', commonDir: identity.commonDir, ref: target.ref }) });
+    }
+    // Historical records do not have a target lock key, but deletion still
+    // conflicts with any landing in their Git repository. Never infer a ref.
+    const repositoryDomain = { kind: 'repository' as const, commonDir: identity.commonDir };
+    const repositoryLock = new MeshFileLock(meshRepositoryMergeLockPath(this.storageDir, identity.commonDir), repositoryDomain);
+    locks.push({ lock: repositoryLock,
+      runIdentity: runIdentityFor({ kind: 'repository', commonDir: identity.commonDir }) });
+    const releases: Array<{ lock: MeshFileLock; release: () => void }> = [];
+    const releaseAcquired = async (): Promise<boolean> => {
+      let confirmed = true;
+      for (const acquired of releases.splice(0).reverse()) {
+        try { confirmed = (await acquired.lock.releaseAndConfirm(acquired.release)) && confirmed; }
+        catch { confirmed = false; }
+      }
+      return confirmed;
+    };
+    try {
+      for (const entry of locks) {
+        const ownerContext = { threadId: thread.threadId, runId: run?.id || `cleanup:${thread.threadId}`,
+          operationId: execution?.operationId || `cleanup:${thread.threadId}`, generation: execution?.generation || 1,
+          deliveryTarget: worktree.deliveryTarget, purpose: 'cleanup' as const };
+        const release = await entry.lock.acquire(undefined, undefined, undefined, true, false, entry.runIdentity, ownerContext);
+        if (!release) {
+          if (!await releaseAcquired()) throw new Error('Could not confirm release of an earlier Git cleanup lock after admission was busy.');
+          return undefined;
+        }
+        releases.push({ lock: entry.lock, release });
+      }
+    } catch (error) {
+      const released = await releaseAcquired();
+      if (!released) throw new Error(`Git cleanup admission failed and an earlier lock release is unconfirmed; assets remain protected. ${(error as Error).message}`);
+      throw error;
+    }
+    const acquiredLocks = releases.map((entry) => entry.lock);
+    return {
+      release: releaseAcquired,
+      removeAssets: (resolutions) => removeAssets(resolutions, (cwd, args) => this.runCleanupGit(acquiredLocks, cwd, args)),
+    };
   }
 
   /**
@@ -419,41 +555,20 @@ export class TaskControlService {
         }
       }
       if (canCleanAssets && isIsolatedTaskWorktree(latest.worktree)) {
-        const removeGitAssets = () => {
-          this.removeMergeResolutions(latest, [latest.worktree!.mergeResolutionPath,
-            ...(latest.worktree!.supersededMergeResolutionPaths || [])].filter((entry): entry is string => !!entry));
-          removeTaskWorktree(latest.worktree!);
-          if (fs.existsSync(latest.worktree!.path)) throw new Error('The Git worktree could not be removed safely and was retained.');
-        };
-        let acquired = false;
         try {
-          if (process.platform === 'win32') {
-            const ownerBirthId = getProcessBirthId(process.pid);
-            if (!ownerBirthId || !legacyStopCleanupToken) throw new Error('Protected Git cleanup has no durable tombstone identity.');
-            const identity = { threadId, cleanupToken: legacyStopCleanupToken, ownerPid: process.pid, ownerBirthId, storageDir: this.storageDir,
-              tombstonePath: path.join(this.storageDir, 'deleted_tasks.log') };
-            const release = await this.mergeLock.acquireWindowsCleanupLock(identity);
-            if (release) {
-              try {
-                await this.mergeLock.runWindowsCleanupChild(identity, process.execPath,
-                  [path.join(__dirname, 'windows-git-cleanup-worker.js'), JSON.stringify({ threadId, storageDir: this.storageDir,
-                    artifactDir: latest.artifactDir, worktree: latest.worktree, resolutions: [latest.worktree.mergeResolutionPath,
-                      ...(latest.worktree.supersededMergeResolutionPaths || [])].filter((entry): entry is string => !!entry) })],
-                  this.storageDir, path.join(this.storageDir, 'merge-cleanup-launchers', threadId));
-              } finally { await release(); }
-              acquired = true;
-            }
-          } else {
-            const release = await this.mergeLock.acquire(undefined, undefined, undefined, true);
-            if (release) { acquired = true; try { removeGitAssets(); } finally { release(); } }
+          const gitLease = await this.tryGitCleanupLease(latest, legacyStopCleanupToken);
+          if (!gitLease) throw new Error('The Git cleanup lock domain is busy.');
+          try {
+            const resolutions = [latest.worktree.mergeResolutionPath,
+              ...(latest.worktree.supersededMergeResolutionPaths || [])].filter((entry): entry is string => !!entry);
+            await gitLease.removeAssets(resolutions);
+            if (fs.existsSync(latest.worktree.path)) throw new Error('The Git worktree could not be removed safely and was retained.');
+          } finally {
+            if (!await gitLease.release()) throw new Error('Git cleanup lock release could not be confirmed.');
           }
         } catch (error) {
           canCleanAssets = false;
-          warnings.push(`Protected Git worktree cleanup remains pending: ${(error as Error).message}`);
-        }
-        if (!acquired) {
-          canCleanAssets = false;
-          warnings.push('The global merge lock is busy; Git worktree and branch cleanup was deferred.');
+          warnings.push('Protected Git worktree cleanup remains pending: ' + (error as Error).message);
         }
       }
       if (canCleanAssets) {
@@ -471,11 +586,18 @@ export class TaskControlService {
       } else {
         warnings.push('Task worktree, refs, logs, and task data were retained for safe recovery.');
       }
+      if (!canCleanAssets && !legacyStopCleanupManifest) {
+        const token = `legacy-delete-${threadId}-${Date.now()}`;
+        const manifest = this.cleanupManifest(latest, token, normalizedReason, by, force, true);
+        manifest.stage = 'pending';
+        legacyStopCleanupToken = token;
+        legacyStopCleanupManifest = manifest;
+      }
       const cleanupComplete = canCleanAssets && !!legacyStopCleanupToken;
       const finalManifest = cleanupComplete && legacyStopCleanupManifest
         ? { ...legacyStopCleanupManifest, stage: 'complete', retainResources: false }
-        : legacyStopCleanupManifest;
-      this.appendTombstone(thread, normalizedReason, by, nativeSessions, force,
+        : legacyStopCleanupManifest && { ...legacyStopCleanupManifest, retainResources: true };
+      this.appendTombstone(latest, normalizedReason, by, nativeSessions, force,
         legacyStopCleanupToken, cleanupComplete, finalManifest);
     } catch (error) {
       warnings.push(`Physical cleanup remains pending: ${(error as Error).message}`);
@@ -614,7 +736,7 @@ export class TaskControlService {
     return { entries: [...retained, ...entries], removedCount: cleaned?.removedCount || 0 };
   }
 
-  private removeMergeResolutions(thread: DelegationThread, resolutions: string[]): void {
+  private async removeMergeResolutions(thread: DelegationThread, resolutions: string[], runGit: (cwd: string, args: string[]) => Promise<string>): Promise<void> {
     if (!resolutions.length || !thread.worktree) return;
     const repo = thread.worktree.repositoryPath || thread.worktree.mainPath;
     const normalized = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
@@ -635,7 +757,7 @@ export class TaskControlService {
       }
       const registered = gitOutput(repo, ['worktree', 'list', '--porcelain']).split(/\r?\n/)
         .some((line) => line.startsWith('worktree ') && normalized(line.slice(9)) === normalized(resolved));
-      if (registered) gitOutput(repo, ['worktree', 'remove', '--force', resolved]);
+      if (registered) await runGit(repo, ['worktree', 'remove', '--force', resolved]);
       if (fs.existsSync(resolved)) throw new Error(`Could not remove merge resolution workspace ${resolved}.`);
     }
   }
@@ -997,8 +1119,7 @@ export class TaskControlService {
         const identitiesExited = identities.length > 0 && identities.every((identity: any) => !!identity.birthId && probeProcessIdentity(identity.pid, identity.birthId) === 'exited');
         const jobsFinished = (run.subtrees || []).every((tree: any) => !tree.windowsJob || windowsJobFinished(tree.windowsJob));
         const helperFinished = !run.mergeLockHelper || this.mergeLock.confirmHelperExit({
-          pid: run.mergeLockHelper.pid, birthId: run.mergeLockHelper.birthId, channelPath: run.mergeLockHelper.channelPath,
-          native: run.mergeLockHelper.native,
+          ...run.mergeLockHelper,
         });
         confirmed = launch.safeToClean && identitiesExited && jobsFinished && helperFinished;
       }
@@ -1019,7 +1140,7 @@ export class TaskControlService {
       return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user',
         message: `Task ${threadId} was already deleted. Cleanup paths could not be verified; protected resources were retained.` };
     }
-    let gitRelease: (() => void | Promise<void>) | undefined;
+    let gitLease: GitCleanupLease | undefined;
     const transactionPath = path.join(this.storageDir, 'merge-transactions', `${threadId}.json`);
     let ledgerWrittenProven = false;
     let transactionSnapshot: any;
@@ -1071,35 +1192,22 @@ export class TaskControlService {
       // claim back to pending below so a later attempt can safely retry.
       if (thread.worktree) {
         try {
-          gitRelease = process.platform === 'win32'
-            ? await this.mergeLock.acquireWindowsCleanupLock({ threadId, cleanupToken: manifest.token, ownerPid: process.pid,
-              ownerBirthId: cleanupOwner.birthId, storageDir: this.storageDir, tombstonePath: file })
-            : await this.mergeLock.acquire(undefined, undefined, undefined, true);
+          gitLease = await this.tryGitCleanupLease(thread, manifest.token);
         } catch (error) {
           await this.taskStore.finishTombstoneCleanup(threadId, manifest.token, cleanupOwner, false).catch(() => false);
           cleanupClaimed = false;
           return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user',
-            message: `Task ${threadId} is already deleted. Protected Git cleanup remains retryable because native lock evidence is unresolved: ${(error as Error).message}` };
+            message: `Task ${threadId} is already deleted. Protected Git cleanup remains retryable because lock evidence is unresolved: ${(error as Error).message}` };
         }
-        if (!gitRelease) {
+        if (!gitLease) {
           await this.taskStore.finishTombstoneCleanup(threadId, manifest.token, cleanupOwner, false).catch(() => false);
           cleanupClaimed = false;
           return { threadId, status: 'DELETED', reason: record.reason || 'Deleted by user',
-            message: `Task ${threadId} was already deleted. The global merge lock is busy; Git cleanup remains retryable.` };
+            message: `Task ${threadId} was already deleted. The Git cleanup lock domain is busy; Git cleanup remains retryable.` };
         }
       }
       const resolutions = [...new Set([...(thread.worktree?.supersededMergeResolutionPaths || []), thread.worktree?.mergeResolutionPath].filter((entry): entry is string => !!entry))];
-      if (thread.worktree && process.platform === 'win32') {
-        const identity = { threadId, cleanupToken: manifest.token, ownerPid: process.pid, storageDir: this.storageDir,
-          ownerBirthId: cleanupOwner!.birthId, tombstonePath: file };
-        await this.mergeLock.runWindowsCleanupChild(identity, process.execPath,
-          [path.join(__dirname, 'windows-git-cleanup-worker.js'), JSON.stringify({ threadId, storageDir: this.storageDir,
-            artifactDir: thread.artifactDir, worktree: thread.worktree, resolutions })],
-          this.storageDir, path.join(this.storageDir, 'merge-cleanup-launchers', threadId));
-      } else {
-        this.removeMergeResolutions(thread, resolutions);
-        if (thread.worktree) removeTaskWorktree(thread.worktree);
-      }
+      if (gitLease) await gitLease.removeAssets(resolutions);
       if (thread.worktree && (fs.existsSync(thread.worktree.path) || !this.isSafeDeletionWorktree(thread))) {
         throw new Error('The exact task worktree removal could not be verified.');
       }
@@ -1114,15 +1222,13 @@ export class TaskControlService {
       return { threadId, status: 'DELETED', reason: manifest.reason || 'Deleted by user',
         message: `Task ${threadId} is already deleted. Physical cleanup remains pending: ${(error as Error).message}` };
     } finally {
-      try {
-        await gitRelease?.();
-      } catch (error) {
+      if (gitLease && !await gitLease.release()) {
         if (cleanupClaimed && cleanupOwner) {
           await this.taskStore.finishTombstoneCleanup(threadId, manifest.token, cleanupOwner, false).catch(() => false);
           cleanupClaimed = false;
         }
         return { threadId, status: 'DELETED', reason: manifest.reason || 'Deleted by user',
-          message: `Task ${threadId} is already deleted. Native cleanup release was not confirmed; Git assets remain retryable: ${(error as Error).message}` };
+          message: 'Git cleanup lock release was not confirmed; physical cleanup remains retryable.' };
       }
     }
     let nativeSessions: NativeSessionCleanupResult | undefined;

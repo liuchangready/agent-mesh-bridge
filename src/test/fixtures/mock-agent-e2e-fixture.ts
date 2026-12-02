@@ -3,15 +3,16 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnGitSync } from '../../bridge/git-worktree';
 import type { DelegationThread } from '../../bridge/types';
+import { seedTestMergeLockProtocol } from '../merge-lock-fixture';
 import { MockMcpClient, type MockScenario } from './mock-agent-protocol';
 
 export function git(cwd: string, ...args: string[]): string {
   const executable = process.env.MESH_GIT_PATH || (process.platform === 'win32' ? 'D:/Git/cmd/git.exe' : 'git');
   const env: NodeJS.ProcessEnv = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.resolve(cwd, '..', 'home', '.gitconfig') };
   for (const key of ['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'PATH', 'TEMP', 'TMP']) env[key] = process.env[key];
-  const result = spawnSync(executable, args, { cwd, env, encoding: 'utf8', windowsHide: true });
+  const result = spawnGitSync(executable, cwd, args, env);
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
@@ -81,6 +82,7 @@ export async function fixture(
       { component: 'standalone-mcp', version, packageRoot, path: path.join(packageRoot, 'bin', 'agent-bridge-mcp.cjs'), completeProcessInventory: true, previousProcesses: [] },
     ],
   }));
+  seedTestMergeLockProtocol(storage, version);
   fs.writeFileSync(path.join(root, 'mock-only.json'), JSON.stringify(scenario));
   fs.writeFileSync(path.join(home, '.gitconfig'), '');
   fs.writeFileSync(path.join(storage, 'model-config.json'), JSON.stringify({
@@ -124,6 +126,7 @@ export async function fixture(
     HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'AppData', 'Roaming'),
     LOCALAPPDATA: path.join(home, 'AppData', 'Local'), CODEX_HOME: path.join(home, '.codex'),
     AGENT_MESH_BRIDGE_HOME: storage, MESH_MOCK_ROOT: root, MESH_CALLER_AGENT: 'codex',
+    MESH_MERGE_LOCK_PROTOCOL: 'repo-ref-v1',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig'),
     MESH_GIT_PATH: process.env.MESH_GIT_PATH || (process.platform === 'win32' ? 'D:/Git/cmd/git.exe' : 'git'),
     NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --require ${path.join(packageRoot, 'src/test/fixtures/mock-agent-spawn.cjs')}`.trim(),

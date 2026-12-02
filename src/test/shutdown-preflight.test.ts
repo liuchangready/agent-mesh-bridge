@@ -3,13 +3,15 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createMergeRecoveryCheck, inspectShutdownPreflight, inspectV2RuntimeActivation, loadShutdownPreflightSnapshot, prepareRuntimePreflightSnapshot } from '../bridge/shutdown-preflight';
 import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
 import { getProcessBirthId, probeProcessIdentity, setProcessBirthIdProvider } from '../bridge/platform';
-import { MeshFileLock } from '../bridge/mesh-file-lock';
+import { MeshFileLock, meshRepositoryMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
 import { windowsMeshMutexName } from '../bridge/windows-process-helper';
 import { waitForWindowsMergeHostExit } from '../bridge/windows-merge-host';
+import { enableMergeLockProtocol, isMergeLockProtocolEnabled, mergeLockProtocolStatus, mergeLockProtocolTransitionPath } from '../bridge/merge-lock-protocol';
+import { enableTestMergeLockProtocol } from './merge-lock-fixture';
 
 const mutableFs = require('node:fs') as typeof fs;
 const cliPackageVersion: string = require('../../package.json').version;
@@ -18,6 +20,61 @@ const matchingVersions = [
   { component: 'extension-host', version: '1.2.36', source: 'test inventory' },
   { component: 'standalone-mcp', version: '1.2.36', source: 'test inventory' },
 ];
+
+test('split lock protocol requires explicit enablement and both clear preflight reports', (t) => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-protocol-gate-'));
+  const previous = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  t.after(() => { if (previous === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previous; fs.rmSync(storage, { recursive: true, force: true }); });
+  const components = [{ component: 'extension-host', version: '1.2.37' }, { component: 'standalone-mcp', version: '1.2.37' }];
+  const ready = { ready: true, checkedAt: new Date().toISOString(), blockers: [] as unknown[] };
+  const shutdownReady = { ...ready, expectedVersion: '1.2.37', components };
+  const runtimeReady = { ...ready, inventoryPath: path.join(storage, 'v2-runtime-components.json'), components };
+  assert.throws(() => enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: '1.2.37', components,
+    shutdownPreflight: { ...shutdownReady, ready: false }, runtimeActivation: runtimeReady } as any), /full shutdown preflight/);
+  assert.throws(() => enableMergeLockProtocol({ storageDir: storage, explicitEnable: false, expectedVersion: '1.2.37', components,
+    shutdownPreflight: shutdownReady, runtimeActivation: runtimeReady } as any), /explicit enablement/);
+  assert.throws(() => enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: '1.2.37', components,
+    shutdownPreflight: shutdownReady, runtimeActivation: runtimeReady } as any), /legacy lock release evidence/,
+  'a test or other caller cannot manufacture a usable gate from ready reports alone');
+  enableTestMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: '1.2.37', components,
+    shutdownPreflight: shutdownReady, runtimeActivation: runtimeReady });
+  delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+  assert.equal(mergeLockProtocolStatus(storage), 'blocked', 'a host without explicit opt-in is fenced after cutover');
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  assert.equal(mergeLockProtocolStatus(storage), 'split');
+});
+
+test('runtime split admission rejects legacy gates without a matching cutover release receipt', (t) => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-protocol-release-proof-'));
+  const previous = process.env.MESH_MERGE_LOCK_PROTOCOL;
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  t.after(() => { if (previous === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previous; fs.rmSync(storage, { recursive: true, force: true }); });
+  const components = [
+    { component: 'extension-host', version: '1.2.37' }, { component: 'standalone-mcp', version: '1.2.37' },
+  ];
+  const base: any = {
+    schemaVersion: 1, protocol: 'repo-ref-v1', enabledAt: new Date().toISOString(), expectedVersion: '1.2.37', components,
+    shutdownPreflight: { ready: true, checkedAt: new Date().toISOString(), expectedVersion: '1.2.37', components, blockers: [] },
+    runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'v2-runtime-components.json'), components, blockers: [] },
+    legacyDrain: { ownersHelpersSubtrees: 'drained', transactionsAndStash: 'drained' },
+  };
+  const lockPath = path.join(storage, 'merge.lock'); const ownerToken = '01234567-89ab-4cde-8123-456789abcdef';
+  const validProof = { cutoverId: 'cutover-current', lockPath, ownerToken, helperPid: 12345, helperBirthId: 'exact-birth',
+    channelPath: `${lockPath}.${ownerToken}`, confirmedAt: new Date().toISOString() };
+  const invalidGates = [
+    { ...base }, // Previous release may have written this ready-looking legacy gate.
+    { ...base, cutoverId: 'cutover-current' }, // Missing release receipt.
+    { ...base, cutoverId: 'cutover-current', legacyFenceRelease: { ...validProof, cutoverId: 'other-cutover' } },
+    { ...base, cutoverId: 'cutover-current', legacyFenceRelease: { ...validProof, lockPath: path.join(storage, 'other.lock') } },
+    { ...base, cutoverId: 'cutover-current', legacyFenceRelease: { ...validProof, channelPath: `${lockPath}.different-token` } },
+    { ...base, cutoverId: 'cutover-current', legacyFenceRelease: { ...validProof, helperPid: undefined } },
+  ];
+  for (const gate of invalidGates) {
+    fs.writeFileSync(path.join(storage, 'merge-lock-protocol.json'), JSON.stringify(gate));
+    assert.equal(isMergeLockProtocolEnabled(storage), false, `invalid release receipt was accepted: ${JSON.stringify(gate.legacyFenceRelease)}`);
+    assert.equal(mergeLockProtocolStatus(storage), 'blocked');
+  }
+});
 
 function snapshotTree(root: string): Map<string, string> {
   const result = new Map<string, string>();
@@ -48,6 +105,14 @@ async function stopChild(child: ReturnType<typeof startHeldNode>): Promise<void>
 function runPreflightCli(home: string, version = cliPackageVersion) {
   const entry = path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs');
   return spawnSync(process.execPath, [entry, '--component', `extension-host=${version}`], {
+    encoding: 'utf8', windowsHide: true,
+    env: { ...process.env, USERPROFILE: home, HOME: home },
+  });
+}
+
+function runCutoverPreflightCli(home: string, version = cliPackageVersion) {
+  const entry = path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs');
+  return spawnSync(process.execPath, [entry, '--enable-merge-lock-protocol', '--component', `extension-host=${version}`], {
     encoding: 'utf8', windowsHide: true,
     env: { ...process.env, USERPROFILE: home, HOME: home },
   });
@@ -281,6 +346,24 @@ test('Windows startup admission blocks a real cleanup host crash until exact cle
   assert.equal(fs.existsSync(identity.tombstonePath), false, 'this regression removes the tombstone to isolate native lease blocking');
   assert.equal(JSON.parse(fs.readFileSync(`${lockPath}.native-host.json`, 'utf8')).state, 'active');
   lock.dispose();
+});
+
+test('shutdown preflight discovers scoped repo/ref lock owners and blocks an unconfirmed helper', () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-scoped-merge-preflight-'));
+  try {
+    const lockPath = path.join(storage, 'merge-locks', 'target', 'repo-ref.lock');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    const token = 'scoped-lock-token';
+    const channel = `${lockPath}.${token}`;
+    fs.writeFileSync(`${lockPath}.owner.json`, JSON.stringify({ token, pid: 4242, birthId: 'owner-birth', helperPid: 4343, helperBirthId: 'helper-birth', threadId: 'scoped-task' }));
+    fs.writeFileSync(`${channel}.helper-pid`, '4343');
+    fs.writeFileSync(`${channel}.helper-birth`, 'helper-birth');
+    const snapshot = loadShutdownPreflightSnapshot(storage);
+    const report = inspectShutdownPreflight({ ...snapshot, storageDir: storage, tasks: [], expectedVersion: cliPackageVersion,
+      components: matchingVersions, probe: (pid) => pid === 4343 ? 'alive' : 'exited' });
+    assert.ok(report.blockers.some((item) => item.code === 'MERGE_HELPER_STILL_ALIVE' && item.threadId === 'scoped-task'));
+    assert.ok(snapshot.owners.some((owner) => owner.helperChannelPath === channel));
+  } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
 test('shutdown preflight identifies wait decision, pending wake, live terminal subtree, and unknown process identity', () => {
@@ -695,6 +778,219 @@ test('standalone preflight has a green, read-only CLI path when all required evi
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test('actual cutover CLI rechecks under the legacy lock and records both reports plus the exact component protocol', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-preflight-cutover-cli-'));
+  const storage = path.join(home, '.agent-mesh-bridge');
+  const packageRoot = path.resolve(__dirname, '../..');
+  const version = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')).version;
+  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+  const oldLock = new MeshFileLock(path.join(storage, 'merge.lock'));
+  const release = await oldLock.acquire();
+  assert.ok(release);
+  try {
+    const entry = path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs');
+    const child = require('node:child_process').spawn(process.execPath,
+      [entry, '--enable-merge-lock-protocol', '--component', `extension-host=${version}`], {
+        stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+        env: { ...process.env, USERPROFILE: home, HOME: home },
+      });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !fs.readdirSync(storage).some((name) => /^merge\.lock\.[A-Za-z0-9-]+\.started$/.test(name))) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.readdirSync(storage).some((name) => /^merge\.lock\.[A-Za-z0-9-]+\.started$/.test(name)), 'CLI entered the old lock helper and is serialized behind the held v1 lock');
+    assert.equal(fs.existsSync(path.join(storage, 'merge-lock-protocol.json')), false, 'gate cannot appear from a pre-lock snapshot');
+    assert.equal(await oldLock.releaseAndConfirm(release), true);
+    const exitCode = await new Promise<number>((resolve, reject) => {
+      child.once('error', reject); child.once('close', (code: number | null) => resolve(code ?? -1));
+    });
+    assert.equal(exitCode, 0, stderr || stdout);
+    const gate = JSON.parse(fs.readFileSync(path.join(storage, 'merge-lock-protocol.json'), 'utf8'));
+    assert.equal(gate.shutdownPreflight.ready, true);
+    assert.equal(gate.runtimeActivation.ready, true);
+    assert.ok(gate.shutdownPreflight.checkedAt);
+    assert.ok(gate.runtimeActivation.checkedAt);
+    assert.equal(gate.shutdownPreflight.expectedVersion, version);
+    assert.equal(gate.runtimeActivation.inventoryPath, path.join(storage, 'v2-runtime-components.json'));
+    assert.deepEqual(gate.components, [
+      { component: 'standalone-mcp', version }, { component: 'extension-host', version },
+    ]);
+    assert.equal(gate.shutdownPreflight.components.length, 2);
+    assert.equal(gate.runtimeActivation.components.length, 2);
+    assert.equal(gate.legacyDrain.ownersHelpersSubtrees, 'drained');
+    assert.equal(gate.legacyDrain.transactionsAndStash, 'drained');
+    assert.ok(gate.legacyFenceRelease?.helperPid && gate.legacyFenceRelease?.helperBirthId);
+    assert.equal(fs.existsSync(mergeLockProtocolTransitionPath(storage)), false, 'the blocked transition marker is removed only after a confirmed old-helper release');
+  } finally {
+    if (release) await oldLock.releaseAndConfirm(release).catch(() => false);
+    oldLock.dispose();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function makeCutoverHome(prefix: string) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const storage = path.join(home, '.agent-mesh-bridge');
+  const packageRoot = path.resolve(__dirname, '../..');
+  const version = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')).version;
+  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+  return { home, storage, packageRoot, version, entry: path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs') };
+}
+
+function spawnCutover(home: string, hookFile?: string) {
+  const { spawn } = require('node:child_process') as typeof import('node:child_process');
+  const fixture = path.join(home, '.agent-mesh-bridge');
+  const version = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8')).version;
+  const entry = path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs');
+  const env: NodeJS.ProcessEnv = { ...process.env, USERPROFILE: home, HOME: home };
+  if (hookFile) env.NODE_OPTIONS = `${env.NODE_OPTIONS || ''} --require="${hookFile.replace(/\\/g, '/')}"`.trim();
+  const child = spawn(process.execPath, [entry, '--enable-merge-lock-protocol', '--component', `extension-host=${version}`], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env,
+  });
+  let stdout = ''; let stderr = '';
+  child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+  child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.once('close', (code, signal) => resolve({ code, signal })));
+  return { child, closed, stdout: () => stdout, stderr: () => stderr, storage: fixture };
+}
+
+function writeReleaseConfirmHook(home: string, mode: 'false' | 'interrupt' | 'pause-confirmed'): { hookFile: string; entered: string; proceed: string } {
+  const hookFile = path.join(home, 'release-hook.cjs');
+  const entered = path.join(home, 'release-hook-entered');
+  const proceed = path.join(home, 'release-hook-proceed');
+  const lockModule = path.resolve(__dirname, '../bridge/mesh-file-lock.js');
+  const script = `const fs=require('node:fs');const{MeshFileLock}=require(${JSON.stringify(lockModule)});const original=MeshFileLock.prototype.releaseAndConfirm;` +
+    `MeshFileLock.prototype.releaseAndConfirm=async function(release,timeout){if(!this.lockPath.endsWith('merge.lock'))return original.call(this,release,timeout);` +
+    (mode === 'false'
+      ? `const evidence=this.getActiveHelperEvidence();release();const probe=require(${JSON.stringify(path.resolve(__dirname, '../bridge/platform.js'))}).probeProcessIdentity;const deadline=Date.now()+10000;while(evidence&&probe(evidence.pid,evidence.birthId)==='alive'&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));if(!evidence||probe(evidence.pid,evidence.birthId)!=='exited')throw Error('test helper did not exit exactly');fs.writeFileSync(evidence.channelPath+'.helper-pid',String(evidence.pid));fs.writeFileSync(evidence.channelPath+'.helper-birth',String(evidence.birthId));const prefix=require('node:path').basename(evidence.channelPath)+'.';for(const name of fs.readdirSync(require('node:path').dirname(evidence.channelPath))){if(name.startsWith(prefix)&&name!==prefix+'helper-pid'&&name!==prefix+'helper-birth')fs.unlinkSync(require('node:path').join(require('node:path').dirname(evidence.channelPath),name));}fs.writeFileSync(${JSON.stringify(entered)},JSON.stringify(evidence));return false;`
+      : mode === 'interrupt'
+        ? `fs.writeFileSync(${JSON.stringify(entered)},'before-release');await new Promise(()=>{});`
+        : `const result=await original.call(this,release,timeout);fs.writeFileSync(${JSON.stringify(entered)},'confirmed');while(!fs.existsSync(${JSON.stringify(proceed)}))await new Promise(r=>setTimeout(r,10));return result;`) +
+    `};`;
+  fs.writeFileSync(hookFile, script);
+  return { hookFile, entered, proceed };
+}
+
+async function waitForFile(file: string, child?: ReturnType<typeof import('node:child_process').spawn>, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(file) && Date.now() < deadline && (!child || child.exitCode === null && child.signalCode === null)) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(fs.existsSync(file), true, `timed out waiting for ${file}${child ? `; child exit=${child.exitCode}/${child.signalCode}` : ''}`);
+}
+
+test('cutover CLI release acknowledgement loss leaves a blocked transition and can recover after exact helper exit', async (t) => {
+  const { home, storage } = makeCutoverHome('bridge-cutover-release-loss-');
+  const hook = writeReleaseConfirmHook(home, 'false');
+  const first = spawnCutover(home, hook.hookFile);
+  t.after(() => { fs.rmSync(home, { recursive: true, force: true }); });
+  const firstExit = await first.closed;
+  assert.equal(firstExit.code, 2, first.stderr() || first.stdout());
+  assert.match(first.stderr(), /blocked transition record was preserved/);
+  assert.equal(fs.existsSync(path.join(storage, 'merge-lock-protocol.json')), false);
+  const transition = JSON.parse(fs.readFileSync(mergeLockProtocolTransitionPath(storage), 'utf8'));
+  assert.equal(transition.phase, 'fence_held');
+  const firstHelper = transition.legacyFenceHelpers[0];
+  assert.ok(firstHelper.pid && firstHelper.birthId && firstHelper.channelPath);
+  assert.equal(mergeLockProtocolStatus(storage), 'blocked');
+  process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+  assert.equal(isMergeLockProtocolEnabled(storage), false, 'an opt-in process cannot treat a pending cutover as enabled');
+  delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+
+  const recovery = spawnCutover(home);
+  const recoveryExit = await recovery.closed;
+  assert.equal(recoveryExit.code, 0, recovery.stderr() || recovery.stdout());
+  const gate = JSON.parse(fs.readFileSync(path.join(storage, 'merge-lock-protocol.json'), 'utf8'));
+  assert.equal(gate.cutoverId, transition.cutoverId);
+  assert.ok(gate.legacyFenceRelease.confirmedAt);
+  assert.equal(fs.existsSync(mergeLockProtocolTransitionPath(storage)), false);
+});
+
+test('two consecutive lost release acknowledgements retain both exact helper proofs and the third CLI recovers', async (t) => {
+  const { home, storage } = makeCutoverHome('bridge-cutover-two-release-losses-');
+  const hook = writeReleaseConfirmHook(home, 'false');
+  t.after(() => { fs.rmSync(home, { recursive: true, force: true }); });
+  const channels: string[] = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { fs.unlinkSync(hook.entered); } catch {}
+    const cli = spawnCutover(home, hook.hookFile);
+    const exit = await cli.closed;
+    assert.equal(exit.code, 2, cli.stderr() || cli.stdout());
+    const evidence = JSON.parse(fs.readFileSync(hook.entered, 'utf8'));
+    const channelPath = evidence.channelPath;
+    channels.push(channelPath);
+    assert.equal(fs.existsSync(`${channelPath}.helper-pid`), true);
+    assert.equal(fs.existsSync(`${channelPath}.helper-birth`), true);
+    assert.equal(fs.existsSync(`${channelPath}.released`), false, 'fault injection leaves no release acknowledgement');
+    assert.equal(fs.readdirSync(path.dirname(channelPath)).some((name) => name.startsWith(`${path.basename(channelPath)}.child.`)), false);
+    const transition = JSON.parse(fs.readFileSync(mergeLockProtocolTransitionPath(storage), 'utf8'));
+    assert.equal(transition.legacyFenceHelpers.length, attempt + 1, 'each failed process preserves all predecessor helper identities');
+    if (attempt === 1) {
+      assert.equal(fs.existsSync(`${channels[0]}.helper-pid`), false, 'the second recovery removes only the exact exited first helper channel');
+      assert.equal(fs.existsSync(`${channels[0]}.helper-birth`), false);
+      assert.equal(fs.existsSync(`${channels[1]}.helper-pid`), true, 'the current helper channel remains for the next recovery');
+    }
+  }
+  const recovery = spawnCutover(home);
+  const exit = await recovery.closed;
+  assert.equal(exit.code, 0, recovery.stderr() || recovery.stdout());
+  assert.equal(fs.existsSync(mergeLockProtocolTransitionPath(storage)), false);
+  assert.equal(fs.existsSync(path.join(storage, 'merge-lock-protocol.json')), true);
+  for (const channel of channels) {
+    assert.equal(fs.existsSync(`${channel}.helper-pid`), false);
+    assert.equal(fs.existsSync(`${channel}.helper-birth`), false);
+  }
+});
+
+test('interrupted cutover remains fail-closed and a later process recovers it', async (t) => {
+  const { home, storage } = makeCutoverHome('bridge-cutover-interrupted-');
+  const hook = writeReleaseConfirmHook(home, 'interrupt');
+  const first = spawnCutover(home, hook.hookFile);
+  t.after(() => { fs.rmSync(home, { recursive: true, force: true }); });
+  await waitForFile(hook.entered, first.child);
+  const transition = JSON.parse(fs.readFileSync(mergeLockProtocolTransitionPath(storage), 'utf8'));
+  assert.equal(transition.phase, 'fence_held');
+  first.child.kill();
+  await first.closed;
+  assert.equal(fs.existsSync(path.join(storage, 'merge-lock-protocol.json')), false);
+  assert.equal(mergeLockProtocolStatus(storage), 'blocked');
+  const recovery = spawnCutover(home);
+  const recovered = await recovery.closed;
+  assert.equal(recovered.code, 0, recovery.stderr() || recovery.stdout());
+  assert.equal(fs.existsSync(mergeLockProtocolTransitionPath(storage)), false);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(storage, 'merge-lock-protocol.json'), 'utf8')).legacyFenceRelease.confirmedAt);
+});
+
+test('concurrent cutover enablement cannot replace or activate another process transition evidence', async (t) => {
+  const { home, storage } = makeCutoverHome('bridge-cutover-concurrent-');
+  const hook = writeReleaseConfirmHook(home, 'pause-confirmed');
+  const first = spawnCutover(home, hook.hookFile);
+  t.after(() => { fs.writeFileSync(hook.proceed, 'cleanup'); fs.rmSync(home, { recursive: true, force: true }); });
+  await waitForFile(hook.entered, first.child);
+  const transitionPath = mergeLockProtocolTransitionPath(storage);
+  const before = fs.readFileSync(transitionPath, 'utf8');
+  const second = spawnCutover(home);
+  const secondExit = await second.closed;
+  assert.equal(secondExit.code, 2);
+  assert.match(second.stderr(), /already in progress or unresolved/);
+  assert.equal(fs.readFileSync(transitionPath, 'utf8'), before, 'the contender cannot replace first-process cutover evidence');
+  assert.equal(fs.existsSync(path.join(storage, 'merge-lock-protocol.json')), false, 'gate stays unavailable until the original transition completes');
+  fs.writeFileSync(hook.proceed, 'continue');
+  const firstExit = await first.closed;
+  assert.equal(firstExit.code, 0, first.stderr() || first.stdout());
+  assert.equal(fs.existsSync(transitionPath), false);
+  const gate = JSON.parse(fs.readFileSync(path.join(storage, 'merge-lock-protocol.json'), 'utf8'));
+  assert.equal(gate.cutoverId, JSON.parse(before).cutoverId);
+});
+
 function runtimeInventory(packageRoot: string, version: string): any {
   return {
     schemaVersion: 1,
@@ -887,6 +1183,81 @@ test('runtime activation confines a v2 merge validation registration to merge an
     fs.unlinkSync(record);
     assert.equal(pending('other', 'merge'), false, 'ended registration no longer blocks the next merge');
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
+});
+
+test('runtime preflight accepts a confirmed durable repository receipt and blocks an unresolved protected tree', { skip: process.platform !== 'win32' }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-repository-receipt-preflight-'));
+  const storage = path.join(home, '.agent-mesh-bridge');
+  const repo = path.join(home, 'repo');
+  const packageRoot = path.resolve(__dirname, '../..');
+  const version = cliPackageVersion;
+  const git = process.env.MESH_GIT_PATH || 'git';
+  const runGit = (...args: string[]) => {
+    const result = spawnSync(git, args, { cwd: repo, encoding: 'utf8', windowsHide: true });
+    if (result.status !== 0) throw new Error(result.stderr || `git ${args.join(' ')} failed`);
+    return result.stdout.trim();
+  };
+  fs.mkdirSync(repo, { recursive: true });
+  const initialized = spawnSync(git, ['init', '-b', 'main'], { cwd: repo, encoding: 'utf8', windowsHide: true });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  const commonDir = resolveGitMergeLockIdentity(repo, undefined, storage).commonDir;
+  const domain = { kind: 'repository' as const, commonDir };
+  const lockPath = meshRepositoryMergeLockPath(storage, commonDir);
+  const target = { branch: 'main', ref: 'refs/heads/main', repositoryPath: repo, checkoutPath: repo, baseCommit: 'test-base' };
+  const identity = { threadId: 'thread_preflight_repo_receipt', runId: 'run_preflight_repo_receipt', operationId: 'op_preflight_repo_receipt',
+    generation: 1, deliveryTarget: target, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1,
+    deliveryTarget: target, purpose: 'cleanup' as const };
+  const components = [
+    { component: 'extension-host', version, packageRoot, path: path.join(packageRoot, 'out', 'extension.js') },
+    { component: 'standalone-mcp', version, packageRoot, path: path.join(packageRoot, 'bin', 'agent-bridge-mcp.cjs') },
+  ];
+  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+  const lock = new MeshFileLock(lockPath, domain);
+  const release = await lock.acquire(undefined, undefined, undefined, true, false, identity, context);
+  assert.ok(release);
+  assert.equal(await lock.releaseAndConfirm(release), true);
+  assert.equal(probeProcessIdentity(process.pid, getProcessBirthId(process.pid)), 'alive', 'the calling process remains alive after lock release');
+  const successor = new MeshFileLock(lockPath, domain);
+  const successorIdentity = { ...identity, runId: 'run_preflight_repo_receipt_successor', operationId: 'op_preflight_repo_receipt_successor', generation: 2 };
+  const successorRelease = await successor.acquire(undefined, undefined, undefined, true, false, successorIdentity,
+    { ...context, runId: successorIdentity.runId, operationId: successorIdentity.operationId, generation: successorIdentity.generation });
+  assert.ok(successorRelease, 'a new owner may take over after the exact prior tree receipt is confirmed');
+  assert.ok(JSON.parse(fs.readFileSync(`${lockPath}.owner.json`, 'utf8')).predecessorReceipt,
+    'the successor preserves its exact predecessor receipt');
+  assert.equal(await successor.releaseAndConfirm(successorRelease), true);
+  const safeSnapshot = loadShutdownPreflightSnapshot(storage);
+  const safeReport = inspectV2RuntimeActivation({ ...safeSnapshot, storageDir: storage, components });
+  assert.equal(safeReport.ready, true, JSON.stringify({ blockers: safeReport.blockers, owners: safeSnapshot.owners }));
+  assert.equal(safeSnapshot.owners.find((owner: any) => owner.scopedRepositoryReceipt)?.scopedRepositoryReceipt, 'confirmed');
+
+  const heldChild = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  const childBirthId = heldChild.pid ? getProcessBirthId(heldChild.pid) : undefined;
+  const liveLock = new MeshFileLock(lockPath, domain);
+  let liveRelease: (() => void) | undefined;
+  t.after(async () => {
+    if (heldChild.exitCode === null && heldChild.signalCode === null) heldChild.kill();
+    if (liveRelease) await liveLock.releaseAndConfirm(liveRelease, 1_000).catch(() => false);
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  });
+  liveRelease = await liveLock.acquire(undefined, undefined, undefined, true, false,
+    { ...identity, runId: 'run_preflight_repo_live', operationId: 'op_preflight_repo_live', generation: 2 },
+    { ...context, runId: 'run_preflight_repo_live', operationId: 'op_preflight_repo_live', generation: 2 });
+  assert.ok(liveRelease); assert.ok(heldChild.pid && childBirthId);
+  assert.equal(await liveLock.attachChildPid(heldChild.pid, undefined, childBirthId), childBirthId);
+  const liveSnapshot = loadShutdownPreflightSnapshot(storage);
+  const liveReport = inspectV2RuntimeActivation({ ...liveSnapshot, storageDir: storage, components });
+  assert.equal(liveReport.ready, false);
+  assert.ok(liveReport.blockers.some((item) => item.code === 'REPOSITORY_LOCK_DOMAIN_QUARANTINED'), JSON.stringify(liveReport.blockers));
+  assert.equal((liveSnapshot.owners.find((owner: any) => owner.scopedRepositoryReceipt) as any)?.scopedRepositoryReceipt, 'unresolved');
+
+  heldChild.kill();
+  await new Promise<void>((resolve) => heldChild.once('exit', () => resolve()));
+  assert.equal(await liveLock.releaseAndConfirm(liveRelease), true);
+  liveRelease = undefined;
+  assert.equal(runGit('rev-parse', '--git-common-dir') !== '', true);
 });
 
 test('retained v2 deletion artifacts do not block ordinary recovery when run exit is settled', () => {

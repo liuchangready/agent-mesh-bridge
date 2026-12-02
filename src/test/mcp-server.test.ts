@@ -39,7 +39,8 @@ import { ExecutionController } from '../bridge/execution-controller';
 import * as platform from '../bridge/platform';
 import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
 import { registerRunChildV2 } from '../bridge/process-binding';
-import { meshMergeLockPath } from '../bridge/mesh-file-lock';
+import { meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
+import { seedTestMergeLockProtocol } from './merge-lock-fixture';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
 import { roundOutputArchivePath } from '../bridge/round-log';
 import {
@@ -187,6 +188,9 @@ describe('MCPServer Protocol Tests', () => {
     const fixtureBaselineCommit = spawnSync(gitExe, ['commit', '-m', 'declare isolated merge validation'], { cwd: process.cwd(), encoding: 'utf8', windowsHide: true });
     assert.equal(fixtureBaselineCommit.status, 0, fixtureBaselineCommit.stderr);
     const previousReviewSession = process.env.MESH_REVIEW_SESSION_ID;
+    const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
+    seedTestMergeLockProtocol(tempDir);
+    process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
     let bootstrapStage = 'not_started';
     let residentScan: NodeJS.Timeout | undefined;
     let residentScanError: unknown;
@@ -355,20 +359,20 @@ describe('MCPServer Protocol Tests', () => {
       await waitFor(() => developerCalls >= 2, 'next consumption after reviewer exit ACK');
       assert.doesNotMatch(reworkPrompt, /context_compaction|胶囊/);
       await waitFor(() => reviewCalls >= 2, 'second review');
-      await waitFor(() => fs.existsSync(mergeActiveMarker), 'merge helper child to hold the global merge lock', 90_000);
+      await waitFor(() => fs.existsSync(mergeActiveMarker), 'merge helper child to hold the target merge lock', 90_000);
       const mergeRun = taskStore.reloadTask(threadId)?.execution?.run;
       assert.ok(mergeRun?.child?.birthId && mergeRun.mergeLockHelper?.birthId,
         'the validation command starts only after both v2 run binding and merge lock helper acknowledgement');
       recordProcessEvent('merge_helper_active');
-      const competingMergeLock = new MeshFileLock(meshMergeLockPath(tempDir));
-      const mergeTask = taskStore.reloadTask(threadId)!;
-      const mergeIdentity = mergeRun?.mergeLockHelper?.native?.identity;
-      assert.ok(mergeIdentity, 'merge run persists its exact native host identity');
-      const stolenMergeLock = await competingMergeLock.acquire(undefined, undefined, 10_000, true, true, {
-        ...mergeIdentity,
-        deliveryTarget: mergeTask.worktree!.deliveryTarget!,
-      });
-      assert.equal(stolenMergeLock, undefined, 'the global merge lock remains unavailable while the real Git hook child is alive');
+      const worktree = taskStore.reloadTask(threadId)!.worktree!;
+      const target = worktree.deliveryTarget!;
+      const { commonDir } = resolveGitMergeLockIdentity(target.repositoryPath, worktree.commonDir, tempDir);
+      const lockPath = meshTargetMergeLockPath(tempDir, commonDir, target.ref);
+      const mergeIdentity = mergeRun.mergeLockHelper!.native?.identity;
+      if (process.platform === 'win32') assert.ok(mergeIdentity, 'merge run persists its exact native host identity');
+      const competingMergeLock = new MeshFileLock(lockPath);
+      const stolenMergeLock = await competingMergeLock.acquire(undefined, undefined, 10_000, true, Boolean(mergeIdentity), mergeIdentity);
+      assert.equal(stolenMergeLock, undefined, 'the target merge lock remains unavailable while the validation child is alive');
       competingMergeLock.dispose();
       fs.writeFileSync(mergeReleaseMarker, 'release', 'utf8');
       recordProcessEvent('merge_helper_release_requested');
@@ -404,6 +408,8 @@ describe('MCPServer Protocol Tests', () => {
       }
       if (previousReviewSession === undefined) delete process.env.MESH_REVIEW_SESSION_ID;
       else process.env.MESH_REVIEW_SESSION_ID = previousReviewSession;
+      if (previousMergeProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+      else process.env.MESH_MERGE_LOCK_PROTOCOL = previousMergeProtocol;
       await controller.waitForActiveExecutions(5000);
       controller.dispose();
       residentWindow.dispose();

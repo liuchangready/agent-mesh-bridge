@@ -79,6 +79,36 @@ test('dispatch creates a separate task branch from committed target state and ig
   assert.strictEqual(fs.readFileSync(path.join(repository, 'tracked.txt'), 'utf8').replace(/\r\n/g, '\n'), 'uncommitted caller edit\n');
 });
 
+test('dispatch ledger failure retains the registered Git worktree, task branch, and artifact directory', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-dispatch-ledger-failure-'));
+  const repository = path.join(root, 'repo');
+  const storage = path.join(root, 'ledger');
+  initRepo(repository);
+  const store = new TaskStore(storage);
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  const originalUpsert = store.upsertTask.bind(store);
+  store.upsertTask = (() => { throw new Error('injected initial ledger failure'); }) as typeof store.upsertTask;
+  t.after(() => { store.upsertTask = originalUpsert; store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+
+  await assert.rejects(dispatcher.dispatchTask({ targetAgent: 'claude_code', initiatorAgent: 'codex',
+    title: 'retain worktree on ledger error', prompt: 'test durable dispatch failure cleanup', workspaceRoot: repository }), /injected initial ledger failure/);
+  const taskRoot = path.join(storage, 'tasks');
+  const artifactDirs = fs.readdirSync(taskRoot).map((name) => path.join(taskRoot, name));
+  assert.equal(artifactDirs.length, 1, 'failed dispatch leaves one recoverable task directory');
+  const artifactDir = artifactDirs[0];
+  const threadId = path.basename(artifactDir);
+  const worktreePath = path.join(artifactDir, 'worktree');
+  const taskBranch = `mesh/task/${threadId}`;
+  assert.equal(fs.existsSync(artifactDir), true);
+  assert.equal(fs.existsSync(worktreePath), true, 'worktree directory is retained');
+  const registeredWorktrees = git(repository, 'worktree', 'list', '--porcelain').split(/\r?\n/)
+    .filter((line) => line.startsWith('worktree ')).map((line) => path.resolve(line.slice('worktree '.length)).toLowerCase());
+  assert.ok(registeredWorktrees.includes(path.resolve(worktreePath).toLowerCase()),
+    `Git continues to register the retained worktree; registered=${registeredWorktrees.join(', ')}, expected=${worktreePath}`);
+  assert.equal(git(repository, 'show-ref', '--verify', '--quiet', `refs/heads/${taskBranch}`), '', 'task branch ref remains present');
+  assert.deepEqual(store.getAllTasks(), [], 'failed initial write did not create a ledger record');
+});
+
 test('explicit delivery branch is pinned and task worktrees pass it to child tasks', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-target-inherit-'));
   const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
@@ -146,6 +176,53 @@ test('ordinary linked checkouts group with their main workspace without changing
   assert.notEqual(independent2.workspace.id, mainId);
   assert.equal(independent2.workspace.rootPath, fs.realpathSync.native(clone2));
   assert.equal(workspaces.list().length, 3, 'linked checkouts do not create separate workspace records');
+});
+
+test('Windows dispatch rejects case aliases of the exact stored target ref before creating a task worktree', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-windows-ref-case-dispatch-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage);
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+
+  const exact = await dispatcher.dispatchTask({ workspaceRoot: repository, targetAgent: 'claude_code', initiatorAgent: 'codex',
+    title: 'exact ref spelling', prompt: 'run against the exact stored branch', targetBranch: 'feature/caller' });
+  const task = store.getTask(exact.threadId)!;
+  assert.equal(task.worktree?.deliveryTarget?.ref, 'refs/heads/feature/caller');
+  assert.equal(task.worktree?.deliveryTarget?.checkoutPath && path.resolve(task.worktree.deliveryTarget.checkoutPath), path.resolve(repository));
+  await assert.rejects(dispatcher.dispatchTask({ workspaceRoot: repository, targetAgent: 'claude_code', initiatorAgent: 'codex',
+    title: 'case alias ref spelling', prompt: 'must be rejected before locking', targetBranch: 'FEATURE/CALLER' }), /case alias|exact stored spelling/i);
+  assert.deepEqual(store.getAllTasks().map((item) => item.threadId), [exact.threadId]);
+  const taskDirs = fs.readdirSync(path.join(storage, 'tasks'));
+  assert.deepEqual(taskDirs, [exact.threadId], 'the rejected alias leaves no artifact or worktree behind');
+  const refs = git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads').split(/\r?\n/);
+  assert.ok(refs.includes('refs/heads/feature/caller'));
+  assert.deepEqual(refs.filter((ref) => ref.toLowerCase() === 'refs/heads/feature/caller'), ['refs/heads/feature/caller'],
+    'only the one exact physical branch spelling exists; no uppercase alias branch was created');
+});
+
+test('Windows dispatch rejects packed and loose case-equivalent refs before selecting a lock domain', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-windows-packed-loose-ref-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  git(repository, 'pack-refs', '--all');
+  git(repository, 'branch', 'FEATURE/CALLER', 'feature/caller');
+  const refs = git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads').split(/\r?\n/);
+  assert.ok(refs.includes('refs/heads/feature/caller'));
+  assert.ok(refs.includes('refs/heads/FEATURE/CALLER'));
+  const lowercaseSha = git(repository, 'rev-parse', 'refs/heads/feature/caller');
+  const uppercaseSha = git(repository, 'rev-parse', 'refs/heads/FEATURE/CALLER');
+  const store = new TaskStore(storage);
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+
+  await assert.rejects(dispatcher.dispatchTask({ workspaceRoot: repository, targetAgent: 'claude_code', initiatorAgent: 'codex',
+    title: 'packed lower ref', prompt: 'reject the ambiguous loose path', targetBranch: 'feature/caller' }), /ambiguous.*packed\/loose|shared write path/i);
+  await assert.rejects(dispatcher.dispatchTask({ workspaceRoot: repository, targetAgent: 'claude_code', initiatorAgent: 'codex',
+    title: 'loose upper ref', prompt: 'reject the ambiguous loose path', targetBranch: 'FEATURE/CALLER' }), /ambiguous.*packed\/loose|shared write path/i);
+  assert.deepEqual(store.getAllTasks(), [], 'neither spelling can create an independently locked task');
+  assert.equal(fs.existsSync(path.join(storage, 'tasks')), false, 'rejection occurs before task artifact creation');
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/feature/caller'), lowercaseSha);
+  assert.equal(git(repository, 'rev-parse', 'refs/heads/FEATURE/CALLER'), uppercaseSha);
 });
 
 test('detached source requires an explicit existing local delivery branch', (t) => {

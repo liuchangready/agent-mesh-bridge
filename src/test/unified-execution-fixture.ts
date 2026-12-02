@@ -14,6 +14,7 @@ import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
 import { TaskRoleLock } from '../bridge/task-role-lock';
 import { NativeSessionLock } from '../bridge/native-session-lock';
 import { MeshFileLock } from '../bridge/mesh-file-lock';
+import { seedTestMergeLockProtocol } from './merge-lock-fixture';
 import { AgentDetector } from '../bridge/agent-detector';
 import { RateLimitTracker } from '../bridge/rate-limit-tracker';
 import { AutonomousRunner, RunResult } from '../bridge/autonomous-runner';
@@ -221,6 +222,7 @@ export async function setupFixture(options?: SetupFixtureOptions) {
   const sessionLock = new NativeSessionLock(dir);
   const registry = new TaskExecutionRegistry(dir);
   const mergeLock = new MeshFileLock(path.join(dir, 'merge.lock'));
+  const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
 
   const ctrlOptions: ExecutionControllerOptions = {
     storageDir: dir,
@@ -250,6 +252,10 @@ export async function setupFixture(options?: SetupFixtureOptions) {
     registry,
     mergeLock,
     controller,
+    enableSplitMergeProtocol: () => {
+      seedTestMergeLockProtocol(dir);
+      process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
+    },
     addRunnableThread: (thread: DelegationThread) => {
       const ownership = new SessionOwnershipStore(dir);
       for (const role of ['developer', 'reviewer'] as const) {
@@ -271,6 +277,8 @@ export async function setupFixture(options?: SetupFixtureOptions) {
       registry.dispose();
       store.dispose();
       mergeLock.dispose();
+      if (previousMergeProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
+      else process.env.MESH_MERGE_LOCK_PROTOCOL = previousMergeProtocol;
       try {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {}
