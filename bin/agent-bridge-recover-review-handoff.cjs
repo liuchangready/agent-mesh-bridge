@@ -1,0 +1,27 @@
+#!/usr/bin/env node
+const { TaskStore } = require('../out/bridge/task-store');
+const { recoverTimedOutReviewHandoff, resumeParkedPausedRework } = require('../out/bridge/review-handoff-recovery');
+
+async function main() {
+  const args = process.argv.slice(2);
+  const parked = args[0] === '--resume-parked';
+  const [threadId, round, scopeId, parkedScopeId] = parked ? args.slice(1) : args;
+  if (args.length !== (parked ? 5 : 3) || !/^\d+$/.test(round)) {
+    throw new Error('Usage: agent-bridge-recover-review-handoff [--resume-parked] <threadId> <reworkRound> <windowsJobScopeId> [parkedScopeId]');
+  }
+  const store = new TaskStore();
+  try {
+    const task = parked
+      ? await resumeParkedPausedRework(store, threadId, Number(round), scopeId, parkedScopeId)
+      : await recoverTimedOutReviewHandoff(store, threadId, Number(round), scopeId);
+    process.stdout.write(JSON.stringify({ threadId: task.threadId, status: task.status,
+      round: task.execution.round, phase: task.execution.phase, revision: task.execution.revision }) + '\n');
+  } finally {
+    store.dispose();
+  }
+}
+
+main().catch(error => {
+  process.stderr.write(`[agent-bridge-recover-review-handoff] ${error.message}\n`);
+  process.exitCode = 2;
+});
