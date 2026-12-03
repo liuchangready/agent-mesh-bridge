@@ -5,9 +5,93 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
 import { setProcessProbeProvider } from '../bridge/platform';
-import { recoverTimedOutReviewHandoff, resumeParkedPausedRework } from '../bridge/review-handoff-recovery';
+import { recoverConfirmedBootstrapHandoff, recoverTimedOutReviewHandoff, resumeParkedPausedRework } from '../bridge/review-handoff-recovery';
+import { nativeSessionNamespace, SessionOwnershipStore } from '../bridge/session-ownership';
 import { TaskStore } from '../bridge/task-store';
 import { createThread } from './unified-execution-fixture';
+
+test('recovers a confirmed bootstrap after rejected retries without relaunching the reviewer', async t => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-bootstrap-handoff-'));
+  const store = new TaskStore(storage);
+  t.after(() => {
+    setProcessProbeProvider(undefined);
+    store.dispose();
+    fs.rmSync(storage, { force: true, recursive: true });
+  });
+
+  const task = createThread('thread_confirmed_bootstrap', 'review');
+  const control = task.execution!;
+  const reviewerSession = '11111111-2222-4333-8444-555555555555';
+  const namespace = nativeSessionNamespace('codex');
+  const sourceRunId = 'original-bootstrap-run';
+  const scopeId = 'e9c5afad-2fc4-4510-a381-172472a0bc89';
+  task.artifactDir = path.join(storage, 'artifacts');
+  task.worktree = { path: task.workspace!.executionPath, mainPath: storage,
+    deliveryTarget: { branch: 'master', ref: 'refs/heads/master', repositoryPath: storage } };
+  task.workspace!.dispatchAccepted = true;
+  task.receiverSessionCaptured = false;
+  task.reviewerSessionId = task.callerSessionId = reviewerSession;
+  task.nativeSessionAssignments = { reviewer: { namespace, sessionEpoch: 1 } };
+  const binding = new SessionOwnershipStore(storage).claim({
+    agent: 'codex', namespace, sessionId: reviewerSession, threadId: task.threadId, role: 'reviewer', sessionEpoch: 1,
+  });
+  if (!binding.ok) throw new Error(binding.reason);
+
+  const exitedAt = new Date(Date.parse(binding.record.createdAt) + 1).toISOString();
+  const outcome = {
+    code: 'EXECUTION_ERROR',
+    reason: 'V2 native preparation run/operation/generation/role/phase/round/status identity is stale or invalid.',
+    at: new Date(Date.parse(exitedAt) + 1).toISOString(),
+  };
+  task.status = 'failed';
+  task.failure = { ...outcome, stage: 'review', round: 1 };
+  control.lastOutcome = outcome;
+  control.purpose = 'bootstrap';
+  control.generation = 3;
+  store.upsertTask(task);
+  const old = store.reloadTask(task.threadId)!;
+
+  const workerLog = path.join(task.artifactDir, 'worker_log');
+  fs.mkdirSync(workerLog, { recursive: true });
+  const prefix = path.join(workerLog, 'bridge-job-' + scopeId);
+  const bound = { backend: 'windows-job', id: scopeId, scopeId, prefix, threadId: task.threadId, runId: sourceRunId,
+    operationId: control.operationId, generation: 1, launchId: 'bootstrap-launch', pid: 12345, birthId: '789012' };
+  fs.writeFileSync(prefix + '.bound', JSON.stringify(bound));
+  fs.writeFileSync(prefix + '.gate', 'allow');
+  fs.writeFileSync(prefix + '.done', JSON.stringify({ ...bound, gate: 'closed', receiptSource: 'windows-job-helper-v1',
+    activeProcesses: 0, result: 'exited', completedAt: exitedAt, launcherPid: bound.pid, launcherBirthId: bound.birthId }));
+  const recover = (checkOnly = false) => recoverConfirmedBootstrapHandoff(store, task.threadId, scopeId, checkOnly);
+
+  setProcessProbeProvider(() => 'unknown');
+  await assert.rejects(recover(), /has not been confirmed exited/);
+  setProcessProbeProvider((pid, birthId) => pid === bound.pid && birthId === bound.birthId ? 'exited' : 'unknown');
+  const secondScope = path.join(workerLog, 'bridge-job-another.done');
+  fs.writeFileSync(secondScope, '{}');
+  await assert.rejects(recover(), /more than one process scope/);
+  fs.unlinkSync(secondScope);
+  const cancellation = new CancellationRegistry(storage);
+  cancellation.request(task.threadId, 'pause', 'Pause while the handoff is inspected');
+  await assert.rejects(recover(), /pending cancellation/);
+  cancellation.clear(task.threadId);
+  assert.deepEqual(await recover(true), old);
+  assert.deepEqual(store.reloadTask(task.threadId), old);
+
+  const recovered = await recover();
+  assert.equal(recovered.status, 'queued');
+  assert.equal(recovered.queuePhase, 'development');
+  assert.equal(recovered.execution!.phase, 'develop');
+  assert.equal(recovered.execution!.purpose, undefined);
+  assert.equal(recovered.execution!.generation, 3);
+  assert.deepEqual(recovered.execution!.next, { phase: 'develop', round: 1, sourceRunId });
+  assert.equal(recovered.execution!.lastOutcome?.code, 'BOOTSTRAP_HANDOFF_RECOVERED');
+  assert.equal(recovered.execution!.revision, old.execution!.revision + 1);
+  assert.deepEqual(recovered.rounds, old.rounds);
+  assert.deepEqual(recovered.worktree, old.worktree);
+  assert.equal(recovered.reviewerSessionId, old.reviewerSessionId);
+  assert.equal(recovered.receiverSessionId, old.receiverSessionId);
+  assert.equal(recovered.failure, undefined);
+  await assert.rejects(recover(), /no unstarted initial round/);
+});
 
 test('requeues only the unstarted round backed by its original reviewer exit receipt', async (t) => {
   const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-review-handoff-'));

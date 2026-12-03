@@ -4,6 +4,7 @@ import { CancellationRegistry } from './cancellation-registry';
 import { requireV2ExecutionEligibility } from './execution-gate';
 import { probeProcessIdentityAsync } from './platform';
 import { WORKER_LOG_DIRNAME } from './round-log';
+import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
 import type { TaskStore } from './task-store';
 import { appendInterruption, clearTaskFailure, isReviewerBootstrapPending, isUserInterruption, type DelegationThread, type ExecutionControl } from './types';
 import { inspectWindowsProcessScopeEvidence } from './windows-job';
@@ -36,11 +37,15 @@ function readReceipt(file: string) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-function verifyReviewExit(task: DelegationThread, execution: ExecutionControl, scopeId: string, expectedRunId?: string) {
+function reviewerScopeDirectory(task: DelegationThread): string {
   if (!task.artifactDir || !path.isAbsolute(task.artifactDir)) throw new Error('The task has no pinned artifact directory.');
   const directory = path.join(fs.realpathSync(task.artifactDir), WORKER_LOG_DIRNAME);
   if (!fs.lstatSync(directory).isDirectory()) throw new Error('The pinned task log directory is invalid.');
-  const prefix = path.join(directory, `bridge-job-${scopeId}`);
+  return directory;
+}
+
+function verifyReviewExit(task: DelegationThread, execution: ExecutionControl, scopeId: string, expectedRunId?: string) {
+  const prefix = path.join(reviewerScopeDirectory(task), `bridge-job-${scopeId}`);
   const bound = readReceipt(`${prefix}.bound`);
   const exit = readReceipt(`${prefix}.done`);
   const completedAt = Date.parse(exit?.completedAt);
@@ -62,6 +67,101 @@ function verifyReviewExit(task: DelegationThread, execution: ExecutionControl, s
 }
 
 const validScopeId = (id: string): boolean => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+
+function confirmedBootstrapHandoff(task: DelegationThread | undefined) {
+  requireV2ExecutionEligibility(task, 'recover the confirmed reviewer bootstrap');
+  const { execution, failure } = task;
+  const round = task.rounds[0];
+  if (task.reviewFlow !== 'dedicated' || isReviewerBootstrapPending(task) || task.status !== 'failed' ||
+      failure?.stage !== 'review' || failure.code !== 'EXECUTION_ERROR' || failure.round !== 1 ||
+      execution.lastOutcome?.code !== failure.code || execution.lastOutcome.at !== failure.at ||
+      !(failure.reason.startsWith(`Execution revision mismatch for task ${task.threadId}:`) ||
+        failure.reason === 'V2 native preparation run/operation/generation/role/phase/round/status identity is stale or invalid.') ||
+      execution.phase !== 'review' || execution.purpose !== 'bootstrap' || execution.run || execution.next || execution.queue ||
+      execution.round !== 1 || task.currentRound !== 1 || task.workspace?.dispatchAccepted !== true ||
+      !task.worktree?.deliveryTarget || task.worktree.approvedCommit || task.receiverSessionCaptured ||
+      task.reviewBlocked || (task.decision && !task.decision.answer) || isUserInterruption(task.interruption) ||
+      task.rounds.length !== 1 || round.round !== 1 || round.type !== 'initial' ||
+      round.status !== 'running' || round.durationMs !== 0 || round.output || round.error ||
+      round.assessment || round.executorAgent || round.tokenUsage || round.interruption) {
+    throw new Error('The task has no unstarted initial round from a settled, confirmed reviewer bootstrap.');
+  }
+  return { task, execution, failure };
+}
+
+/** Queue the original initial round after confirming its only reviewer launch has exited. */
+export async function recoverConfirmedBootstrapHandoff(
+  store: TaskStore, threadId: string, scopeId: string, checkOnly = false,
+): Promise<DelegationThread> {
+  if (!/^[A-Za-z0-9_-]+$/.test(threadId) || !validScopeId(scopeId)) {
+    throw new Error('A task ID and the original reviewer Windows Job scope ID are required.');
+  }
+  const storageDir = path.dirname(store.getStoragePath());
+  const cancellations = new CancellationRegistry(storageDir);
+  const ownership = new SessionOwnershipStore(storageDir);
+  const original = confirmedBootstrapHandoff(store.reloadTask(threadId));
+  const readProof = ({ task, execution, failure }: ReturnType<typeof confirmedBootstrapHandoff>) => {
+    const directory = reviewerScopeDirectory(task);
+    const boundName = `bridge-job-${scopeId}.bound`;
+    const expectedPrefix = `bridge-job-${scopeId}.`;
+    if (fs.readdirSync(directory).some(name => name.startsWith('bridge-job-') && !name.startsWith(expectedPrefix))) {
+      throw new Error('The task has more than one process scope. Cannot identify its only reviewer launch.');
+    }
+    const bound = readReceipt(path.join(directory, boundName));
+    if (!Number.isSafeInteger(bound.generation) || bound.generation < 1 || bound.generation > execution.generation) {
+      throw new Error('The reviewer scope has an invalid generation for this operation.');
+    }
+    const proof = verifyReviewExit(task, { ...execution, generation: bound.generation }, scopeId);
+    const assignment = task.nativeSessionAssignments?.reviewer;
+    if (!assignment || assignment.namespace !== nativeSessionNamespace(task.initiatorAgent)) {
+      throw new Error('The reviewer has no matching pinned native-session assignment.');
+    }
+    const binding = ownership.verify({
+      agent: task.initiatorAgent, namespace: assignment.namespace, sessionId: task.reviewerSessionId!,
+      threadId, role: 'reviewer', sessionEpoch: assignment.sessionEpoch,
+    });
+    if (!binding.ok) throw new Error(`${binding.code}: ${binding.reason}`);
+    if (!(Date.parse(task.createdAt) <= Date.parse(binding.record.createdAt) &&
+        Date.parse(binding.record.createdAt) <= proof.completedAt && proof.completedAt <= Date.parse(failure.at))) {
+      throw new Error('The reviewer session and exit evidence do not match the order of the bootstrap handoff.');
+    }
+    return { ...proof, generation: bound.generation, binding: binding.record };
+  };
+  const proof = readProof(original);
+  if (cancellations.peek(threadId) ||
+      await probeProcessIdentityAsync(proof.launcher.pid, proof.launcher.birthId) !== 'exited') {
+    throw new Error('There is a pending cancellation or the original reviewer launcher has not been confirmed exited.');
+  }
+  const revalidate = (fresh: DelegationThread | undefined) => {
+    const current = confirmedBootstrapHandoff(fresh);
+    if (current.execution.revision !== original.execution.revision ||
+        current.execution.operationId !== original.execution.operationId ||
+        current.execution.generation !== original.execution.generation ||
+        cancellations.peek(threadId) || JSON.stringify(readProof(current)) !== JSON.stringify(proof)) {
+      throw new Error('The bootstrap handoff, cancellation or reviewer exit evidence changed during recovery.');
+    }
+    return current;
+  };
+  if (checkOnly) return revalidate(store.reloadTask(threadId)).task;
+
+  return store.transitionExecution(threadId, original.execution.revision, fresh => {
+    const { execution } = revalidate(fresh);
+    clearTaskFailure(fresh);
+    fresh.status = 'queued';
+    fresh.queuePhase = 'development';
+    fresh.summary.lastOutputSnippet = 'Reviewer bootstrap already confirmed. Queued the original developer round.';
+    execution.phase = 'develop';
+    execution.purpose = undefined;
+    execution.next = { phase: 'develop', round: 1, sourceRunId: proof.runId };
+    execution.attempt = 0;
+    execution.autoRetriesUsed = 0;
+    execution.budget.spentActiveMs = 0;
+    execution.lastOutcome = {
+      code: 'BOOTSTRAP_HANDOFF_RECOVERED', reason: 'Confirmed reviewer exit and queued the original developer round.',
+      at: new Date().toISOString(), evidencePath: proof.receiptPath,
+    };
+  });
+}
 
 /** Finish an already accepted review-to-rework transition without creating a round or a run. */
 export async function recoverTimedOutReviewHandoff(store: TaskStore, threadId: string, round: number, scopeId: string): Promise<DelegationThread> {
