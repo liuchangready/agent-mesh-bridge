@@ -37,6 +37,8 @@
 
 ## 3. 总体架构
 
+计划编排是建立在现有任务管理之上的独立业务层。计划面板和 MCP 的 `plan_*` 工具共用计划查询及意图接口。常驻宿主通过现有 MCP 任务工具背后的应用用例执行计划动作。完整层间接口见 [架构设计 §2.9](../DESIGN.md#29-目标分层与接口草案)。
+
 ```mermaid
 flowchart TB
   subgraph WS["Workspace（只读输入）"]
@@ -47,23 +49,26 @@ flowchart TB
     SCH["PlanScheduler<br/>唯一写入方：节点派生、事件、意图执行、对账"]
     PMS["PlanPmService<br/>PM turn 单飞队列、会话、turn token"]
     UI["Plan 面板 / 任务树分组"]
-    DSP["AsyncDispatcher（既有）"]
-    CTL["TaskControl / ExecutionController（既有）"]
   end
   subgraph Store["~/.agent-mesh-bridge"]
-    PST[("plans/&lt;planId&gt;/plan.json<br/>events.jsonl / intents/ / chat.jsonl")]
+    PST[("计划记录、意图与事件")]
     TST[("任务账本（既有）")]
   end
-  subgraph PMP["PM CLI 进程"]
-    MCP["MCP server（Plan PM 模式）<br/>plan_* 工具：校验 + 写意图"]
-  end
-  F --> IMP --> PST
-  TST -- changed / 文件监听 --> SCH
+  PM["Plan PM CLI"]
+  MCP["MCP server<br/>普通任务工具与 Plan PM 工具"]
+  PLAN["计划查询与意图接口"]
+  TASK["共用任务应用用例<br/>查询、派发、重试、改派"]
+  F --> IMP --> SCH
   SCH <--> PST
-  SCH -- 唤醒请求 --> PMS -- 拉起/续聊 --> PMP
-  MCP -- 意图（短写锁） --> PST
-  SCH -- 执行意图 --> DSP & CTL --> TST
-  UI <--> SCH
+  SCH -- 唤醒请求 --> PMS -- 拉起/续聊 --> PM
+  PM -->|"plan_*"| MCP
+  MCP -->|"计划工具"| PLAN
+  UI --> PLAN
+  PLAN -->|"读取计划、提交意图"| PST
+  SCH -->|"执行意图、查询任务"| TASK
+  TASK <--> TST
+  TST -.->|"变化提示对账"| SCH
+  MCP -->|"普通任务工具"| TASK
   UI -- 用户消息 --> PMS
 ```
 
@@ -468,27 +473,26 @@ turnToken: <token>   ← 所有 plan_* 调用必须携带
 
 **测试重点**：块标量缩进与尾随换行、中文与 CRLF、注释在字符串内、空值、重复键（拒绝）。
 
-### D2. 进程边界：MCP 进程不能直接派发
+### D2. 计划意图与常驻执行
 
 v2 下 `AsyncDispatcher.dispatchTask()` 在 MCP 进程中是 submit-only，且要求驻留宿主（`RESIDENT_EXECUTION_REQUIRED`）。派发还涉及 worktree 创建、模型确认弹窗、bootstrap token，这些都更适合在宿主做。
 
-**方案**：MCP 侧 `plan_*` 只做"读计划 → 在计划短写锁内校验 → 写意图文件 → 返回 ACCEPTED/REJECTED"。宿主 PlanScheduler 监听 `intents/` 目录并执行。PlanScheduler 是 `plan.json` 的唯一写入方，MCP 只写 `intents/` 和读取 `plan.json`，避免多写者冲突。
+MCP 侧 `plan_*` 读取计划，在计划短写锁内校验并写入意图，返回 ACCEPTED/REJECTED。宿主 PlanScheduler 监听 `intents/` 目录，通过任务应用用例执行已接受的意图。PlanScheduler 是 `plan.json` 的唯一写入方。普通 MCP 任务工具沿用现有提交路径和权限校验。
 
 **同步校验的竞态**：MCP 校验时看到 `S=2`，执行时可能已变化。执行端以 `plan.revision` 重新校验，失败则意图标记 `rejected_at_execution` 并产生 `intent_failed` 事件。为避免同一 turn 内多次 `plan_dispatch` 超额，MCP 校验时把"已接受未执行的意图"计入活跃数。
 
 ### D3. 派发幂等与崩溃对账
 
-`dispatchTask()` 非幂等：创建 worktree → 写账本 → 写 bootstrap token 是多步副作用。宿主可能在任意步骤崩溃。
+`dispatchTask()` 依次创建 worktree、写账本并写入 bootstrap token。宿主可能在任意步骤崩溃。当前实现中，任务账本写入失败可能保留 worktree、分支和产物目录。见 [派发实现](../src/bridge/async-dispatcher.ts#L237) 和 [持久化失败回归](../src/test/worktree-dispatch.test.ts#L82)。
 
-**方案**：
-
-1. 意图带 `intentId`；节点上记录 `pendingIntentId`，状态 `dispatching`。
-2. 执行时向 `dispatchTask()` 传入 `planRef{planId,nodeId,attemptNo,intentId}`，与任务首次 `upsertTask` 一同落账。
-3. 宿主启动或周期对账：对每个 `dispatching` 节点，扫描账本中 `planRef.intentId` 匹配的任务：
-   - 找到 → 绑定 threadId，节点 `active`，意图 `executed`；
-   - 未找到且意图已开始执行超过 2 分钟 → 视为未创建（`dispatchTask` 在写账本前失败会清理 worktree 与任务目录），意图 `execution_failed`，节点回到 `ready`（不消耗重试），产生 `intent_failed`；
-   - 找到多个（理论不应发生）→ 绑定最早的，其余标记"计划外孤儿"提示用户。
-4. 意图执行使用 `planId:nodeId:attemptNo` 作为幂等键；同键已有任务时直接绑定而不再派发。
+1. 意图带 `intentId`。宿主在计划短写锁内记录 `pendingIntentId` 与 `attemptNo`，状态设为 `dispatching`，释放计划锁后调用任务应用用例。
+2. 任务派发以 `planId:nodeId:attemptNo` 识别同一次创建尝试。任务应用层在创建 worktree 前持久关联该尝试与预分配的 `threadId`，供重复提交和崩溃后检查任务及其产物。任务首次落账时一同写入 `planRef{planId,nodeId,attemptNo,intentId}`。
+3. 宿主启动或周期对账时，计划层通过任务查询接口读取尝试结果。
+   - 找到唯一且匹配的任务 → 绑定该 `threadId`，按真实任务状态推进。账本已创建后的 bootstrap 失败按同一任务的失败流程处理。
+   - 任务应用层确认该尝试未创建任务且副作用已清理或从未开始 → 将意图记为 `execution_failed`，节点回到 `ready`，产生 `intent_failed`。
+   - 尝试仍在执行 → 保持 `dispatching`，后续继续对账。
+   - 出现多条匹配记录、残留资源或其他无法确认的证据 → 保留尝试及证据并标记计划 `needs_attention`。尝试恢复期间暂停该节点的再次派发。
+4. 超时触发重新对账。派发重放、资源清理和可重试结论均使用任务应用层的持久结果，沿用任务与 Git 的恢复准入。
 
 ### D4. 事件来源与可靠投递
 
@@ -560,7 +564,7 @@ DAG 允许并行，但并行节点改同一区域时，后合入者会进入 `wa
 
 `LOCK_AND_QUEUE_SIMPLIFICATION_DESIGN.md` 正在把角色锁/会话租约替换为唯一 v2 run，且尚未切换完成。
 
-**方案**：计划层只依赖：任务账本的读取、`planRef` 字段、`AsyncDispatcher.dispatchTask()`、既有 retry/retarget/retry_merge 控制面入口、计划自己的短写锁（复用任务短写锁的 OS 锁实现，路径 `plans/<planId>/plan.lock`）。不读取、不创建 `roles/`、`NativeSessionLock`、`TaskExecutionRegistry` 中的任务条目。PM turn 需要的 PID 登记与停止，使用独立的 `plans/<planId>/pm-run.json`（pid + birthId），停止复用 `platform.killProcessTree`。这样无论 v1/v2 哪种执行控制在位，计划层都不受影响。
+计划层通过任务应用接口查询任务和使用派发、重试、改派用例。任务应用层根据当前运行准入和账本版本判断任务操作是否合法，向计划层返回任务状态与命令结果。计划拥有自己的短写锁 `plans/<planId>/plan.lock`，复用任务短写锁的 OS 实现。PM 运行身份保存在计划自己的记录中，进程管理复用平台适配能力。任务角色、会话归属、执行登记和 Git 锁域由 Bridge 核心负责。
 
 ### D14. AutonomousRunner 与"非任务"进程
 
@@ -610,9 +614,11 @@ DAG 允许并行，但并行节点改同一区域时，后合入者会进入 `wa
 
 ## 14. 实施阶段
 
+与现有 Bridge 分层改造共用的 3–4 人天工作包、前置依赖与并行排期见 [架构设计 §2.10](../DESIGN.md#210-工作拆分与并行安排)。
+
 | 阶段 | 内容 | 验证 |
 |---|---|---|
-| P1 计划核心 | `plan-yaml.ts` 受限解析器、导入校验、PlanStore（短写锁 + CAS）、节点派生、`planRef` 字段、意图执行与对账 | 单测；mock agent E2E 中以脚本扮演 PM 写意图，跑通 4 节点 DAG |
+| P1 计划核心 | `plan-yaml.ts` 受限解析器、导入校验、PlanStore（短写锁 + CAS）、节点派生、任务查询与派发接口、`planRef` 字段、意图执行与对账 | 单测、派发故障注入，以及 mock agent E2E 中以脚本扮演 PM 写意图跑通 4 节点 DAG |
 | P2 PM 唤醒 | `executeAuxiliary`、PlanPmService 单飞队列、turnToken、PM 模式 MCP 工具、输出契约、退避与阈值 | mock agent 扮演 PM；token 失效、未 ack、超时、重启恢复 |
 | P3 失败处理 | 稳定失败判定、retry/retry_merge/retarget/replace/skip/escalate、预算、blocked 传递 | 故障注入：执行失败、Reviewer 失败、合入验证失败、任务删除 |
 | P4 面板 | 看板、对话、事件流、任务树分组、面板直接操作 | Extension Host 冒烟 |
@@ -623,7 +629,7 @@ DAG 允许并行，但并行节点改同一区域时，后合入者会进入 `wa
 1. 有环、悬空依赖、未知字段、指定 `model`、`agent: default`、同 Agent 同模型自审阅、YAML 锚点/标签的计划文件导入即被拒绝，并给出行号或节点 id。
 2. 下游节点只在全部上游 `completed` 后才可派发，其 worktree 基线包含上游合入提交。
 3. 任意时刻本计划 `dispatching + active` 节点数 ≤ 有效水位；同 `exclusiveGroup` 不并行；PM 重复提交不产生重复任务。
-4. 宿主在派发任意步骤崩溃后重启，节点最终绑定唯一任务或回到 `ready`，不出现无主任务。
+4. 宿主在派发任意步骤崩溃后重启，能够绑定唯一的已创建任务、在确认安全时回到 `ready`，或保留可追踪的待恢复证据。未结算的尝试保持隔离，重放同一意图只绑定同一个任务。
 5. 任务 L0 自动重试期间不唤醒 PM；稳定失败只唤醒一次；`wait_decision`、用户 pause/stop/delete 不触发 PM 拉起。
 6. 重试次数不超过预算；预算耗尽后 PM 只能 skip/escalate。
 7. 过期 turnToken 的调用全部被拒绝；PM 无法调用 `dispatch_task`、`approve_task`、`delete_task`、`submit_*_decision`，无法指定模型。

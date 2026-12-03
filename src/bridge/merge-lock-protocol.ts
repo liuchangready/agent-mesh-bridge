@@ -15,7 +15,7 @@ export interface MergeLockProtocolGate {
   expectedVersion: string;
   components: Array<{ component: string; version: string }>;
   shutdownPreflight: { ready: true; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: []; preservedMergeHandoffs?: PreservedMergeHandoff[]; preservedPausedReworks?: PreservedPausedRework[] };
-  runtimeActivation: { ready: true; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: []; mergeBlockers?: [] };
+  runtimeActivation: { ready: true; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: []; mergeBlockers?: []; scopedMergeBlockers?: [] };
   legacyDrain: { ownersHelpersSubtrees: 'drained'; transactionsAndStash: 'drained' };
 }
 
@@ -29,7 +29,7 @@ export function createMergeLockProtocolGate(input: {
   expectedVersion: string;
   components: Array<{ component: string; version: string }>;
   shutdownPreflight: { ready: boolean; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; preservedMergeHandoffs?: PreservedMergeHandoff[]; preservedPausedReworks?: PreservedPausedRework[] };
-  runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[] };
+  runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[]; scopedMergeBlockers?: unknown[] };
   cutoverId: string;
   legacyFenceRelease: MergeLockProtocolGate['legacyFenceRelease'];
 }): MergeLockProtocolGate {
@@ -70,7 +70,7 @@ export function isMergeLockProtocolEnabled(storageDir: string): boolean {
     const gate = JSON.parse(fs.readFileSync(path.join(storageDir, GATE_FILE), 'utf8')) as MergeLockProtocolGate;
     return gate.schemaVersion === 1 && gate.protocol === MERGE_LOCK_PROTOCOL &&
       !!gate.enabledAt && !!gate.expectedVersion && gate.shutdownPreflight?.ready === true &&
-      gate.runtimeActivation?.ready === true && !gate.runtimeActivation.mergeBlockers?.length &&
+      gate.runtimeActivation?.ready === true && !gate.runtimeActivation.mergeBlockers?.length && !gate.runtimeActivation.scopedMergeBlockers?.length &&
       !!gate.shutdownPreflight?.checkedAt && !!gate.runtimeActivation?.checkedAt &&
       gate.shutdownPreflight.expectedVersion === gate.expectedVersion && Array.isArray(gate.shutdownPreflight.components) &&
       Array.isArray(gate.runtimeActivation.components) && !!gate.runtimeActivation.inventoryPath &&
@@ -104,7 +104,7 @@ export function enableMergeLockProtocol(input: {
   expectedVersion: string;
   components: Array<{ component: string; version: string }>;
   shutdownPreflight: { ready: boolean; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: unknown[] };
-  runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[] };
+  runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[]; scopedMergeBlockers?: unknown[] };
   cutoverId: string;
   legacyFenceRelease: MergeLockProtocolGate['legacyFenceRelease'];
 }): MergeLockProtocolGate {
@@ -123,13 +123,14 @@ function validateEnableInput(input: {
   expectedVersion: string;
   components: Array<{ component: string; version: string }>;
   shutdownPreflight: { ready: boolean; checkedAt: string; expectedVersion: string; components: Array<{ component: string; version: string }>; blockers: unknown[] };
-  runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[] };
+  runtimeActivation: { ready: boolean; checkedAt: string; inventoryPath: string; components: Array<{ component: string; version: string }>; blockers: unknown[]; mergeBlockers?: unknown[]; scopedMergeBlockers?: unknown[] };
   cutoverId: string;
   legacyFenceRelease: MergeLockProtocolGate['legacyFenceRelease'];
 }): void {
   if (!input.explicitEnable) throw new Error('Merge lock protocol requires explicit enablement.');
   if (!input.shutdownPreflight.ready || input.shutdownPreflight.blockers.length ||
-      !input.runtimeActivation.ready || input.runtimeActivation.blockers.length || input.runtimeActivation.mergeBlockers?.length) {
+      !input.runtimeActivation.ready || input.runtimeActivation.blockers.length || input.runtimeActivation.mergeBlockers?.length ||
+      input.runtimeActivation.scopedMergeBlockers?.length) {
     throw new Error('Merge lock protocol cannot be enabled until full shutdown preflight and runtime component verification are clear.');
   }
   if (!input.expectedVersion || input.components.length < 2 || input.components.some((item) => !item.component || item.version !== input.expectedVersion) ||

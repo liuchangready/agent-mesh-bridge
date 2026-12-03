@@ -101,6 +101,10 @@ function runtimeMergeReady(report) {
   return report.ready && report.mergeBlockers.length === 0;
 }
 
+function runtimeCutoverReady(report) {
+  return runtimeMergeReady(report) && report.scopedMergeBlockers.length === 0;
+}
+
 async function main() {
   if (startupAdmission) {
     const snapshot = loadShutdownPreflightSnapshot(storageDir);
@@ -169,7 +173,7 @@ async function main() {
       if (!token) throw new Error('Could not identify this process\'s exact merge.lock owner while publishing cutover evidence.');
       snapshot = excludeActivationLock(snapshot, token, priorTransition);
       ({ report, runtimeActivation } = inspect(snapshot, components));
-      if (!report.ready || !runtimeMergeReady(runtimeActivation)) {
+      if (!report.ready || !runtimeCutoverReady(runtimeActivation)) {
         process.stdout.write(`${JSON.stringify({ storageDir, taskCount: snapshot.tasks.length, processOwnerRecords: snapshot.owners.length,
           ...report, runtimeActivation, protocolGate: null }, null, 2)}\n`);
         process.exitCode = 2;
@@ -235,7 +239,7 @@ async function main() {
 
   process.stdout.write(`${JSON.stringify({ storageDir, taskCount: snapshot.tasks.length, processOwnerRecords: snapshot.owners.length,
     ...report, ...(enableMergeLocks ? { runtimeActivation, protocolGate: protocolGate ? { protocol: protocolGate.protocol, enabledAt: protocolGate.enabledAt } : null } : {}) }, null, 2)}\n`);
-  process.exitCode = report.ready && (!enableMergeLocks || runtimeMergeReady(runtimeActivation) && !!protocolGate) ? 0 : 2;
+  process.exitCode = report.ready && (!enableMergeLocks || runtimeCutoverReady(runtimeActivation) && !!protocolGate) ? 0 : 2;
 }
 
 main().catch((error) => {

@@ -7,7 +7,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createMergeRecoveryCheck, inspectShutdownPreflight, inspectV2RuntimeActivation, loadShutdownPreflightSnapshot, prepareRuntimePreflightSnapshot } from '../bridge/shutdown-preflight';
 import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
 import { getProcessBirthId, probeProcessIdentity, setProcessBirthIdProvider } from '../bridge/platform';
-import { MeshFileLock, meshRepositoryMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
+import { MeshFileLock, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
 import { windowsMeshMutexName } from '../bridge/windows-process-helper';
 import { waitForWindowsMergeHostExit } from '../bridge/windows-merge-host';
 import { enableMergeLockProtocol, isMergeLockProtocolEnabled, mergeLockProtocolStatus, mergeLockProtocolTransitionPath } from '../bridge/merge-lock-protocol';
@@ -38,6 +38,8 @@ test('split lock protocol requires explicit enablement and both clear preflight 
     shutdownPreflight: { ...shutdownReady, ready: false }, runtimeActivation: runtimeReady } as any), /full shutdown preflight/);
   assert.throws(() => enableMergeLockProtocol({ storageDir: storage, explicitEnable: false, expectedVersion: '1.2.37', components,
     shutdownPreflight: shutdownReady, runtimeActivation: runtimeReady } as any), /explicit enablement/);
+  assert.throws(() => enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: '1.2.37', components,
+    shutdownPreflight: shutdownReady, runtimeActivation: { ...runtimeReady, scopedMergeBlockers: [{ code: 'REPOSITORY_LOCK_DOMAIN_QUARANTINED' }] } } as any), /full shutdown.*runtime/);
   assert.throws(() => enableMergeLockProtocol({ storageDir: storage, explicitEnable: true, expectedVersion: '1.2.37', components,
     shutdownPreflight: shutdownReady, runtimeActivation: runtimeReady } as any), /legacy lock release evidence/,
   'a test or other caller cannot manufacture a usable gate from ready reports alone');
@@ -1341,7 +1343,7 @@ test('runtime activation confines a v2 merge validation registration to merge an
   } finally { fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
-test('runtime preflight accepts a confirmed durable repository receipt and blocks an unresolved protected tree', { skip: process.platform !== 'win32' }, async (t) => {
+test('runtime startup reports an unresolved repository tree without blocking unrelated work, while cutover stays blocked', { skip: process.platform !== 'win32' }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-repository-receipt-preflight-'));
   const storage = path.join(home, '.agent-mesh-bridge');
   const repo = path.join(home, 'repo');
@@ -1387,6 +1389,7 @@ test('runtime preflight accepts a confirmed durable repository receipt and block
   const safeSnapshot = loadShutdownPreflightSnapshot(storage);
   const safeReport = inspectV2RuntimeActivation({ ...safeSnapshot, storageDir: storage, components });
   assert.equal(safeReport.ready, true, JSON.stringify({ blockers: safeReport.blockers, owners: safeSnapshot.owners }));
+  assert.deepEqual(safeReport.scopedMergeBlockers, []);
   assert.equal(safeSnapshot.owners.find((owner: any) => owner.scopedRepositoryReceipt)?.scopedRepositoryReceipt, 'confirmed');
 
   const heldChild = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
@@ -1405,15 +1408,61 @@ test('runtime preflight accepts a confirmed durable repository receipt and block
   assert.equal(await liveLock.attachChildPid(heldChild.pid, undefined, childBirthId), childBirthId);
   const liveSnapshot = loadShutdownPreflightSnapshot(storage);
   const liveReport = inspectV2RuntimeActivation({ ...liveSnapshot, storageDir: storage, components });
-  assert.equal(liveReport.ready, false);
-  assert.ok(liveReport.blockers.some((item) => item.code === 'REPOSITORY_LOCK_DOMAIN_QUARANTINED'), JSON.stringify(liveReport.blockers));
-  assert.equal((liveSnapshot.owners.find((owner: any) => owner.scopedRepositoryReceipt) as any)?.scopedRepositoryReceipt, 'unresolved');
+  assert.equal(liveReport.ready, true, JSON.stringify(liveReport.blockers));
+  assert.deepEqual(liveReport.mergeBlockers, [], 'a repository tree does not block Git validation at run admission');
+  assert.deepEqual(liveReport.scopedMergeBlockers.map(({ code, lockPath: blockedPath }) => [code, blockedPath]),
+    [['REPOSITORY_LOCK_DOMAIN_QUARANTINED', lockPath]]);
+  const startup = runStartupPreflightCli(home);
+  assert.equal(startup.status, 0, startup.stderr || startup.stdout);
+  assert.deepEqual(JSON.parse(startup.stdout).startupAdmission.scopedMergeBlockers, liveReport.scopedMergeBlockers);
+  const shutdown = inspectShutdownPreflight({ ...liveSnapshot, storageDir: storage, expectedVersion: version,
+    components, requiredComponents: ['extension-host', 'standalone-mcp'], mergeLockCutover: true });
+  assert.equal(shutdown.ready, false);
+  assert.ok(shutdown.blockers.some(({ code }) => code === 'REPOSITORY_LOCK_DOMAIN_QUARANTINED'));
 
   heldChild.kill();
   await new Promise<void>((resolve) => heldChild.once('exit', () => resolve()));
   assert.equal(await liveLock.releaseAndConfirm(liveRelease), true);
   liveRelease = undefined;
+  const released = inspectV2RuntimeActivation({ ...loadShutdownPreflightSnapshot(storage), storageDir: storage, components });
+  assert.deepEqual(released.scopedMergeBlockers, []);
   assert.equal(runGit('rev-parse', '--git-common-dir') !== '', true);
+});
+
+test('runtime startup scopes an active native merge lease only when its index matches the exact target lock', (t) => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-runtime-target-lease-'));
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  const packageRoot = path.resolve(__dirname, '../..');
+  const version = cliPackageVersion;
+  const components = [
+    { component: 'extension-host', version, packageRoot, path: path.join(packageRoot, 'out', 'extension.js') },
+    { component: 'standalone-mcp', version, packageRoot, path: path.join(packageRoot, 'bin', 'agent-bridge-mcp.cjs') },
+  ];
+  fs.mkdirSync(path.join(storage, 'threads'), { recursive: true });
+  fs.writeFileSync(path.join(storage, 'delegation_threads.json'), '[]');
+  fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
+  const repositoryPath = path.join(storage, 'repo');
+  const commonDir = path.join(repositoryPath, '.git');
+  const ref = 'refs/heads/main';
+  const lockPath = meshTargetMergeLockPath(storage, commonDir, ref);
+  const statePath = `${lockPath}.native-host.json`;
+  const run = { threadId: 'test-merge', runId: 'test-run', operationId: 'test-op', generation: 1,
+    deliveryTarget: { branch: 'main', ref, repositoryPath }, lockDomain: { kind: 'target', commonDir, ref } };
+  const state = { version: 2, mutexName: windowsMeshMutexName(lockPath), token: 'merge-token', state: 'active',
+    hostPid: 12345, hostBirthId: 'host-birth', run };
+  const readReport = () => inspectV2RuntimeActivation({ ...loadShutdownPreflightSnapshot(storage), storageDir: storage, components });
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  const report = readReport();
+  assert.equal(report.ready, true, JSON.stringify(report.blockers));
+  assert.deepEqual(report.scopedMergeBlockers.map(({ code, lockPath: blockedPath }) => [code, blockedPath]),
+    [['NATIVE_MERGE_LEASE_UNCONFIRMED', lockPath]]);
+
+  fs.writeFileSync(statePath, JSON.stringify({ ...state, run: { ...run, lockDomain: { ...run.lockDomain, commonDir: path.join(storage, 'wrong') } } }));
+  const mismatched = readReport();
+  assert.equal(mismatched.ready, false);
+  assert.ok(mismatched.blockers.some(({ code }) => code === 'PREFLIGHT_READ_ERROR'));
+  assert.deepEqual(mismatched.scopedMergeBlockers, []);
 });
 
 test('retained v2 deletion artifacts do not block ordinary recovery when run exit is settled', () => {
