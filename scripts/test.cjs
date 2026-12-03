@@ -29,6 +29,7 @@ const LAYER_MAPPING = {
     'execution-gate.test.js',
     'failed-state-unification.test.js',
     'host-suspension.test.js',
+    'merge-adapter.test.js',
     'merge-validation-strategy.test.js',
     'model-approval.test.js',
     'model-catalog.test.js',
@@ -85,6 +86,7 @@ const LAYER_MAPPING = {
   ]),
   integration: new Set([
     ...mockAgentE2eSuites,
+    'merge-settlement-boundary.test.js',
     'native-merge-pause-recovery.test.js',
     'native-post-cas-recovery.test.js',
     'concurrency.test.js',

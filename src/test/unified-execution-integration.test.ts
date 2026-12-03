@@ -71,7 +71,7 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       fixture.store.upsertTask(thread);
 
       const hooksFile = path.join(fixture.dir, 'repository-release-hooks.json');
-      fs.writeFileSync(hooksFile, JSON.stringify({ repositoryReleaseUnconfirmedOnce: true }));
+      fs.writeFileSync(hooksFile, JSON.stringify({ repositoryReleaseUnconfirmedOnce: true, failRepositoryEvidenceCasRemaining: 3 }));
       const coordinator: MergeCoordinator = (fixture.controller as any).mergeCoordinator;
       (coordinator as any).__nativeWorkerTestHooksFile = hooksFile;
       rework = new ReworkController(fixture.store, fixture.callbackManager);
@@ -93,6 +93,9 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
       assert.equal(hooks.repositoryReleaseUnconfirmedInjected, true,
         `the real native worker injected an unconfirmed repository helper release: hooks=${JSON.stringify(hooks)} run=${JSON.stringify(saved.execution?.run)}`);
+      assert.equal(hooks.failedRepositoryEvidenceCas, 3, 'native worker could not persist repository exit evidence');
+      assert.notEqual(saved.status, 'completed');
+      assert.notEqual(saved.worktree?.integration?.phase, 'merged');
       assert.equal(saved.execution?.run?.state, 'stopping');
       assert.equal(saved.execution?.run?.unconfirmed, true);
       assert.equal(saved.execution?.run?.mergeLockHelper?.lockDomain?.kind, 'repository');
