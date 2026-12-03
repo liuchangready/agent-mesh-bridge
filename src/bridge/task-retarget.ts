@@ -73,7 +73,7 @@ export class TaskRetargetService {
    * @throws when the task is gone, already completed, or still has a round in
    * flight; also when the user declines the model switch.
    */
-  public async retargetTask(params: RetargetTaskParams): Promise<RetargetTaskResult> {
+  public async retargetTask(params: RetargetTaskParams, approvalHandler?: ModelApprovalHandler): Promise<RetargetTaskResult> {
     if (!this.executionAdmission) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed; cannot retarget this task.');
     this.taskStore.loadFromDisk();
     let thread = this.taskStore.getTask(params.threadId);
@@ -124,7 +124,7 @@ export class TaskRetargetService {
       targetAgent: nextAgent, requestedModel: requested,
       requestedByUser: params.modelRequestedByUser === true,
       initiatorAgent: thread.initiatorAgent, title: thread.title,
-      handler: this.modelApprovalHandler,
+      handler: approvalHandler ?? this.modelApprovalHandler,
     });
     // Model approval is an async boundary. Re-read before writing so an approve,
     // pause, retry, or other executor change during the dialog cannot be replaced
