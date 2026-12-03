@@ -201,6 +201,7 @@ export function createThread(id: string, phase: ExecutionPhase = 'develop'): Del
 
 export interface SetupFixtureOptions {
   useFastLock?: boolean;
+  useRealRunner?: boolean;
   retryBackoffsMs?: number[];
   wallClockNow?: () => number;
   monotonicNow?: () => number;
@@ -212,9 +213,11 @@ export async function setupFixture(options?: SetupFixtureOptions) {
   const store = new TaskStore(dir, options?.useFastLock ? { lockFactory: (f) => new FastInMemoryLock(f) } : undefined);
   const runner = createMockRunner();
   const detector = new AgentDetector({}, new RateLimitTracker(dir));
+  const actualRunner = options?.useRealRunner ? new AutonomousRunner(detector, undefined, undefined, store) : undefined;
+  const executionRunner = actualRunner ?? (runner as unknown as AutonomousRunner);
   const callbackManager = new CallbackManager(detector, dir);
   callbackManager.setTaskStore(store);
-  callbackManager.setAutonomousRunner(runner as any);
+  callbackManager.setAutonomousRunner(executionRunner);
 
   const registry = new TaskExecutionRegistry(dir);
   const mergeLock = new MeshFileLock(path.join(dir, 'merge.lock'));
@@ -230,7 +233,7 @@ export async function setupFixture(options?: SetupFixtureOptions) {
 
   const controller = new ExecutionController(
     store,
-    runner as any,
+    executionRunner,
     callbackManager,
     undefined,
     registry,
@@ -241,6 +244,7 @@ export async function setupFixture(options?: SetupFixtureOptions) {
     dir,
     store,
     runner,
+    actualRunner,
     detector,
     callbackManager,
     registry,
