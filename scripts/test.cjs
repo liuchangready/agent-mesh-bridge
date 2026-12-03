@@ -41,7 +41,9 @@ const LAYER_MAPPING = {
     'rework-loop-guard.test.js',
     'round-invariant.test.js',
     'task-control.test.js',
+    'task-operations.test.js',
     'task-retarget.test.js',
+    'task-query.test.js',
     'task-summary.test.js',
     'task-templates-fail-closed.test.js',
     'task-templates.test.js',
@@ -52,6 +54,7 @@ const LAYER_MAPPING = {
     'worktree-details.test.js',
   ]),
   boundary: new Set([
+    'planning-core.test.js',
     'controller-start-admission.test.js',
     'failed-round-recovery.test.js',
     'review-handoff-recovery.test.js',

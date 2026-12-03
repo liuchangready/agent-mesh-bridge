@@ -1,9 +1,10 @@
+import { TaskQueryService } from '../bridge/application/task-query';
 import * as vscode from 'vscode';
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread, describeModelRouting, getModelRouting, findInFlightRound } from '../bridge/types';
 import { formatTaskTreeStatus } from './task-status-formatter';
 import { canRetryFailedTask } from './detail-actions';
-import { aggregateThreadTokenUsage, formatTokenCount } from '../bridge/token-usage-collector';
+import { formatTokenCount } from '../bridge/token-usage-collector';
 import { groupWorkspaceTasks } from '../bridge/workspace';
 
 export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
@@ -12,7 +13,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
   readonly onDidChangeTreeData: vscode.Event<TaskTreeItem | undefined | void> =
     this._onDidChangeTreeData.event;
 
-  private taskStore: TaskStore;
+  private readonly queries: TaskQueryService;
   private mode: 'active' | 'all';
   private readonly selectedWorkspace: () => string | undefined;
   /**
@@ -25,19 +26,19 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
   private readonly tokenCache = new Map<string, { revision: number; total: number; partial: boolean }>();
 
   constructor(taskStore: TaskStore, mode: 'active' | 'all', selectedWorkspace: () => string | undefined = () => undefined) {
-    this.taskStore = taskStore;
+    this.queries = new TaskQueryService(taskStore);
     this.mode = mode;
     this.selectedWorkspace = selectedWorkspace;
 
     // Repaint only the rows the store reports as changed; a ledger write that
     // touches one task must not rebuild the whole tree.
-    this.taskStore.on('changed', (_tasks: DelegationThread[], changedIds?: string[]) => {
+    this.queries.onChanged((_tasks: DelegationThread[], changedIds?: string[]) => {
       if (!changedIds || changedIds.length === 0) {
         this.refresh();
         return;
       }
       for (const threadId of changedIds) {
-        const task = this.taskStore.getTask(threadId);
+        const task = this.queries.getTask(threadId);
         if (task) this._onDidChangeTreeData.fire(this.taskItemFor(task));
       }
     });
@@ -64,7 +65,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
     const cached = this.tokenCache.get(thread.threadId);
     if (cached && cached.revision === revision) return cached;
 
-    const summary = aggregateThreadTokenUsage(thread.rounds || []);
+    const summary = this.queries.tokenUsage(thread);
     const entry = { revision, total: summary.totalTokens, partial: summary.isPartialOrEstimated };
     this.tokenCache.set(thread.threadId, entry);
     return entry;
@@ -80,7 +81,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
       return Promise.resolve(element.subItems || []);
     }
 
-    const tasks = this.taskStore.listTasks(1000, this.mode === 'active' ? 'active' : 'all', this.selectedWorkspace());
+    const tasks = this.queries.listTasks(1000, this.mode === 'active' ? 'active' : 'all', this.selectedWorkspace());
 
     return Promise.resolve(groupWorkspaceTasks(tasks).map((threads) => {
       const group = new TaskTreeItem(threads[0].workspace.nameAtDispatch, vscode.TreeItemCollapsibleState.Expanded);

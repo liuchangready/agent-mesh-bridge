@@ -61,6 +61,7 @@ import {
   RunIdentity,
 } from './process-binding';
 import { assertCurrentReviewerRun, requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
+import { classifyPhaseFailure, executionPhaseMismatch } from './domain/execution-rules';
 import { writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { CancellationRegistry } from './cancellation-registry';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
@@ -787,15 +788,8 @@ export class ExecutionController {
           if (initialOperationId && t.execution?.operationId !== initialOperationId) {
             throw new Error(`OPERATION_MISMATCH: expected ${initialOperationId}, found ${t.execution?.operationId}`);
           }
-          if (!t.execution?.next && t.execution?.phase && t.execution.phase !== initialPhase) {
-            throw new Error(`PHASE_MISMATCH: expected ${initialPhase}, found ${t.execution.phase}`);
-          }
-          if (!t.execution?.next && t.execution?.round && t.execution.round !== initialRound) {
-            throw new Error(`ROUND_MISMATCH: expected ${initialRound}, found ${t.execution.round}`);
-          }
-          if (t.execution?.next && (t.execution.next.phase !== initialPhase || t.execution.next.round !== initialRound)) {
-            throw new Error('NEXT_MISMATCH: persisted handoff no longer matches the requested phase.');
-          }
+          const phaseMismatch = executionPhaseMismatch(t.execution, initialPhase, initialRound);
+          if (phaseMismatch) throw new Error(phaseMismatch);
 
           // Check for uncleaned run
           if (t.execution?.run) {
@@ -2718,7 +2712,7 @@ export class ExecutionController {
     }
 
     // FAILURE in this phase:
-    const { code, reason, stage, quotaResetsAt, transient, mergeReview } = result;
+    const { code, reason, stage, mergeReview } = result;
     if (phase === 'merge' && (mergeReview || thread.status === 'reviewing') &&
         !thread.worktree?.integration?.stashRecoveryPending) {
       await this.transitionTask(threadId, (t) => {
@@ -2750,19 +2744,12 @@ export class ExecutionController {
       await this.startExecution(threadId, 'review');
       return;
     }
-    const autoRetriesUsed = thread.execution.autoRetriesUsed || 0;
-    const hasAutomaticRestartBudget =
-      autoRetriesUsed < thread.execution.budget.maxAutoRetries &&
-      thread.execution.budget.spentActiveMs < thread.execution.budget.limitMs;
-    const canRetry =
-      code !== 'RATE_LIMITED' &&
-      Boolean(transient) &&
-      hasAutomaticRestartBudget;
+    const disposition = classifyPhaseFailure(result, thread.execution);
 
-    if (quotaResetsAt && hasAutomaticRestartBudget) {
+    if (disposition.kind === 'quota') {
       // Known quota reset time: queue until reset without consuming retry count,
       // but only if the controller is still allowed to automatically restart.
-      const resetTime = Date.parse(quotaResetsAt);
+      const resetTime = Date.parse(disposition.quotaResetsAt);
       const notBefore = new Date(Math.max(this.wallClockNow() + 30_000, resetTime + 20_000)).toISOString();
       await this.setQueuedState(threadId, phase, 'quota', notBefore, { code, reason }, {
         runId,
@@ -2773,8 +2760,8 @@ export class ExecutionController {
       return;
     }
 
-    if (canRetry) {
-      const nextUsed = autoRetriesUsed + 1;
+    if (disposition.kind === 'retry') {
+      const nextUsed = disposition.nextUsed;
       const backoffMs = this.retryBackoffsMs[Math.min(nextUsed - 1, this.retryBackoffsMs.length - 1)];
       const notBefore = new Date(this.wallClockNow() + backoffMs).toISOString();
       let dependencyParked = false;
