@@ -43,6 +43,7 @@ const LAYER_MAPPING = {
     'task-control.test.js',
     'task-operations.test.js',
     'task-retarget.test.js',
+    'task-query.test.js',
     'task-summary.test.js',
     'task-templates-fail-closed.test.js',
     'task-templates.test.js',
