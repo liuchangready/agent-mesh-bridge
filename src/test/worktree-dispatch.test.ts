@@ -299,3 +299,231 @@ test('local merge state, not MR metadata, controls preservation and deletion', a
     fs.rmSync(storage, { recursive: true, force: true });
   }
 });
+
+test('plan dispatch reserves one attempt, fixes its target, and ordinary dispatch ignores planRef', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-dispatch-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const ref = { planId: 'p', nodeId: 'n', attemptNo: 1, intentId: 'i' };
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository };
+  assert.equal(dispatcher.reconcilePlanDispatch(ref).state, 'no_side_effects');
+  const first = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(first.state, 'created');
+  const again = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(again.state, 'created');
+  if (first.state !== 'created' || again.state !== 'created') throw new Error('missing task');
+  assert.equal(again.threadId, first.threadId);
+  assert.deepEqual(first.task.planRef, ref);
+  assert.equal(first.task.worktree?.deliveryTarget?.ref, 'refs/heads/feature/caller');
+  assert.equal(dispatcher.reconcilePlanDispatch({ ...ref, intentId: 'other' }).state, 'unknown');
+  const ordinary = await dispatcher.dispatchTask({ ...params, planRef: ref } as typeof params);
+  assert.equal(store.getTask(ordinary.threadId)?.planRef, undefined);
+  assert.equal(store.getTask(ordinary.threadId)?.reviewFlow, 'dedicated');
+});
+
+test('plan dispatch reconciliation keeps evidence across worktree, ledger and bootstrap failure windows', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-faults-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  const upsert = store.upsertTask.bind(store);
+  t.after(() => { store.upsertTask = upsert; store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository };
+  const ref = (nodeId: string) => ({ planId: 'p', nodeId, attemptNo: 1, intentId: 'i' });
+  store.upsertTask = (() => { throw new Error('before ledger'); }) as typeof store.upsertTask;
+  await assert.rejects(dispatcher.dispatchPlanTask(params, ref('worktree')), /before ledger/);
+  const orphan = dispatcher.reconcilePlanDispatch(ref('worktree'));
+  assert.equal(orphan.state, 'unknown');
+  const replay = await dispatcher.dispatchPlanTask(params, ref('worktree'));
+  assert.deepEqual(replay, orphan);
+  store.upsertTask = ((task) => { upsert(task); throw new Error('after ledger'); }) as typeof store.upsertTask;
+  await assert.rejects(dispatcher.dispatchPlanTask(params, ref('ledger')), /after ledger/);
+  assert.equal(dispatcher.reconcilePlanDispatch(ref('ledger')).state, 'created');
+  store.upsertTask = ((task) => { upsert(task); fs.mkdirSync(path.join(task.artifactDir!, 'bootstrap', `${task.threadId}.json`)); }) as typeof store.upsertTask;
+  await assert.rejects(dispatcher.dispatchPlanTask(params, ref('bootstrap')), /bootstrap token/);
+  const failed = dispatcher.reconcilePlanDispatch(ref('bootstrap'));
+  assert.equal(failed.state, 'created');
+  if (failed.state === 'created') { assert.equal(failed.task.status, 'failed'); assert.equal(failed.task.failure?.stage, 'bootstrap'); }
+});
+
+test('plan reservation reports active ownership and fails closed after owner loss or corrupted evidence', (t) => {
+  const { PlanDispatchJournal } = require('../bridge/plan-dispatch-journal') as typeof import('../bridge/plan-dispatch-journal');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-journal-'));
+  const store = new TaskStore(path.join(root, 'ledger')); const journal = new PlanDispatchJournal(path.join(root, 'ledger'), store);
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  const planRef = { planId: 'p', nodeId: 'n', attemptNo: 1, intentId: 'i' };
+  assert.equal(journal.reserve({ version: 1, planRef, threadId: 'thread_reserved', workspaceRoot: root, commonDir: root, deliveryRef: 'refs/heads/main', deliveryRepositoryPath: root }), true);
+  assert.equal(journal.reconcile(planRef).state, 'in_progress');
+  assert.equal(journal.reserve({ version: 1, planRef, threadId: 'thread_other', workspaceRoot: root, commonDir: root, deliveryRef: 'refs/heads/main', deliveryRepositoryPath: root }), false);
+  journal.end(planRef);
+  assert.equal(journal.reconcile(planRef).state, 'unknown');
+});
+
+test('plan replay bypasses new-task capacity and model approval while retaining binding checks', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-replay-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  git(repository, 'branch', 'other');
+  const store = new TaskStore(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  const originalCapacity = store.canAcceptTask.bind(store);
+  t.after(() => { store.canAcceptTask = originalCapacity; store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  let approvals = 0;
+  dispatcher.setModelApprovalHandler(async request => { approvals++; return { id: request.id, status: 'approved', at: new Date().toISOString(), by: 'user' }; });
+  const ref = { planId: 'p', nodeId: 'replay', attemptNo: 1, intentId: 'i' };
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository, model: 'explicit-test-model', modelRequestedByUser: true };
+  const first = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(first.state, 'created'); assert.equal(approvals, 1);
+  store.canAcceptTask = () => false;
+  const replay = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(replay.state, 'created');
+  if (first.state === 'created' && replay.state === 'created') assert.equal(replay.threadId, first.threadId);
+  assert.equal(approvals, 1); assert.equal(store.getAllTasks().length, 1);
+  await assert.rejects(dispatcher.dispatchPlanTask({ ...params, targetBranch: 'other' }, ref), /workspace or delivery target/);
+  await assert.rejects(dispatcher.dispatchPlanTask({ ...params, model: undefined }, { ...ref, nodeId: 'new' }), /ledger is full/);
+});
+
+test('plan pre-Git failure persists a no-side-effects proof, but uncertain Git writes remain unknown', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-prewrite-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  const gitModule = require('../bridge/git-worktree') as typeof import('../bridge/git-worktree');
+  const originalCreate = gitModule.createTaskWorktree;
+  t.after(() => { gitModule.createTaskWorktree = originalCreate; store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository };
+  const ref = { planId: 'p', nodeId: 'prewrite', attemptNo: 1, intentId: 'i' };
+  const beforeWorktrees = git(repository, 'worktree', 'list', '--porcelain');
+  const beforeRefs = git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads/mesh/task');
+  gitModule.createTaskWorktree = (() => { throw new Error('injected before Git'); }) as typeof originalCreate;
+  await assert.rejects(dispatcher.dispatchPlanTask(params, ref), /injected before Git/);
+  assert.equal(dispatcher.reconcilePlanDispatch(ref).state, 'no_side_effects');
+  assert.equal(fs.readdirSync(path.join(storage, 'tasks')).length, 0);
+  assert.equal(git(repository, 'worktree', 'list', '--porcelain'), beforeWorktrees);
+  assert.equal(git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads/mesh/task'), beforeRefs);
+  assert.equal(store.getAllTasks().length, 0);
+  const reopened = new TaskStore(storage);
+  try { assert.equal(new AsyncDispatcher(reopened, new ActiveAgentResolver(new AgentDetector())).reconcilePlanDispatch(ref).state, 'no_side_effects'); }
+  finally { reopened.dispose(); }
+  const journalDir = path.join(storage, 'plan-dispatches');
+  const journalName = fs.readdirSync(journalDir).find(name => name.endsWith('.no-side-effects'))!;
+  const interrupted = path.join(journalDir, `${journalName}.incomplete.tmp`);
+  fs.writeFileSync(interrupted, 'partial');
+  assert.equal(dispatcher.reconcilePlanDispatch(ref).state, 'unknown');
+  fs.unlinkSync(interrupted);
+  const replay = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(replay.state, 'no_side_effects');
+  let leftoverBranch = '';
+  gitModule.createTaskWorktree = ((_repo, threadId) => {
+    leftoverBranch = `mesh/task/${threadId}`;
+    git(repository, 'branch', leftoverBranch);
+    throw new Error('injected residual ref');
+  }) as typeof originalCreate;
+  const residual = { ...ref, nodeId: 'residual' };
+  await assert.rejects(dispatcher.dispatchPlanTask(params, residual), /injected residual ref/);
+  assert.equal(dispatcher.reconcilePlanDispatch(residual).state, 'unknown');
+  assert.equal(git(repository, 'show-ref', '--verify', '--quiet', `refs/heads/${leftoverBranch}`), '');
+  gitModule.createTaskWorktree = ((_repo, _thread, _storage, artifact) => {
+    fs.writeFileSync(path.join(artifact!, 'unexpected'), 'retain');
+    throw new Error('injected uncleanable artifact');
+  }) as typeof originalCreate;
+  const uncleanable = { ...ref, nodeId: 'uncleanable' };
+  await assert.rejects(dispatcher.dispatchPlanTask(params, uncleanable), /injected uncleanable artifact/);
+  assert.equal(dispatcher.reconcilePlanDispatch(uncleanable).state, 'unknown');
+  gitModule.createTaskWorktree = ((_repo, _thread, _storage, _artifact, beforeGitWrite) => { beforeGitWrite?.(); throw new Error('unknown Git exit'); }) as typeof originalCreate;
+  const uncertain = { ...ref, nodeId: 'uncertain' };
+  await assert.rejects(dispatcher.dispatchPlanTask(params, uncertain), /unknown Git exit/);
+  assert.equal(dispatcher.reconcilePlanDispatch(uncertain).state, 'unknown');
+});
+
+test('plan reconciliation rejects duplicate or mismatched ledger filenames without breaking legacy rows', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-duplicate-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository };
+  await dispatcher.dispatchTask(params); // A valid pre-plan row has no planRef.
+  const ref = { planId: 'p', nodeId: 'duplicate', attemptNo: 1, intentId: 'i' };
+  const result = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(result.state, 'created');
+  if (result.state !== 'created') throw new Error('missing task');
+  const dir = path.join(storage, 'threads'); const duplicate = path.join(dir, 'duplicate.json');
+  fs.copyFileSync(path.join(dir, `${result.threadId}.json`), duplicate);
+  assert.equal(dispatcher.reconcilePlanDispatch(ref).state, 'unknown');
+  fs.unlinkSync(duplicate);
+  assert.equal(dispatcher.reconcilePlanDispatch(ref).state, 'created');
+});
+
+test('missing plan reservation cannot replay an existing task or incomplete ledger as a new dispatch', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-missing-reservation-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage);
+  const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  let reopened: TaskStore | undefined;
+  t.after(() => { reopened?.dispose(); store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const ref = { planId: 'p', nodeId: 'missing-reservation', attemptNo: 1, intentId: 'i' };
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository, model: 'explicit-test-model', modelRequestedByUser: true };
+  let approvals = 0;
+  const approval = async (request: import('../bridge/model-approval').ModelApprovalRequest) => {
+    approvals++; return { id: request.id, status: 'approved' as const, at: new Date().toISOString(), by: 'user' };
+  };
+  dispatcher.setModelApprovalHandler(approval);
+  const first = await dispatcher.dispatchPlanTask(params, ref);
+  assert.equal(first.state, 'created');
+  if (first.state !== 'created') throw new Error('missing task');
+  const journalDir = path.join(storage, 'plan-dispatches');
+  const reservation = fs.readdirSync(journalDir).find(name => name.endsWith('.json'))!;
+  fs.unlinkSync(path.join(journalDir, reservation));
+  store.dispose();
+  reopened = new TaskStore(storage);
+  const fresh = new AsyncDispatcher(reopened, new ActiveAgentResolver(new AgentDetector()));
+  fresh.setModelApprovalHandler(approval);
+  const rows = fs.readdirSync(path.join(storage, 'threads')).sort();
+  const refs = git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads/mesh/task');
+  const worktrees = git(repository, 'worktree', 'list', '--porcelain');
+  const tasks = fs.readdirSync(path.join(storage, 'tasks')).sort();
+  const bootstrapDir = path.join(first.task.artifactDir!, 'bootstrap');
+  const credentials = fs.readdirSync(bootstrapDir).sort().map(name => [name, fs.readFileSync(path.join(bootstrapDir, name), 'utf8')]);
+  assert.deepEqual(fresh.reconcilePlanDispatch(ref), { state: 'unknown', reason: 'Task exists without its reservation' });
+  const result = await fresh.dispatchPlanTask(params, ref);
+  assert.deepEqual(result, { state: 'unknown', reason: 'Task exists without its reservation' });
+  assert.equal(approvals, 1);
+  assert.deepEqual(fs.readdirSync(path.join(storage, 'threads')).sort(), rows);
+  assert.deepEqual(fs.readdirSync(path.join(storage, 'tasks')).sort(), tasks);
+  assert.equal(git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads/mesh/task'), refs);
+  assert.equal(git(repository, 'worktree', 'list', '--porcelain'), worktrees);
+  assert.deepEqual(fs.readdirSync(bootstrapDir).sort().map(name => [name, fs.readFileSync(path.join(bootstrapDir, name), 'utf8')]), credentials);
+  assert.equal(fs.existsSync(path.join(journalDir, reservation)), false);
+
+  // An unreadable row is not proof that any other attempt is absent, even
+  // though TaskStore's ordinary view deliberately skips corrupt files.
+  const broken = path.join(storage, 'threads', 'broken.json');
+  fs.writeFileSync(broken, '{');
+  const unrelated = { ...ref, nodeId: 'other' };
+  assert.equal((await fresh.dispatchPlanTask(params, unrelated)).state, 'unknown');
+  assert.equal(approvals, 1);
+  assert.equal(fs.readdirSync(path.join(storage, 'threads')).length, rows.length + 1);
+  assert.equal(git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads/mesh/task'), refs);
+  assert.equal(git(repository, 'worktree', 'list', '--porcelain'), worktrees);
+});
+
+test('concurrent new plan dispatches retain exclusive reservation', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-concurrent-'));
+  const repository = path.join(root, 'repo'); const storage = path.join(root, 'ledger'); initRepo(repository);
+  const store = new TaskStore(storage); const dispatcher = new AsyncDispatcher(store, new ActiveAgentResolver(new AgentDetector()));
+  t.after(() => { store.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  let entered = 0; let release!: () => void; let both!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const bothEntered = new Promise<void>(resolve => { both = resolve; });
+  dispatcher.setModelApprovalHandler(async request => {
+    if (++entered === 2) both();
+    await gate;
+    return { id: request.id, status: 'approved', at: new Date().toISOString(), by: 'user' };
+  });
+  const ref = { planId: 'p', nodeId: 'concurrent', attemptNo: 1, intentId: 'i' };
+  const params = { targetAgent: 'claude_code' as const, initiatorAgent: 'codex' as const, title: 'plan', prompt: 'work', workspaceRoot: repository, model: 'explicit-test-model', modelRequestedByUser: true };
+  const first = dispatcher.dispatchPlanTask(params, ref); const second = dispatcher.dispatchPlanTask(params, ref);
+  await bothEntered; release();
+  const results = await Promise.all([first, second]);
+  assert.ok(results.every(result => result.state === 'created' || result.state === 'in_progress'));
+  const final = dispatcher.reconcilePlanDispatch(ref);
+  assert.equal(final.state, 'created'); assert.equal(store.getAllTasks().length, 1);
+  assert.equal(git(repository, 'for-each-ref', '--format=%(refname)', 'refs/heads/mesh/task').split(/\r?\n/).length, 1);
+});
