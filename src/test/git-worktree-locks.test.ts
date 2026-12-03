@@ -679,13 +679,13 @@ test('Windows host death before a late start gate kills the registered launcher 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-host-loss-gate-'));
   const lock = new MeshFileLock(path.join(root, 'merge.lock'));
   const contender = new MeshFileLock(path.join(root, 'merge.lock'));
-  const hostStartsBefore = windowsMergeHostStartupCount();
   const identity = { threadId: 'host-loss-gate', runId: 'host-loss-gate-run', operationId: 'host-loss-gate-op', generation: 1,
     deliveryTarget: { branch: 'mesh-host-loss-test', ref: 'refs/heads/mesh-host-loss-test', repositoryPath: root, checkoutPath: root, baseCommit: 'a'.repeat(40) } };
   const release = await lock.acquire(undefined, undefined, 5_000, true, true, identity);
   assert.ok(release);
   const lease = lock.getNativeJobLease();
   assert.ok(lease);
+  const hostStartsWithLease = windowsMergeHostStartupCount();
   const workerMarker = path.join(root, 'worker-ran');
   const launcher = await spawnWindowsMergeJob(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(workerMarker)}, 'ran')`],
     { stdio: 'ignore' }, path.join(root, 'launchers'), getProcessBirthId(process.pid!) || '', lease);
@@ -714,15 +714,17 @@ test('Windows host death before a late start gate kills the registered launcher 
   await assert.rejects(spawnWindowsMergeJob(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(workerMarker)}, 'ran')`],
     { stdio: 'ignore' }, path.join(root, 'launchers'), getProcessBirthId(process.pid!) || '', lease), /host|channel|replacement/i,
     'a dead lease cannot reserve another launcher through a replacement host');
+  // Check the stale lease in isolation. A fresh contender can start a host
+  // to check the durable predecessor receipt, even when it cannot acquire.
+  lock.dispose();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(windowsMergeHostStartupCount(), hostStartsWithLease,
+    'a stale reserve or disposal cannot launch a replacement host for the dead lease');
   await assert.rejects(contender.acquire(undefined, undefined, 2_000, true, true, identity), (error: any) => {
     assert.ok(error instanceof MeshLockAcquisitionError);
     assert.ok(['not_acquired', 'unconfirmed'].includes(error.certainty), 'host loss must never be reported as an acquired/released lease');
     return true;
   }, 'host loss leaves the prior lease unresolved and blocks a successor lock/cleanup attempt');
-  lock.dispose();
-  await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(windowsMergeHostStartupCount(), hostStartsBefore + 1,
-    'disposing a lease from the dead host does not launch a replacement to replay its stale release');
 });
 
 test('Windows confirmed stop closes empty-Job admission against a delayed same-lease reserve', { skip: process.platform !== 'win32' }, async (t) => {
