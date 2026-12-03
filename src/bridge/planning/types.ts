@@ -1,0 +1,38 @@
+export type PlanAgent = 'codex' | 'claude_code' | 'antigravity' | 'deepseek_harness';
+export type PlanStatus = 'draft' | 'running' | 'paused' | 'needs_attention' | 'completed' | 'failed' | 'cancelled';
+export type PlanNodeState = 'pending' | 'ready' | 'dispatching' | 'active' | 'completed' | 'failed' | 'blocked' | 'detached' | 'skipped';
+export interface PlanNodeAttempt { attemptNo: number; action: 'dispatch' | 'retry' | 'retry_merge' | 'retarget' | 'replace'; threadId?: string; briefAddendum?: string; by: 'pm' | 'user'; intentId: string; at: string; result?: 'accepted' | 'rejected' | 'executed' | 'execution_failed'; error?: string }
+export interface PlanNode { id: string; title: string; prompt: string; acceptance?: string[]; dependsOn: string[]; exclusiveGroup?: string; agent: PlanAgent; reviewer: PlanAgent; templateId?: string; origin: 'file' | 'pm_amend' | 'user'; state: PlanNodeState; threadId?: string; pendingIntentId?: string; attempts: PlanNodeAttempt[]; retriesUsed: number; skippedReason?: string }
+export interface PlanRecord {
+  schema: 'mesh-plan/v1'; planId: string; revision: number; title: string; workspaceId: string; deliveryTarget: string;
+  source: { path: string; sha256: string; importedAt: string; id: string }; context?: string; status: PlanStatus; statusReason?: string;
+  policy: { maxActiveTasks: number; maxRetriesPerNode: number; countWaitingAsActive: boolean };
+  pm: { agent: PlanAgent; model?: string; sessionId?: string; sessionCaptured: boolean; consecutiveFailures: number; lastTurn?: { n: number; kind: 'event' | 'chat'; result: 'ok' | 'no_action' | 'failed'; at: string; error?: string } };
+  nodes: PlanNode[]; eventCursor: number; nextEventSeq: number; createdAt: string; updatedAt: string;
+}
+/** Inputs only: validation, persistence and execution of intents belong to later work packages. */
+export type PlanIntentInput =
+  | { type: 'dispatch'; nodeIds: string[]; briefAddendum?: string }
+  | { type: 'retry'; nodeId: string; note?: string }
+  | { type: 'retarget'; nodeId: string; targetAgent: PlanAgent; reason: string }
+  | { type: 'replace'; nodeId: string; briefAddendum: string; reason: string }
+  | { type: 'skip'; nodeId: string; reason: string }
+  | { type: 'amend'; ops: unknown[] }
+  | { type: 'escalate'; message: string }
+  | { type: 'ack'; summary: string };
+export interface PlanQuery { planId: string }
+
+/** Derive only unbound dependency states; task state is owned by future reconciliation. */
+export function derivePlanState(plan: PlanRecord): PlanRecord {
+  const copy: PlanRecord = JSON.parse(JSON.stringify(plan));
+  const byId = new Map(copy.nodes.map(n => [n.id, n]));
+  let changed = true;
+  while (changed) { changed = false; for (const node of copy.nodes) {
+    if (!['pending', 'ready', 'blocked'].includes(node.state)) continue;
+    const deps = node.dependsOn.map(id => byId.get(id));
+    const next: PlanNodeState = deps.some(d => !d || ['failed', 'blocked', 'detached'].includes(d.state)) ? 'blocked' : deps.every(d => d && ['completed', 'skipped'].includes(d.state)) ? 'ready' : 'pending';
+    if (node.state !== next) { node.state = next; changed = true; }
+  } }
+  if (!['cancelled', 'failed'].includes(copy.status) && copy.nodes.length > 0 && copy.nodes.every(n => n.state === 'completed' || n.state === 'skipped')) copy.status = 'completed';
+  return copy;
+}
