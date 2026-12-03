@@ -28,6 +28,7 @@ import {
   shouldResumeNativeSession,
 } from './types';
 import { TaskStore } from './task-store';
+import { isConfirmedBootstrapHandoffFailure, recoverConfirmedBootstrapHandoff } from './review-handoff-recovery';
 import { applyReviewFailure, readCodexReviewStartupBlock, reopenFailedReview, reviewBlockDependencyId, reviewDependencyIssue } from './review-wake';
 import { AutonomousRunner } from './autonomous-runner';
 import { CallbackManager } from './callback-manager';
@@ -521,8 +522,9 @@ export class ExecutionController {
   }
 
   private v2StartBlocker(task: DelegationThread, phase: ExecutionPhase): string | undefined {
-    if (phase === 'review' && task.execution?.purpose === 'bootstrap' && task.workspace?.dispatchAccepted === false) {
-      return 'dispatch_not_accepted';
+    if (phase === 'review' && task.execution?.purpose === 'bootstrap') {
+      if (task.workspace?.dispatchAccepted === false) return 'dispatch_not_accepted';
+      if (!task.execution.next && task.reviewBootstrap?.phase === 'confirmed') return 'reviewer_bootstrap_already_confirmed';
     }
     const queue = task.execution?.queue;
     if (queue?.notBefore !== undefined) {
@@ -2834,11 +2836,12 @@ export class ExecutionController {
         t.status = 'reviewing';
         return;
       }
+      const at = new Date().toISOString();
       enterTaskFailure(t, {
         stage: failureStage,
         reason: reason || code,
         code,
-        at: new Date().toISOString(),
+        at,
         round: t.currentRound || 1,
       });
       if (failureStage === 'execution') {
@@ -2855,7 +2858,7 @@ export class ExecutionController {
       }
       if (t.execution) {
         t.execution.run = undefined;
-        t.execution.lastOutcome = { code, reason, at: new Date().toISOString() };
+        t.execution.lastOutcome = { code, reason, at };
       }
       t.status = 'failed';
     });
@@ -3128,6 +3131,16 @@ export class ExecutionController {
     requireV2ExecutionEligibility(thread, 'retry this task');
 
     const captured = thread.execution;
+    if (isConfirmedBootstrapHandoffFailure(thread)) {
+      if (prepare) {
+        await recoverConfirmedBootstrapHandoff(this.taskStore, threadId, undefined, true);
+        await prepare();
+      }
+      const recovered = await recoverConfirmedBootstrapHandoff(this.taskStore, threadId);
+      if (!this.ownsRuns) return recovered;
+      await this.startExecution(threadId);
+      return this.taskStore.getTask(threadId) || recovered;
+    }
     const assertRetryable = (t: DelegationThread, e: ExecutionControl) => {
       if (t.cleanup || e.next) throw new Error(`Cannot retry task ${threadId}: cleanup or handoff is pending`);
       if (t.status !== 'failed' && t.status !== 'queued') throw new Error(`Cannot retry task ${threadId}: state ${t.status} is not retryable`);

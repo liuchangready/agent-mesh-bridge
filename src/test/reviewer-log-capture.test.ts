@@ -8,8 +8,8 @@ import { AgentDetector } from '../bridge/agent-detector';
 import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { DelegationRound } from '../bridge/types';
 import { readReviewerLogTail, reviewerBootstrapLogPath, statReviewerLog } from '../bridge/reviewer-log';
-import { writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
-import { createThread } from './unified-execution-fixture';
+import { confirmReviewerBootstrapTask, writeReviewerBootstrapToken } from '../bridge/reviewer-bootstrap';
+import { createThread, setupFixture } from './unified-execution-fixture';
 
 const completedRound: DelegationRound = {
   round: 1,
@@ -95,4 +95,37 @@ describe('Reviewer stream capture', () => {
     assert.ok(!statReviewerLog(thread.threadId, 1, undefined, artifactDir).exists);
   });
 
+  test('bootstrap completion reuses the already captured and bound reviewer session', async t => {
+    const fixture = await setupFixture({ useFastLock: true });
+    t.after(() => fixture.cleanup());
+    const { store, runner, callbackManager } = fixture;
+    const thread = createThread('thread_already_captured_bootstrap', 'review');
+    thread.artifactDir = path.join(fixture.dir, 'artifacts');
+    thread.reviewBootstrap = { phase: 'pending', attempts: 1 };
+    const execution = thread.execution!;
+    execution.purpose = 'bootstrap';
+    const identity = {
+      runId: 'bootstrap-run', operationId: execution.operationId, generation: execution.generation,
+      phase: 'review', round: execution.round, role: 'reviewer',
+    } as const;
+    execution.run = {
+      id: identity.runId, owner: { pid: process.pid }, state: 'active', step: 'executing',
+      startedAt: thread.createdAt, role: 'reviewer',
+    };
+    fixture.addRunnableThread(thread);
+    const token = 'bootstrap-credential';
+    assert.ok(writeReviewerBootstrapToken({
+      threadId: thread.threadId, token, agent: thread.initiatorAgent, createdAt: thread.createdAt,
+    }, fixture.dir, thread.artifactDir));
+
+    let confirmedRevision: number | undefined;
+    runner.setOnExecute(async () => {
+      const confirmed = await confirmReviewerBootstrapTask(store, thread.threadId, { token }, fixture.dir);
+      confirmedRevision = confirmed.execution!.revision;
+      return { actualSessionId: thread.reviewerSessionId };
+    });
+    const outcome = await callbackManager.launchReviewerBootstrap(thread, undefined, identity);
+    assert.deepStrictEqual(outcome, { confirmed: true });
+    assert.strictEqual(store.reloadTask(thread.threadId)!.execution!.revision, confirmedRevision);
+  });
 });

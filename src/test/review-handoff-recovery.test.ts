@@ -4,19 +4,21 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
+import { ExecutionController } from '../bridge/execution-controller';
 import { setProcessProbeProvider } from '../bridge/platform';
 import { recoverConfirmedBootstrapHandoff, recoverTimedOutReviewHandoff, resumeParkedPausedRework } from '../bridge/review-handoff-recovery';
 import { nativeSessionNamespace, SessionOwnershipStore } from '../bridge/session-ownership';
 import { TaskStore } from '../bridge/task-store';
-import { createThread } from './unified-execution-fixture';
+import { createThread, setupFixture } from './unified-execution-fixture';
 
-test('recovers a confirmed bootstrap after rejected retries without relaunching the reviewer', async t => {
-  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-bootstrap-handoff-'));
-  const store = new TaskStore(storage);
-  t.after(() => {
+test('retries a confirmed bootstrap by queuing the original developer round after proving reviewer exit', async t => {
+  const fixture = await setupFixture({ useFastLock: true });
+  const { dir: storage, store, runner, callbackManager } = fixture;
+  const controller = new ExecutionController(store, runner as any, callbackManager, undefined, undefined, { ownsRuns: false });
+  t.after(async () => {
     setProcessProbeProvider(undefined);
-    store.dispose();
-    fs.rmSync(storage, { force: true, recursive: true });
+    controller.dispose();
+    await fixture.cleanup();
   });
 
   const task = createThread('thread_confirmed_bootstrap', 'review');
@@ -53,6 +55,7 @@ test('recovers a confirmed bootstrap after rejected retries without relaunching 
 
   const workerLog = path.join(task.artifactDir, 'worker_log');
   fs.mkdirSync(workerLog, { recursive: true });
+  await assert.rejects(controller.retryOperation(task.threadId), /no matching original reviewer Windows Job binding/);
   const prefix = path.join(workerLog, 'bridge-job-' + scopeId);
   const bound = { backend: 'windows-job', id: scopeId, scopeId, prefix, threadId: task.threadId, runId: sourceRunId,
     operationId: control.operationId, generation: 1, launchId: 'bootstrap-launch', pid: 12345, birthId: '789012' };
@@ -63,11 +66,11 @@ test('recovers a confirmed bootstrap after rejected retries without relaunching 
   const recover = (checkOnly = false) => recoverConfirmedBootstrapHandoff(store, task.threadId, scopeId, checkOnly);
 
   setProcessProbeProvider(() => 'unknown');
-  await assert.rejects(recover(), /has not been confirmed exited/);
+  await assert.rejects(controller.retryOperation(task.threadId), /has not been confirmed exited/);
   setProcessProbeProvider((pid, birthId) => pid === bound.pid && birthId === bound.birthId ? 'exited' : 'unknown');
   const secondScope = path.join(workerLog, 'bridge-job-another.done');
   fs.writeFileSync(secondScope, '{}');
-  await assert.rejects(recover(), /more than one process scope/);
+  await assert.rejects(controller.retryOperation(task.threadId), /more than one process scope/);
   fs.unlinkSync(secondScope);
   const cancellation = new CancellationRegistry(storage);
   cancellation.request(task.threadId, 'pause', 'Pause while the handoff is inspected');
@@ -76,7 +79,7 @@ test('recovers a confirmed bootstrap after rejected retries without relaunching 
   assert.deepEqual(await recover(true), old);
   assert.deepEqual(store.reloadTask(task.threadId), old);
 
-  const recovered = await recover();
+  const recovered = await controller.retryOperation(task.threadId);
   assert.equal(recovered.status, 'queued');
   assert.equal(recovered.queuePhase, 'development');
   assert.equal(recovered.execution!.phase, 'develop');
@@ -90,6 +93,7 @@ test('recovers a confirmed bootstrap after rejected retries without relaunching 
   assert.equal(recovered.reviewerSessionId, old.reviewerSessionId);
   assert.equal(recovered.receiverSessionId, old.receiverSessionId);
   assert.equal(recovered.failure, undefined);
+  assert.equal(runner.executions.length, 0);
   await assert.rejects(recover(), /no unstarted initial round/);
 });
 

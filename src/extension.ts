@@ -14,6 +14,7 @@ import { CallbackManager } from './bridge/callback-manager';
 import { createMergeRecoveryCheck, inspectV2RuntimeActivation, prepareRuntimePreflightSnapshot } from './bridge/shutdown-preflight';
 import { ReworkController } from './bridge/rework-controller';
 import { ExecutionController } from './bridge/execution-controller';
+import { isConfirmedBootstrapHandoffFailure } from './bridge/review-handoff-recovery';
 import { ConfigSyncService } from './config/config-sync';
 import { MERGE_LOCK_PROTOCOL } from './bridge/merge-lock-protocol';
 import { StatusBarController } from './ui/status-bar';
@@ -1110,6 +1111,11 @@ export function activate(context: vscode.ExtensionContext) {
         const thread = taskStore.getTask(threadId);
         if (!thread) {
           vscode.window.showErrorMessage(`未找到任务: ${threadId}`);
+          return;
+        }
+
+        if (isConfirmedBootstrapHandoffFailure(thread)) {
+          await vscode.commands.executeCommand('agent-mesh-bridge.retryFailedRound', threadId);
           return;
         }
 

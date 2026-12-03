@@ -68,16 +68,22 @@ function verifyReviewExit(task: DelegationThread, execution: ExecutionControl, s
 
 const validScopeId = (id: string): boolean => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
+export function isConfirmedBootstrapHandoffFailure(task: DelegationThread): boolean {
+  return task.status === 'failed' && task.reviewFlow === 'dedicated' && task.execution?.version === 2 &&
+    task.execution.phase === 'review' && task.execution.purpose === 'bootstrap' &&
+    task.reviewBootstrap?.phase === 'confirmed';
+}
+
 function confirmedBootstrapHandoff(task: DelegationThread | undefined) {
   requireV2ExecutionEligibility(task, 'recover the confirmed reviewer bootstrap');
   const { execution, failure } = task;
   const round = task.rounds[0];
-  if (task.reviewFlow !== 'dedicated' || isReviewerBootstrapPending(task) || task.status !== 'failed' ||
+  if (!isConfirmedBootstrapHandoffFailure(task) || isReviewerBootstrapPending(task) ||
       failure?.stage !== 'review' || failure.code !== 'EXECUTION_ERROR' || failure.round !== 1 ||
       execution.lastOutcome?.code !== failure.code || execution.lastOutcome.at !== failure.at ||
       !(failure.reason.startsWith(`Execution revision mismatch for task ${task.threadId}:`) ||
         failure.reason === 'V2 native preparation run/operation/generation/role/phase/round/status identity is stale or invalid.') ||
-      execution.phase !== 'review' || execution.purpose !== 'bootstrap' || execution.run || execution.next || execution.queue ||
+      execution.run || execution.next || execution.queue ||
       execution.round !== 1 || task.currentRound !== 1 || task.workspace?.dispatchAccepted !== true ||
       !task.worktree?.deliveryTarget || task.worktree.approvedCommit || task.receiverSessionCaptured ||
       task.reviewBlocked || (task.decision && !task.decision.answer) || isUserInterruption(task.interruption) ||
@@ -91,10 +97,10 @@ function confirmedBootstrapHandoff(task: DelegationThread | undefined) {
 
 /** Queue the original initial round after confirming its only reviewer launch has exited. */
 export async function recoverConfirmedBootstrapHandoff(
-  store: TaskStore, threadId: string, scopeId: string, checkOnly = false,
+  store: TaskStore, threadId: string, scopeId?: string, checkOnly = false,
 ): Promise<DelegationThread> {
-  if (!/^[A-Za-z0-9_-]+$/.test(threadId) || !validScopeId(scopeId)) {
-    throw new Error('A task ID and the original reviewer Windows Job scope ID are required.');
+  if (!/^[A-Za-z0-9_-]+$/.test(threadId) || (scopeId !== undefined && !validScopeId(scopeId))) {
+    throw new Error('A valid task ID and, if supplied, reviewer Windows Job scope ID are required.');
   }
   const storageDir = path.dirname(store.getStoragePath());
   const cancellations = new CancellationRegistry(storageDir);
@@ -102,16 +108,24 @@ export async function recoverConfirmedBootstrapHandoff(
   const original = confirmedBootstrapHandoff(store.reloadTask(threadId));
   const readProof = ({ task, execution, failure }: ReturnType<typeof confirmedBootstrapHandoff>) => {
     const directory = reviewerScopeDirectory(task);
-    const boundName = `bridge-job-${scopeId}.bound`;
-    const expectedPrefix = `bridge-job-${scopeId}.`;
-    if (fs.readdirSync(directory).some(name => name.startsWith('bridge-job-') && !name.startsWith(expectedPrefix))) {
+    const scopeFiles = fs.readdirSync(directory).filter(name => name.startsWith('bridge-job-'));
+    const boundFiles = scopeFiles.filter(name => name.endsWith('.bound'));
+    if (boundFiles.length > 1) {
+      throw new Error('The task has more than one process scope. Cannot identify its only reviewer launch.');
+    }
+    const boundName = boundFiles[0];
+    const recordedScope = boundName?.slice('bridge-job-'.length, -'.bound'.length);
+    if (!recordedScope || !validScopeId(recordedScope) || (scopeId !== undefined && scopeId !== recordedScope)) {
+      throw new Error('The task has no matching original reviewer Windows Job binding.');
+    }
+    if (scopeFiles.some(name => !name.startsWith(`bridge-job-${recordedScope}.`))) {
       throw new Error('The task has more than one process scope. Cannot identify its only reviewer launch.');
     }
     const bound = readReceipt(path.join(directory, boundName));
     if (!Number.isSafeInteger(bound.generation) || bound.generation < 1 || bound.generation > execution.generation) {
       throw new Error('The reviewer scope has an invalid generation for this operation.');
     }
-    const proof = verifyReviewExit(task, { ...execution, generation: bound.generation }, scopeId);
+    const proof = verifyReviewExit(task, { ...execution, generation: bound.generation }, recordedScope);
     const assignment = task.nativeSessionAssignments?.reviewer;
     if (!assignment || assignment.namespace !== nativeSessionNamespace(task.initiatorAgent)) {
       throw new Error('The reviewer has no matching pinned native-session assignment.');
