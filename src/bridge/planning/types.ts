@@ -6,13 +6,16 @@ export type PlanAgent = 'codex' | 'claude_code' | 'antigravity' | 'deepseek_harn
 export type PlanStatus = 'draft' | 'running' | 'paused' | 'needs_attention' | 'completed' | 'failed' | 'cancelled';
 export type PlanNodeState = 'pending' | 'ready' | 'dispatching' | 'active' | 'completed' | 'failed' | 'blocked' | 'detached' | 'skipped';
 export interface PlanNodeAttempt { attemptNo: number; action: 'dispatch' | 'retry' | 'retry_merge' | 'retarget' | 'replace'; threadId?: string; briefAddendum?: string; by: 'pm' | 'user'; intentId: string; at: string; result?: 'accepted' | 'rejected' | 'executed' | 'execution_failed'; error?: string }
+export interface PlanDispatchIntent { intentId: string; nodeId: string; by: 'pm' | 'user'; briefAddendum?: string; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed' | 'rejected_at_execution'; error?: string }
+export interface PlanEvent { seq: number; type: 'plan_started' | 'node_completed' | 'node_failed' | 'node_waiting_decision' | 'node_detached' | 'intent_failed' | 'plan_amended' | 'plan_completed'; nodeId?: string; intentId?: string; at: string; message?: string }
 export interface PlanNode { id: string; title: string; prompt: string; acceptance?: string[]; dependsOn: string[]; exclusiveGroup?: string; agent: PlanAgent; reviewer: PlanAgent; templateId?: string; origin: 'file' | 'pm_amend' | 'user'; state: PlanNodeState; threadId?: string; pendingIntentId?: string; attempts: PlanNodeAttempt[]; retriesUsed: number; skippedReason?: string }
 export interface PlanRecord {
   schema: 'mesh-plan/v1'; planId: string; revision: number; title: string; workspaceId: string; deliveryTarget: string;
   source: { path: string; sha256: string; importedAt: string; id: string }; context?: string; status: PlanStatus; statusReason?: string;
   policy: { maxActiveTasks: number; maxRetriesPerNode: number; countWaitingAsActive: boolean };
-  pm: { agent: PlanAgent; model?: string; sessionId?: string; sessionCaptured: boolean; consecutiveFailures: number; turn?: PlanPmTurn; nextTurn?: number; retryAt?: string; tokenUsage?: TokenUsageMetrics; lastTurn?: { n: number; kind: 'event' | 'chat'; result: 'ok' | 'no_action' | 'failed'; at: string; error?: string } };
+  pm: { agent: PlanAgent; model?: string; sessionId?: string; sessionCaptured: boolean; consecutiveFailures: number; turn?: PlanPmTurn; nextTurn?: number; retryAt?: string; readyWakeKey?: string; tokenUsage?: TokenUsageMetrics; lastTurn?: { n: number; kind: 'event' | 'chat'; result: 'ok' | 'no_action' | 'failed'; at: string; error?: string } };
   nodes: PlanNode[]; eventCursor: number; nextEventSeq: number; createdAt: string; updatedAt: string;
+  dispatchIntents?: PlanDispatchIntent[]; events?: PlanEvent[];
 }
 /** Inputs only: validation, persistence and execution of intents belong to later work packages. */
 export type PlanIntentInput =

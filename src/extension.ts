@@ -1,6 +1,7 @@
 import { createRetargetCommand } from './ui/retarget-command';
 import { TaskOperations, TaskOperationContext } from './bridge/application/task-operations';
 import { TaskQueryService } from './bridge/application/task-query';
+import { PlanPmEventPump, PlanPmService, PlanScheduler, PlanStore, verifyPlanDelivery } from './bridge/planning';
 import { AsyncDispatcher } from './bridge/async-dispatcher';
 import { getTaskExecutionPath } from './bridge/types';
 import * as vscode from 'vscode';
@@ -448,6 +449,32 @@ export function activate(context: vscode.ExtensionContext) {
     rework: reworkController, control: taskControl, execution: executionController });
   const operationContext: TaskOperationContext = { actor: { kind: 'user', by: 'user' },
     admission: runtimeAdmission.ready ? 'ready' : 'blocked' };
+  if (runtimeAdmission.ready) {
+    const planRoot = path.join(storageDir, 'plans');
+    const planStore = new PlanStore(planRoot);
+    const planPm = new PlanPmService({ store: planStore, planDirectory: id => path.join(planRoot, id), executeAuxiliary: options => runner.executeAuxiliary(options) });
+    let planScheduler: PlanScheduler;
+    const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan));
+    planScheduler = new PlanScheduler({ store: planStore,
+      dispatch: (params, ref) => operations.dispatchPlan(operationContext, params, ref),
+      reconcile: ref => operations.reconcilePlanDispatch(ref),
+      getTask: id => queries.getFreshTask(id),
+      delivered: verifyPlanDelivery,
+      maxActiveTasksCap: () => vscode.workspace.getConfiguration('agentMeshBridge').get<number>('plan.maxActiveTasksCap', 6),
+      onEvents: plan => pmEvents.trigger(plan.planId),
+    });
+    const scan = () => { void planScheduler.scan().catch(error => console.error('[PlanScheduler] scan failed', error)); try { pmEvents.scan(); } catch (error) { console.error('[PlanPmEventPump] scan failed', error); } };
+    const unlisten = queries.onChanged(scan);
+    const timer = setInterval(scan, 60_000);
+    let watcher: fs.FSWatcher | undefined;
+    let fallbackTimer: NodeJS.Timeout | undefined;
+    try { watcher = fs.watch(planRoot, { recursive: true }, (_event, filename) => {
+      if (filename) { const value = filename.toString(); if (path.basename(value) === 'plan.json' || path.basename(value) === 'events.jsonl' || (value.split(/[\\/]/).includes('intents') && value.endsWith('.json'))) scan(); }
+    }); }
+    catch (error) { console.warn('[PlanScheduler] recursive plan watcher unavailable; using change polling', error); fallbackTimer = setInterval(scan, 1000); }
+    context.subscriptions.push({ dispose: () => { planScheduler.dispose(); pmEvents.dispose(); unlisten(); clearInterval(timer); if (fallbackTimer) clearInterval(fallbackTimer); watcher?.close(); } });
+    scan();
+  }
   const configSync = new ConfigSyncService(undefined, dshProvider);
   configSync.setAgentMcpEnv(agentMcpEnvFor(dshProvider));
   if (runtimeAdmission.ready) {
