@@ -714,12 +714,30 @@ export class MergeCoordinator {
       }
       if (resolutionPath && worktree.integration?.targetOldCommit !== targetOldCommit) {
         const oldTarget = worktree.integration?.targetOldCommit;
-        const prepared = prior?.phase === 'resolution_rebase_prepared' && prior.sourceCommit === sourceCommit && prior.validationPath === resolutionPath ? prior : undefined;
+        let prepared = prior?.phase === 'resolution_rebase_prepared' && prior.sourceCommit === sourceCommit && prior.validationPath === resolutionPath ? prior : undefined;
         if (!oldTarget) {
           const reason = 'Target changed while a resolution update was in progress; the resolution workspace was preserved.';
           this.finishBlocked(threadId, reason, oldTarget || '', sourceCommit, undefined, resolutionPath);
           return { status: 'blocked', message: reason };
         }
+        const replaceResolution = async (previousResolution: string): Promise<string> => {
+          const scratchRoot = thread.artifactDir ? taskValidationDir(thread.artifactDir) : path.join(this.storageDir, 'merge-worktrees');
+          fs.mkdirSync(scratchRoot, { recursive: true });
+          const nextResolution = path.join(scratchRoot, `${threadId}-${crypto.randomUUID()}`);
+          // If the ledger update is interrupted, recovery can adopt the registered clean checkout.
+          prepared.validationPath = nextResolution;
+          prepared.targetOldCommit = targetOldCommit;
+          this.writeTransaction(txPath, prepared);
+          await this.loggedGit(threadId, repoPath, ['worktree', 'add', '--detach', nextResolution, targetOldCommit]);
+          const latest = this.store.getTask(threadId)!;
+          const updated = structuredClone(latest);
+          updated.worktree!.supersededMergeResolutionPaths = [...new Set([...(updated.worktree!.supersededMergeResolutionPaths || []), previousResolution])];
+          updated.worktree!.mergeResolutionPath = nextResolution;
+          this.store.upsertTask(updated);
+          worktree.supersededMergeResolutionPaths = updated.worktree!.supersededMergeResolutionPaths;
+          worktree.mergeResolutionPath = nextResolution;
+          return nextResolution;
+        };
         let head = await this.loggedGit(threadId, resolutionPath, ['rev-parse', '--verify', 'HEAD^{commit}']);
         if (prepared && prepared.targetOldCommit !== targetOldCommit) {
           let mergeInProgress = false;
@@ -733,46 +751,40 @@ export class MergeCoordinator {
             await this.loggedGit(threadId, resolutionPath, ['reset', '--hard', targetOldCommit]);
             head = targetOldCommit;
           } else if (head !== oldTarget || mergeInProgress) {
-            const previousResolution = resolutionPath;
-            const scratchRoot = thread.artifactDir ? taskValidationDir(thread.artifactDir) : path.join(this.storageDir, 'merge-worktrees');
-            fs.mkdirSync(scratchRoot, { recursive: true });
-            const nextResolution = path.join(scratchRoot, `${threadId}-${crypto.randomUUID()}`);
-            await this.loggedGit(threadId, repoPath, ['worktree', 'add', '--detach', nextResolution, targetOldCommit]);
-            prepared.validationPath = nextResolution; prepared.targetOldCommit = targetOldCommit; this.writeTransaction(txPath, prepared);
-            const latest = this.store.getTask(threadId)!; const updated = structuredClone(latest);
-            updated.worktree!.supersededMergeResolutionPaths = [...new Set([...(updated.worktree!.supersededMergeResolutionPaths || []), previousResolution])];
-            updated.worktree!.mergeResolutionPath = nextResolution;
-            this.store.upsertTask(updated);
-            worktree.supersededMergeResolutionPaths = updated.worktree!.supersededMergeResolutionPaths;
-            worktree.mergeResolutionPath = nextResolution; resolutionPath = nextResolution; head = targetOldCommit;
+            resolutionPath = await replaceResolution(resolutionPath);
+            head = targetOldCommit;
           }
           prepared.targetOldCommit = targetOldCommit; this.writeTransaction(txPath, prepared);
         }
         let resolutionCommit: string = prepared?.resolutionCommit;
         if (!prepared) {
           if (head !== oldTarget || await this.loggedGit(threadId, resolutionPath, ['diff', '--name-only', '--diff-filter=U']) ||
-              await this.loggedGit(threadId, resolutionPath, ['diff', '--name-only']) || await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--exclude-standard']) ||
-              await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--ignored', '--exclude-standard'])) {
-            const reason = 'Resolution workspace has unstaged, untracked, ignored, or unresolved files; it was preserved.';
+              await this.loggedGit(threadId, resolutionPath, ['diff', '--name-only']) || await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--exclude-standard'])) {
+            const reason = 'Resolution workspace HEAD changed, or it has unstaged, untracked, or unresolved files; it was preserved.';
             this.finishBlocked(threadId, reason, oldTarget, sourceCommit, undefined, resolutionPath);
             return { status: 'blocked', message: reason };
           }
           const tree = await this.loggedGit(threadId, resolutionPath, ['write-tree']);
           resolutionCommit = await this.loggedGit(threadId, resolutionPath, ['-c', 'user.name=Agent Mesh Bridge', '-c', 'user.email=agent-mesh-bridge@localhost', 'commit-tree', tree, '-p', oldTarget, '-m', `Resolution ${threadId}`]);
           await this.loggedGit(threadId, repoPath, ['update-ref', `refs/mesh/resolutions/${threadId}`, resolutionCommit]);
-          this.writeTransaction(txPath, { threadId, sourceCommit, targetOldCommit, validationPath: resolutionPath,
-            phase: 'resolution_rebase_prepared', resolutionCommit, resolutionBaseCommit: oldTarget, at: new Date().toISOString() });
+          prepared = { threadId, sourceCommit, targetOldCommit, validationPath: resolutionPath,
+            phase: 'resolution_rebase_prepared', resolutionCommit, resolutionBaseCommit: oldTarget, at: new Date().toISOString() };
+          this.writeTransaction(txPath, prepared);
         }
         if (!this.isMergeStillAllowed(threadId, sourceCommit)) return { status: 'stale', message: 'Task was paused or deleted before updating the resolution.' };
         if (head === oldTarget) {
           if (await this.loggedGit(threadId, resolutionPath, ['write-tree']) !== await this.loggedGit(threadId, repoPath, ['rev-parse', `${resolutionCommit}^{tree}`]) ||
-              await this.loggedGit(threadId, resolutionPath, ['diff', '--name-only']) || await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--exclude-standard']) ||
-              await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--ignored', '--exclude-standard'])) {
+              await this.loggedGit(threadId, resolutionPath, ['diff', '--name-only']) || await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--exclude-standard'])) {
             const reason = 'The staged resolution changed after its recovery snapshot was saved; it was preserved.';
             this.finishBlocked(threadId, reason, oldTarget, sourceCommit, undefined, resolutionPath);
             return { status: 'blocked', message: reason };
           }
-          await this.loggedGit(threadId, resolutionPath, ['reset', '--hard', targetOldCommit]);
+          if (await this.loggedGit(threadId, resolutionPath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory'])) {
+            // A hard reset can overwrite ignored files that the new target tracks.
+            resolutionPath = await replaceResolution(resolutionPath);
+          } else {
+            await this.loggedGit(threadId, resolutionPath, ['reset', '--hard', targetOldCommit]);
+          }
         } else if (head !== targetOldCommit) {
           const reason = 'Resolution workspace HEAD changed during recovery; it was preserved.';
           this.finishBlocked(threadId, reason, oldTarget, sourceCommit, undefined, resolutionPath);
