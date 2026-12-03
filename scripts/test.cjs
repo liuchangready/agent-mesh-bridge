@@ -52,6 +52,7 @@ const LAYER_MAPPING = {
     'worktree-details.test.js',
   ]),
   boundary: new Set([
+    'planning-core.test.js',
     'controller-start-admission.test.js',
     'failed-round-recovery.test.js',
     'review-handoff-recovery.test.js',
