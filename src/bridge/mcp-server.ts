@@ -1393,6 +1393,14 @@ export class MCPServer {
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
         });
+        if (resumed.status === 'reviewing' && resumed.reviewBlocked) {
+          return {
+            threadId: args.threadId,
+            status: resumed.status,
+            reviewBlocked: resumed.reviewBlocked,
+            message: `Task ${args.threadId} returned to review and remains parked.`,
+          };
+        }
         return {
           threadId: args.threadId,
           status: resumed.status,

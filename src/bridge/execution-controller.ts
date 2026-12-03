@@ -2934,6 +2934,18 @@ export class ExecutionController {
     const cancellations = new CancellationRegistry(this.storageDir);
     cancellations.clear(threadId);
     if (cancellations.peek(threadId)) throw new Error(`Cannot resume task ${threadId}: cancellation request could not be cleared.`);
+    const reviewBlock = updated.execution!.phase === 'review' ? updated.reviewBlocked : undefined;
+    if (reviewBlock) {
+      const parked = await this.taskStore.transitionExecution(threadId, updated.execution!.revision, task => {
+        if (task.cleanup || task.execution?.run || cancellations.peek(threadId)) {
+          throw new Error('Task changed while preparing to restore its parked review.');
+        }
+        task.status = 'reviewing';
+        task.execution!.queue = { reason: 'dependency', enteredAt: reviewBlock.at };
+      });
+      this.wakeQueuedTasks();
+      return parked;
+    }
     if (!this.ownsRuns && updated.status === 'paused') {
       return this.taskStore.transitionExecution(threadId, updated.execution!.revision, (task) => {
         if (task.status !== 'paused' || task.cleanup || task.execution?.run || cancellations.peek(threadId)) {

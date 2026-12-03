@@ -222,7 +222,7 @@ describe('Unified Execution Policy Tests', () => {
     }
   });
 
-  test('v2 scheduler wakes a dependency-blocked review after its sibling settles', async (t) => {
+  test('v2 scheduler restores a paused dependency-blocked review and wakes it after its sibling settles', async (t) => {
     const fixture = await setupFixture({ useFastLock: true, standingScanIntervalMs: 60_000 });
     const rework = new ReworkController(fixture.store, fixture.callbackManager);
     try {
@@ -247,6 +247,15 @@ describe('Unified Execution Policy Tests', () => {
       assert.equal((await fixture.controller.startExecution(review.threadId)).reason, 'dependency_pending');
       await fixture.controller.scanAndDrain();
       assert.equal(wake.mock.callCount(), 0);
+      const paused = await fixture.controller.pauseExecution(review.threadId);
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.execution?.queue, undefined);
+      const resumed = await fixture.controller.resumeOperation(review.threadId);
+      assert.equal(resumed.status, 'reviewing');
+      assert.deepEqual(resumed.reviewBlocked, parked.reviewBlocked);
+      assert.deepEqual(resumed.execution?.queue, parked.execution?.queue);
+      assert.equal(resumed.execution?.run, undefined);
+      assert.equal(wake.mock.callCount(), 0);
       await fixture.store.transitionExecution(dependency.threadId, dependency.execution!.revision, (task) => {
         task.status = 'failed';
       });
@@ -257,6 +266,41 @@ describe('Unified Execution Policy Tests', () => {
       }
       assert.equal(wake.mock.callCount(), 1);
       assert.equal(fixture.store.getTask(review.threadId)?.reviewBlocked, undefined);
+    } finally {
+      rework.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  test('v2 resume preserves an external review park until the user explicitly wakes the reviewer', async (t) => {
+    const fixture = await setupFixture({ useFastLock: true });
+    const rework = new ReworkController(fixture.store, fixture.callbackManager);
+    try {
+      const review = createThread('thread_external_review_park', 'review');
+      review.status = 'reviewing';
+      review.rounds[0].status = 'completed';
+      review.execution!.budget.spentActiveMs = 123;
+      fixture.addRunnableThread(review);
+      const wake = t.mock.method(fixture.callbackManager, 'launchReviewer', async () => ({ launchSucceeded: false }));
+      await rework.blockReview({ threadId: review.threadId, reason: 'Waiting for revised evidence' });
+      await fixture.controller.pauseExecution(review.threadId);
+      const resumed = await fixture.controller.resumeOperation(review.threadId);
+
+      assert.equal(resumed.status, 'reviewing');
+      assert.equal(resumed.reviewBlocked?.reason, 'Waiting for revised evidence');
+      assert.equal(resumed.execution?.queue?.reason, 'dependency');
+      assert.equal(resumed.execution?.operationId, review.execution?.operationId);
+      assert.equal(resumed.execution?.budget.spentActiveMs, 123);
+      assert.equal(resumed.reviewerSessionId, review.reviewerSessionId);
+      assert.equal(resumed.rounds[0].status, 'completed');
+      assert.equal(resumed.interruption, undefined);
+      assert.equal(resumed.interruptions?.at(-1)?.kind, 'paused');
+      assert.equal(wake.mock.callCount(), 0);
+
+      assert.equal(await fixture.controller.wakeReviewerV2(review.threadId, 1, true), true);
+      await fixture.controller.waitForActiveExecutions(3000);
+      assert.equal(wake.mock.callCount(), 1);
+      assert.equal(fixture.store.reloadTask(review.threadId)?.reviewBlocked, undefined);
     } finally {
       rework.dispose();
       await fixture.cleanup();

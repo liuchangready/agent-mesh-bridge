@@ -1007,9 +1007,13 @@ export function activate(context: vscode.ExtensionContext) {
             const resumedRound = resumed.rounds.find(entry => entry.round === roundNumber && entry.type !== 'approval');
             if (needsMergeReview && !resumedRound) throw new Error(`Resume was accepted but round ${roundNumber ?? 'unknown'} is missing.`);
             const round = needsMergeReview ? resumedRound!.round : roundNumber ?? thread.currentRound;
-            vscode.window.showInformationMessage(
-              `已请求恢复任务 ${threadId} 第 ${round} 轮。`,
-            );
+            if (resumed.status === 'reviewing' && resumed.reviewBlocked) {
+              const block = resumed.reviewBlocked;
+              const reason = block.reason || (block.waitingForThreadId ? `等待任务 ${block.waitingForThreadId}` : '等待人工解除挂起');
+              vscode.window.showInformationMessage(`任务 ${threadId} 已恢复到审阅状态，审阅仍挂起。${reason}`);
+            } else {
+              vscode.window.showInformationMessage(`已请求恢复任务 ${threadId} 第 ${round} 轮。`);
+            }
             TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
           } catch (e: any) {
             vscode.window.showErrorMessage(`恢复暂停任务失败: ${e.message}`);

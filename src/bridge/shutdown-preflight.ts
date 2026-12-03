@@ -562,7 +562,7 @@ export function prepareRuntimePreflightSnapshot(storageDir: string): ReturnType<
   return initialized;
 }
 
-function historicalDeliveryProblem(task: DelegationThread, storageDir?: string): string | undefined {
+function historicalDeliveryProblem(task: DelegationThread, targetCommits: Map<string, string>, storageDir?: string): string | undefined {
   const worktree = task.worktree as any;
   if (!worktree) return undefined;
   const integration = worktree.integration || {};
@@ -577,16 +577,24 @@ function historicalDeliveryProblem(task: DelegationThread, storageDir?: string):
   const repositoryPath = target?.repositoryPath || worktree.repositoryPath || worktree.mainPath;
   const approvedCommit = worktree.approvedCommit || [...(task.mergeHistory || [])].reverse()
     .find((entry: any) => entry?.phase === 'merged' && typeof entry.candidateCommit === 'string')?.candidateCommit;
+  const isCommitId = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value);
   if (typeof ref !== 'string' || !/^refs\/heads\/[A-Za-z0-9._/-]+$/.test(ref) || ref.includes('..') || ref.includes('@{') ||
       typeof repositoryPath !== 'string' || !path.isAbsolute(repositoryPath) ||
-      typeof approvedCommit !== 'string' || !/^[a-f0-9]{40,64}$/i.test(approvedCommit)) {
+      !isCommitId(approvedCommit)) {
     return 'Merged status lacks a pinned local branch, repository path, or approved commit proof.';
   }
+  const ancestors = [approvedCommit, integration.targetCommit, integration.mergedCommit]
+    .filter((value): value is string => typeof value === 'string');
+  if (!ancestors.every(isCommitId)) return 'Merged status has an invalid recorded Git delivery commit.';
+
   try {
     const run = (args: string[]) => gitOutput(repositoryPath, args, storageDir);
-    const targetCommit = run(['rev-parse', '--verify', `${ref}^{commit}`]);
-    const ancestors = [approvedCommit, integration.targetCommit, integration.mergedCommit].filter((value): value is string => typeof value === 'string');
-    for (const commit of ancestors) run(['merge-base', '--is-ancestor', commit, targetCommit]);
+    const key = JSON.stringify([repositoryPath, ref]);
+    const targetCommit = targetCommits.get(key) ?? run(['rev-parse', '--verify', `${ref}^{commit}`]);
+    targetCommits.set(key, targetCommit);
+    // The target is the only independent tip if it contains every recorded commit.
+    const independentTips = run(['merge-base', '--independent', targetCommit, ...new Set(ancestors)]);
+    if (independentTips !== targetCommit) return 'Pinned delivery ref does not prove the approved merge is present.';
   } catch (error: any) {
     return `Pinned delivery ref does not prove the approved merge is present: ${error?.stderr?.toString?.().trim() || error?.message || error}`;
   }
@@ -727,6 +735,7 @@ export function inspectShutdownPreflight(input: {
   const blockers: CutoverBlocker[] = [];
   const preservedMergeHandoffs: PreservedMergeHandoff[] = [];
   const preservedPausedReworks: PreservedPausedRework[] = [];
+  const historicalTargetCommits = new Map<string, string>();
   const components = input.components || [];
   const required = input.requiredComponents || ['extension-host', 'standalone-mcp'];
   for (const name of required) {
@@ -809,7 +818,7 @@ export function inspectShutdownPreflight(input: {
       blockers.push({ code: 'UNDELIVERED_APPROVAL', threadId: thread.threadId,
         evidence: `Approved commit ${thread.worktree.approvedCommit} is not recorded as merged or no_changes.` });
     }
-    const deliveryProblem = thread.status === 'completed' ? historicalDeliveryProblem(thread, input.storageDir) : undefined;
+    const deliveryProblem = thread.status === 'completed' ? historicalDeliveryProblem(thread, historicalTargetCommits, input.storageDir) : undefined;
     if (deliveryProblem) blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: deliveryProblem });
     if (!preserved && thread.execution?.next) blockers.push({ code: 'PENDING_HANDOFF', threadId: thread.threadId,
       evidence: `Durable ${thread.execution.next.phase} handoff from ${thread.execution.next.sourceRunId || 'unknown source run'} is unconsumed.` });
@@ -902,6 +911,7 @@ export function inspectV2RuntimeActivation(input: {
   const blockers: CutoverBlocker[] = [];
   const mergeBlockers: RuntimeActivationReport['mergeBlockers'] = [];
   const scopedMergeBlockers: RuntimeActivationReport['scopedMergeBlockers'] = [];
+  const historicalTargetCommits = new Map<string, string>();
   const probe = input.probe || probeProcessIdentity;
   let inventory: any;
   try {
@@ -1104,7 +1114,7 @@ export function inspectV2RuntimeActivation(input: {
       evidence: `Historical ${task.execution.next.phase} handoff from ${task.execution.next.sourceRunId || 'unknown source run'} remains unconsumed.` });
     if (task.cleanup) blockers.push({ code: 'CLEANUP_IN_PROGRESS', threadId: task.threadId,
       evidence: `Historical ${task.cleanup.action} cleanup token ${task.cleanup.token} remains active.` });
-    const deliveryProblem = historicalDeliveryProblem(task, input.storageDir);
+    const deliveryProblem = historicalDeliveryProblem(task, historicalTargetCommits, input.storageDir);
     if (task.status !== 'completed' || (task.rounds || []).some((round) => round.status === 'running') ||
         (task.decision && !task.decision.answer) || (task.execution?.queue) ||
         (task.reviewWake && !task.reviewWake.gaveUp) ||

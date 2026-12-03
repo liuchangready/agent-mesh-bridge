@@ -1590,13 +1590,21 @@ test('runtime admission recognizes a completed legacy merge only when its fixed 
     assert.equal(JSON.parse(accepted.stdout).startupAdmission.ready, true);
     assert.deepEqual(snapshotTree(storage), before, 'startup admission must be read-only after a verified real merge');
 
-    task.threadId = 'completed-v1-unmerged-approval';
-    task.worktree.integration = { phase: 'ready', updatedAt: new Date().toISOString() };
-    fs.writeFileSync(path.join(storageThreads, `${task.threadId}.json`), JSON.stringify(task));
-    fs.writeFileSync(path.join(storage, 'delegation_threads.json'), JSON.stringify([JSON.parse(fs.readFileSync(path.join(storageThreads, 'completed-v1-merged.json'), 'utf8')), task]));
+    runGit('branch', 'undelivered', oldTarget);
+    const unrelated = runGit('commit-tree', `${oldTarget}^{tree}`, '-p', oldTarget, '-m', 'unrelated delivery');
+    const unmerged = { ...task, threadId: 'completed-v1-unmerged-approval', worktree: { ...task.worktree,
+      integration: { ...task.worktree.integration, phase: 'ready' } } };
+    const wrongRef = { ...task, threadId: 'completed-v1-wrong-ref', worktree: { ...task.worktree, targetRef: 'refs/heads/undelivered' } };
+    const wrongMerge = { ...task, threadId: 'completed-v1-wrong-merge', worktree: { ...task.worktree,
+      integration: { ...task.worktree.integration, mergedCommit: unrelated } } };
+    const records = [task, unmerged, wrongRef, wrongMerge];
+    for (const record of records) fs.writeFileSync(path.join(storageThreads, `${record.threadId}.json`), JSON.stringify(record));
+    fs.writeFileSync(path.join(storage, 'delegation_threads.json'), JSON.stringify(records));
     const blocked = runStartupPreflightCli(home);
     assert.equal(blocked.status, 2, blocked.stdout || blocked.stderr);
-    assert.ok(JSON.parse(blocked.stdout).startupAdmission.blockers.some((item: any) => item.code === 'HISTORICAL_TASK_NOT_DRAINED'));
+    const undelivered = JSON.parse(blocked.stdout).startupAdmission.blockers
+      .filter((item: any) => item.code === 'HISTORICAL_TASK_NOT_DRAINED').map((item: any) => item.threadId);
+    assert.deepEqual(new Set(undelivered), new Set([unmerged.threadId, wrongRef.threadId, wrongMerge.threadId]));
   } finally {
     if (previousGit === undefined) delete process.env.MESH_GIT_PATH; else process.env.MESH_GIT_PATH = previousGit;
     fs.rmSync(home, { recursive: true, force: true });
