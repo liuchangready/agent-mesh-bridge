@@ -100,4 +100,3 @@ export function validationNodeDirs(): string[] {
   }
   return dirs;
 }
-
