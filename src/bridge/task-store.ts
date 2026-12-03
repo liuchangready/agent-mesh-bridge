@@ -947,7 +947,9 @@ export class TaskStore extends EventEmitter {
         );
       }
       const priorRun = thread.execution?.run;
+      const priorPlanRef = JSON.stringify(thread.planRef);
       change(thread);
+      if (JSON.stringify(thread.planRef) !== priorPlanRef) throw new Error('Task plan binding cannot be changed');
       if (cleanupToken && priorRun && !thread.execution?.run) {
         const cleanup = thread.cleanup;
         if (!runExitProof || runExitProof.runId !== priorRun.id ||
@@ -1533,6 +1535,12 @@ export class TaskStore extends EventEmitter {
                !prior.worktree || fs.existsSync(prior.worktree.path) || !fs.existsSync(thread.worktree.path))) {
             throw new Error('Task execution path cannot be changed');
           }
+        }
+        for (const prior of authority) {
+          if (prior.planRef) {
+            if (thread.planRef && JSON.stringify(thread.planRef) !== JSON.stringify(prior.planRef)) throw new Error('Task plan binding cannot be changed');
+            thread.planRef = structuredClone(prior.planRef);
+          } else if (thread.planRef) throw new Error('Cannot add a plan binding to an existing task');
         }
         for (const prior of authority) preferBinding(thread, prior);
         thread.taskTemplate = structuredClone(onDisk?.taskTemplate || inMemory?.taskTemplate || thread.taskTemplate);

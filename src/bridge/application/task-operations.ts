@@ -5,7 +5,7 @@ import { ExecutionController } from '../execution-controller';
 import { TaskStore } from '../task-store';
 import { assertCanExecute } from '../agent-capabilities';
 import { assertCurrentReviewerRun, requireV2ExecutionEligibility } from '../execution-gate';
-import { assertDedicatedTask, ApproveTaskParams, DispatchTaskParams, ExecutorOverride, RequestReworkParams } from '../types';
+import { assertDedicatedTask, ApproveTaskParams, DispatchTaskParams, ExecutorOverride, RequestReworkParams, PlanRef } from '../types';
 
 /** Built by the trusted host from verified process/session identity, never from tool arguments.
  * A receiver with an unknown thread must use threadId: undefined. */
@@ -32,7 +32,7 @@ type BlockInput = Parameters<ReworkController['blockReview']>[0];
 export class TaskOperations {
   constructor(private readonly services: {
     store: TaskStore;
-    dispatcher: Pick<AsyncDispatcher, 'dispatchTask'>;
+    dispatcher: Pick<AsyncDispatcher, 'dispatchTask'> & Partial<Pick<AsyncDispatcher, 'dispatchPlanTask' | 'reconcilePlanDispatch'>>;
     rework: Pick<ReworkController, 'requestRework' | 'blockReview' | 'approveTask' | 'requestMergeDecision' | 'submitMergeDecision' | 'submitMergeResolution' | 'retryMerge' | 'resumeTask' | 'retryTask' | 'retargetTask'>;
     control: Pick<TaskControlService, 'pauseTask'>;
     execution: Pick<ExecutionController, 'requestTaskDecision' | 'submitTaskDecision'>;
@@ -79,6 +79,16 @@ export class TaskOperations {
   dispatch(ctx: TaskOperationContext, params: DispatchTaskParams) {
     this.admit(ctx, undefined, 'dispatch');
     return this.services.dispatcher.dispatchTask(params);
+  }
+  /** For resident host plan orchestration only; never map MCP arguments here. */
+  dispatchPlan(ctx: TaskOperationContext, params: DispatchTaskParams, ref: PlanRef) {
+    this.admit(ctx, undefined, 'dispatch');
+    if (!this.services.dispatcher.dispatchPlanTask) throw new Error('Plan dispatch is unavailable');
+    return this.services.dispatcher.dispatchPlanTask(params, ref);
+  }
+  reconcilePlanDispatch(ref: PlanRef) {
+    if (!this.services.dispatcher.reconcilePlanDispatch) throw new Error('Plan dispatch reconciliation is unavailable');
+    return this.services.dispatcher.reconcilePlanDispatch(ref);
   }
   rework(ctx: TaskOperationContext, params: RequestReworkParams) {
     const run = this.admit(ctx, params.threadId, 'review', !!(params.targetAgent || params.model));

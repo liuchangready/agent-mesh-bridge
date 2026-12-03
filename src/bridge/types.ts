@@ -879,7 +879,11 @@ export function getTaskExecutionPath(thread: DelegationThread): string {
   return executionPath;
 }
 
+export interface PlanRef { planId: string; nodeId: string; attemptNo: number; intentId: string }
+
 export interface DelegationThread {
+  /** Written only by the trusted plan dispatch path. */
+  planRef?: PlanRef;
   failure?: TaskFailure;
   failureRevision?: number;
   execution?: ExecutionControl;
