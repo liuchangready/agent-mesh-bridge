@@ -15,6 +15,7 @@ import { getProcessBirthId, killProcessTree } from './platform';
 import { taskValidationDir } from './round-log';
 import { resolveNodeCommand } from './deepseek-harness';
 import { createMergeLog, noteMergeFailure } from './merge-recovery';
+import { writeMergeTransaction } from './merge-transaction-journal';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const CHILD_ACK_TIMEOUT_MS = 10_000;
@@ -64,104 +65,9 @@ export function recordMergeFailureReview(thread: DelegationThread, worktree: Mer
   thread.updatedAt = at;
 }
 
-/** Where a repository declares its own combined-validation commands. */
-export const VALIDATION_MANIFEST = path.join('.agent-mesh-bridge', 'validate.json');
-
-const VALIDATION_STEP_TIMEOUT_MS = 20 * 60 * 1000;
-const PACKAGE_TEST_TIMEOUT_MS = 60 * 60 * 1000;
-
-export interface ValidationStep {
-  command: string;
-  args: string[];
-  label: string;
-  needsShell: boolean;
-  timeoutMs: number;
-}
-
-export type ValidationStrategy =
-  | { ok: true; kind: 'package-scripts'; steps: ValidationStep[] }
-  | { ok: true; kind: 'manifest'; steps: ValidationStep[] }
-  | { ok: false; error: string };
-
-/**
- * Resolve how to validate a merged tree.
- *
- * `package.json` scripts stay the primary contract because every Node project in
- * this mesh already carries them. A repository without one (Unity, Gradle, MSBuild)
- * declares its own commands in `.agent-mesh-bridge/validate.json` so the merge gate
- * stops refusing the whole project: refusing an approved Unity task forever is a
- * bridge capability gap, not a code defect. Everything else stays a hard refusal —
- * a missing strategy must never be read as "validation passed".
- */
-export function readValidationStrategy(cwd: string): ValidationStrategy {
-  const manifestPath = path.join(cwd, VALIDATION_MANIFEST);
-  let pkg: any;
-  try { pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8')); }
-  catch { pkg = undefined; }
-  if (pkg) {
-    const scripts = pkg.scripts || {};
-    if (!scripts.compile || !scripts.test) {
-      return { ok: false, error: 'Validation strategy must provide both package scripts "compile" and "test".' };
-    }
-    const steps: ValidationStep[] = [
-      { command: scripts.compile, args: [], label: 'npm run compile', needsShell: true, timeoutMs: VALIDATION_STEP_TIMEOUT_MS },
-      { command: scripts.test, args: [], label: 'npm test', needsShell: true, timeoutMs: PACKAGE_TEST_TIMEOUT_MS },
-    ];
-    return { ok: true, kind: 'package-scripts', steps };
-  }
-  if (!fs.existsSync(manifestPath)) {
-    return {
-      ok: false,
-      error:
-        'No supported validation strategy: package.json is missing or invalid and ' +
-        `${VALIDATION_MANIFEST.split(path.sep).join('/')} was not found.`,
-    };
-  }
-  let raw: any;
-  try { raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
-  catch (error: any) {
-    return { ok: false, error: `Validation manifest ${VALIDATION_MANIFEST} is not valid JSON: ${error?.message || error}` };
-  }
-  const declared = Array.isArray(raw?.commands) ? raw.commands : undefined;
-  if (!declared || declared.length === 0) {
-    return { ok: false, error: `Validation manifest ${VALIDATION_MANIFEST} must declare a non-empty "commands" array.` };
-  }
-  const steps: ValidationStep[] = [];
-  for (const [index, entry] of declared.entries()) {
-    if (typeof entry === 'string' && entry.trim()) {
-      steps.push({ command: entry.trim(), args: [], label: `command ${index + 1}`, needsShell: true, timeoutMs: VALIDATION_STEP_TIMEOUT_MS });
-      continue;
-    }
-    if (!entry || typeof entry !== 'object' || typeof entry.command !== 'string' || !entry.command.trim()) {
-      return { ok: false, error: `Validation manifest ${VALIDATION_MANIFEST} command ${index + 1} needs a non-empty "command".` };
-    }
-    const args = Array.isArray(entry.args) ? entry.args.map((value: unknown) => String(value)) : [];
-    const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : `command ${index + 1}`;
-    steps.push({ command: entry.command.trim(), args, label, needsShell: entry.shell === true, timeoutMs: VALIDATION_STEP_TIMEOUT_MS });
-  }
-  return { ok: true, kind: 'manifest', steps };
-}
-
-/**
- * Directories that must be visible when a validation step shells out to Node.
- *
- * An extension host or MCP server can be launched from an environment that has
- * no `node` on PATH (a desktop app shipping its own runtime, a service manager,
- * a shortcut with a trimmed environment). The validation child inherits that
- * PATH, so `tsc` and `node --test` shims resolve `node` from the shell and fail
- * with "'node' is not recognized" even though dependencies are installed.
- *
- * Resolving the executable here and exposing its directory keeps the merge gate
- * independent of the environment the bridge process happened to inherit.
- */
-export function validationNodeDirs(): string[] {
-  const dirs: string[] = [];
-  const resolved = resolveNodeCommand();
-  if (resolved && (resolved.includes('/') || resolved.includes('\\'))) {
-    dirs.push(path.dirname(resolved));
-  }
-  return dirs;
-}
+export { VALIDATION_MANIFEST, readValidationStrategy, validationNodeDirs } from './merge-validation';
+export type { ValidationStep, ValidationStrategy } from './merge-validation';
+import { readValidationStrategy, validationNodeDirs } from './merge-validation';
 
 export class MergeCoordinator {
   private readonly executions: TaskExecutionRegistry;
@@ -676,20 +582,10 @@ export class MergeCoordinator {
       }
       if (recovered) {
         if (!await acquireRepositoryLock()) return { status: 'stale', message: 'Task was paused or deleted while waiting for repository recovery lock.' };
-        const sync = ['checkout_synced', 'stash_restoring', 'stash_applied', 'stash_cleanup_started', 'stash_cleanup_prepared', 'stash_reflog_published', 'stash_ref_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery', 'stash_restored', 'stash_restore_conflict', 'ledger_written'].includes(prior.phase)
-          ? { ok: true, error: '', path: prior.checkoutPath, commit: targetOldCommit }
-          : await this.syncCheckedOutTarget(repoPath, targetRef, prior.candidateCommit!, false, prior.targetOldCommit, threadId);
-        if (!sync.ok) { this.finishBlocked(threadId, sync.error, prior.targetOldCommit, sourceCommit, sync.path); return { status: 'blocked', message: sync.error }; }
-        if (!['stash_restoring', 'stash_applied', 'stash_cleanup_started', 'stash_cleanup_prepared', 'stash_reflog_published', 'stash_ref_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery', 'stash_restored', 'stash_restore_conflict', 'ledger_written'].includes(prior.phase)) {
-          prior.phase = 'checkout_synced'; this.writeTransaction(txPath, prior);
-        }
-        await this.restoreLandingStash(threadId, prior, txPath);
-        if (prior.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, prior);
-        const validationStatus = prior.validationPath ? await this.cleanupValidationWorktree(repoPath, threadId, prior.validationPath) : undefined;
-        await this.finishMerged(threadId, sync.commit || prior.candidateCommit!, prior.targetOldCommit, sync.path,
-          prior.validationPath ? this.validationRecord(prior.validationPath, prior.validationCommit, prior.validationResult, validationStatus) : undefined, prior.candidateCommit);
-        prior.phase = 'ledger_written'; this.writeTransaction(txPath, prior);
-        return { status: 'merged', message: 'Recovered completed merge transaction.', commit: sync.commit || prior.candidateCommit };
+        return await this.recoverLandedTransaction(threadId, repoPath, targetRef, sourceCommit, prior, {
+          alreadySyncedCommit: targetOldCommit, syncThreadId: threadId,
+          message: 'Recovered completed merge transaction.',
+        });
       }
       if (prior?.stashToken && prior.phase === 'stash_restore_conflict') {
         const reason = 'The previous landing stash needs manual recovery before another merge attempt.';
@@ -879,84 +775,86 @@ export class MergeCoordinator {
           retainForResolution = true;
           return this.finishMergeFailure(threadId, 'validation_failed', error, targetOldCommit, sourceCommit, undefined, scratch);
         }
-        const candidateCommit = await this.loggedGit(threadId, scratch, ['-c', 'user.name=Agent Mesh Bridge', '-c', 'user.email=agent-mesh-bridge@localhost', 'commit-tree', validationTree, '-p', targetOldCommit, '-p', sourceCommit, '-m', `Merge ${threadId}`]);
-        if (await this.loggedGit(threadId, scratch, ['rev-parse', `${candidateCommit}^{tree}`]) !== validationTree || await this.loggedGit(threadId, scratch, ['write-tree']) !== validationTree) {
-          throw new Error('The recorded validation commit does not match the combined tree that was validated.');
-        }
+        const candidateCommit = await this.createValidatedCandidate(threadId, scratch, validationTree, targetOldCommit, sourceCommit);
         validationCommit = candidateCommit;
         tx.validationCommit = validationCommit;
         tx.phase = 'validated'; tx.candidateCommit = candidateCommit; this.writeTransaction(txPath, tx);
         retainForResolution = true;
         if (!this.isMergeStillAllowed(threadId, sourceCommit)) { validationResult = 'cancelled'; return { status: 'stale', message: 'Task was paused or deleted before the validated integration could be written.' }; }
-        if (!await acquireRepositoryLock()) return { status: 'stale', message: 'Task was paused or deleted while waiting for repository landing lock.' };
-        if (priorValidationCleanup) await this.cleanupValidationWorktree(repoPath, threadId, priorValidationCleanup);
-        const beforeLanding = await this.syncCheckedOutTarget(repoPath, targetRef, candidateCommit, true, targetOldCommit, threadId);
-        if (beforeLanding.commit && beforeLanding.commit !== targetOldCommit) {
-          const current = this.store.getTask(threadId);
-          if (current) {
-            const updated = structuredClone(current);
-            updated.mergeHistory = [...(updated.mergeHistory || []), { id: crypto.randomUUID(), number: (updated.mergeHistory?.length || 0) + 1,
-              at: new Date().toISOString(), phase: 'blocked', result: 'failed', errorCode: 'TARGET_MOVED',
-              targetRef, targetOldCommit, targetCommit: beforeLanding.commit, candidateCommit: sourceCommit, attemptId: this.attemptLogs.get(threadId)?.id }];
-            this.store.upsertTask(updated);
+        // The target lock remains held; shared checkout, stash and ref writes
+        // begin only after this boundary acquires the repository lock.
+        const landValidatedCandidate = async (): Promise<MergeResult & { retryTarget?: boolean }> => {
+          if (!await acquireRepositoryLock()) return { status: 'stale', message: 'Task was paused or deleted while waiting for repository landing lock.' };
+          if (priorValidationCleanup) await this.cleanupValidationWorktree(repoPath, threadId, priorValidationCleanup);
+          const beforeLanding = await this.syncCheckedOutTarget(repoPath, targetRef, candidateCommit, true, targetOldCommit, threadId);
+          if (beforeLanding.commit && beforeLanding.commit !== targetOldCommit) {
+            const current = this.store.getTask(threadId);
+            if (current) {
+              const updated = structuredClone(current);
+              updated.mergeHistory = [...(updated.mergeHistory || []), { id: crypto.randomUUID(), number: (updated.mergeHistory?.length || 0) + 1,
+                at: new Date().toISOString(), phase: 'blocked', result: 'failed', errorCode: 'TARGET_MOVED',
+                targetRef, targetOldCommit, targetCommit: beforeLanding.commit, candidateCommit: sourceCommit, attemptId: this.attemptLogs.get(threadId)?.id }];
+              this.store.upsertTask(updated);
+            }
+            return { status: 'blocked', message: 'Target advanced; retrying integration.', retryTarget: true };
           }
-          return { status: 'blocked', message: 'Target advanced; retrying integration.', retryTarget: true };
-        }
-        if (!beforeLanding.ok) {
-          this.finishBlocked(threadId, beforeLanding.error, targetOldCommit, sourceCommit, beforeLanding.path, retainForResolution ? scratch : undefined);
-          return { status: 'blocked', message: beforeLanding.error };
-        }
-        if (beforeLanding.path) {
-          tx.checkoutPath = beforeLanding.path;
+          if (!beforeLanding.ok) {
+            this.finishBlocked(threadId, beforeLanding.error, targetOldCommit, sourceCommit, beforeLanding.path, retainForResolution ? scratch : undefined);
+            return { status: 'blocked', message: beforeLanding.error };
+          }
+          if (beforeLanding.path) {
+            tx.checkoutPath = beforeLanding.path;
+            try {
+              await this.createLandingStash(threadId, tx, txPath);
+              const ignored = (await this.loggedGit(threadId, beforeLanding.path, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], true)).split('\0').filter(Boolean);
+              const incoming = (await this.loggedGit(threadId, repoPath, ['diff', '--name-only', '--diff-filter=AMRT', '-z', targetOldCommit, candidateCommit], true)).split('\0').filter(Boolean);
+              const normalize = (value: string) => process.platform === 'win32' ? value.replace(/\/$/, '').toLowerCase() : value.replace(/\/$/, '');
+              const blockers = ignored.filter((file) => incoming.some((name) => {
+                const a = normalize(file); const b = normalize(name);
+                return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+              }));
+              if (blockers.length) throw new Error(`Ignored checkout files prevent synchronization: ${blockers.join(', ')}`);
+              await this.loggedGit(threadId, beforeLanding.path, ['read-tree', '-n', '-u', '-m', targetOldCommit, candidateCommit]);
+            } catch (error) {
+              await this.restoreLandingStash(threadId, tx, txPath);
+              if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
+              throw error;
+            }
+          }
+          if (!this.isMergeStillAllowed(threadId, sourceCommit)) { await this.restoreLandingStash(threadId, tx, txPath); if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx); validationResult = 'cancelled'; return { status: 'stale', message: 'Task was paused or deleted before the target ref update.' }; }
+          // update-ref's old-value argument prevents overwriting a ref changed outside this lock.
           try {
-            await this.createLandingStash(threadId, tx, txPath);
-            const ignored = (await this.loggedGit(threadId, beforeLanding.path, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], true)).split('\0').filter(Boolean);
-            const incoming = (await this.loggedGit(threadId, repoPath, ['diff', '--name-only', '--diff-filter=AMRT', '-z', targetOldCommit, candidateCommit], true)).split('\0').filter(Boolean);
-            const normalize = (value: string) => process.platform === 'win32' ? value.replace(/\/$/, '').toLowerCase() : value.replace(/\/$/, '');
-            const blockers = ignored.filter((file) => incoming.some((name) => {
-              const a = normalize(file); const b = normalize(name);
-              return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-            }));
-            if (blockers.length) throw new Error(`Ignored checkout files prevent synchronization: ${blockers.join(', ')}`);
-            await this.loggedGit(threadId, beforeLanding.path, ['read-tree', '-n', '-u', '-m', targetOldCommit, candidateCommit]);
+            verifyGitMergeTargetRef(repoPath, targetRef, this.storageDir);
+            await this.loggedGit(threadId, repoPath, ['update-ref', targetRef, candidateCommit, targetOldCommit]);
           } catch (error) {
-            await this.restoreLandingStash(threadId, tx, txPath);
+            const restored = await this.restoreLandingStash(threadId, tx, txPath);
             if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
-            throw error;
+            if (!restored) throw new Error(`Could not restore local changes after target update failed: ${String(error)}`);
+            const latestTarget = await this.loggedGit(threadId, repoPath, ['rev-parse', '--verify', `${targetRef}^{commit}`]);
+            if (latestTarget === targetOldCommit) throw error;
+            const current = this.store.getTask(threadId);
+            if (current) {
+              const updated = structuredClone(current);
+              updated.mergeHistory = [...(updated.mergeHistory || []), { id: crypto.randomUUID(), number: (updated.mergeHistory?.length || 0) + 1,
+                at: new Date().toISOString(), phase: 'blocked', result: 'failed', errorCode: 'CAS_FAILED',
+                error: String(error).slice(-5000), targetRef, targetOldCommit, targetCommit: latestTarget,
+                candidateCommit: sourceCommit, attemptId: this.attemptLogs.get(threadId)?.id }];
+              this.store.upsertTask(updated);
+            }
+            return { status: 'blocked', message: 'Target advanced; retrying integration against its latest commit.', retryTarget: true };
           }
-        }
-        if (!this.isMergeStillAllowed(threadId, sourceCommit)) { await this.restoreLandingStash(threadId, tx, txPath); if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx); validationResult = 'cancelled'; return { status: 'stale', message: 'Task was paused or deleted before the target ref update.' }; }
-        // update-ref's old-value argument prevents overwriting a ref changed outside this lock.
-        try {
-          verifyGitMergeTargetRef(repoPath, targetRef, this.storageDir);
-          await this.loggedGit(threadId, repoPath, ['update-ref', targetRef, candidateCommit, targetOldCommit]);
-        } catch (error) {
-          const restored = await this.restoreLandingStash(threadId, tx, txPath);
+          tx.phase = 'ref_updated'; this.writeTransaction(txPath, tx);
+          const synced = await this.syncCheckedOutTarget(repoPath, targetRef, candidateCommit, false, targetOldCommit, threadId);
+          if (!synced.ok) { this.finishBlocked(threadId, synced.error, targetOldCommit, sourceCommit, synced.path, retainForResolution ? scratch : undefined); return { status: 'blocked', message: synced.error }; }
+          tx.phase = 'checkout_synced'; this.writeTransaction(txPath, tx);
+          await this.restoreLandingStash(threadId, tx, txPath);
           if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
-          if (!restored) throw new Error(`Could not restore local changes after target update failed: ${String(error)}`);
-          const latestTarget = await this.loggedGit(threadId, repoPath, ['rev-parse', '--verify', `${targetRef}^{commit}`]);
-          if (latestTarget === targetOldCommit) throw error;
-          const current = this.store.getTask(threadId);
-          if (current) {
-            const updated = structuredClone(current);
-            updated.mergeHistory = [...(updated.mergeHistory || []), { id: crypto.randomUUID(), number: (updated.mergeHistory?.length || 0) + 1,
-              at: new Date().toISOString(), phase: 'blocked', result: 'failed', errorCode: 'CAS_FAILED',
-              error: String(error).slice(-5000), targetRef, targetOldCommit, targetCommit: latestTarget,
-              candidateCommit: sourceCommit, attemptId: this.attemptLogs.get(threadId)?.id }];
-            this.store.upsertTask(updated);
-          }
-          return { status: 'blocked', message: 'Target advanced; retrying integration against its latest commit.', retryTarget: true };
-        }
-        tx.phase = 'ref_updated'; this.writeTransaction(txPath, tx);
-        const synced = await this.syncCheckedOutTarget(repoPath, targetRef, candidateCommit, false, targetOldCommit, threadId);
-        if (!synced.ok) { this.finishBlocked(threadId, synced.error, targetOldCommit, sourceCommit, synced.path, retainForResolution ? scratch : undefined); return { status: 'blocked', message: synced.error }; }
-        tx.phase = 'checkout_synced'; this.writeTransaction(txPath, tx);
-        await this.restoreLandingStash(threadId, tx, txPath);
-        if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
-        const validationStatus = await this.removeValidationWorktree(repoPath, scratch, threadId) ? 'cleaned' : 'present'; added = validationStatus === 'present';
-        await this.finishMerged(threadId, synced.commit || candidateCommit, targetOldCommit, synced.path, this.validationRecord(scratch, validationCommit, validationResult, validationStatus), candidateCommit);
-        tx.phase = 'ledger_written'; this.writeTransaction(txPath, tx);
-      return { status: 'merged', message: 'Merged and validated.', commit: synced.commit || candidateCommit };
+          const validationStatus = await this.removeValidationWorktree(repoPath, scratch, threadId) ? 'cleaned' : 'present'; added = validationStatus === 'present';
+          await this.finishMerged(threadId, synced.commit || candidateCommit, targetOldCommit, synced.path, this.validationRecord(scratch, validationCommit, validationResult, validationStatus), candidateCommit);
+          tx.phase = 'ledger_written'; this.writeTransaction(txPath, tx);
+        return { status: 'merged', message: 'Merged and validated.', commit: synced.commit || candidateCommit };
+        };
+        return await landValidatedCandidate();
       } finally {
         if (added && retainForResolution) {
           this.recordValidation(threadId, scratch, validationCommit, 'present', validationResult);
@@ -984,20 +882,12 @@ export class MergeCoordinator {
           if (!await acquireRepositoryLock()) {
             throw new Error(`Landed merge transaction ${threadId} is retained for recovery because its repository lock could not be acquired.`);
           }
-          const sync = ['checkout_synced', 'stash_restoring', 'stash_applied', 'stash_cleanup_started', 'stash_cleanup_prepared', 'stash_reflog_published', 'stash_ref_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery', 'stash_restored', 'stash_restore_conflict', 'ledger_written'].includes(tx.phase)
-            ? { ok: true, error: '', path: tx.checkoutPath, commit: tx.candidateCommit }
-            : await this.syncCheckedOutTarget(repoPath, targetRef, tx.candidateCommit, false, tx.targetOldCommit,
-              this.isMergeStillAllowed(threadId, sourceCommit) ? threadId : undefined, threadId);
-          if (!sync.ok) { this.finishBlocked(threadId, sync.error, tx.targetOldCommit, sourceCommit, sync.path); return { status: 'blocked', message: sync.error }; }
-          if (!['stash_restoring', 'stash_applied', 'stash_cleanup_started', 'stash_cleanup_prepared', 'stash_reflog_published', 'stash_ref_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery', 'stash_restored', 'stash_restore_conflict', 'ledger_written'].includes(tx.phase)) { tx.phase = 'checkout_synced'; this.writeTransaction(this.transactionPath(threadId), tx); }
-          await this.restoreLandingStash(threadId, tx, this.transactionPath(threadId));
-          if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
-          const validationStatus = tx.validationPath ? await this.cleanupValidationWorktree(repoPath, threadId, tx.validationPath) : undefined;
-          await this.finishMerged(threadId, sync.commit || tx.candidateCommit, tx.targetOldCommit, sync.path,
-            tx.validationPath ? this.validationRecord(tx.validationPath, tx.validationCommit, tx.validationResult, validationStatus) : undefined, tx.candidateCommit);
-          tx.phase = 'ledger_written';
-          this.writeTransaction(this.transactionPath(threadId), tx);
-          return { status: 'merged', message: 'Recovered target update after a durable ledger write failure.', commit: sync.commit || tx.candidateCommit };
+          return await this.recoverLandedTransaction(threadId, repoPath, targetRef, sourceCommit, tx, {
+            alreadySyncedCommit: tx.candidateCommit,
+            syncThreadId: this.isMergeStillAllowed(threadId, sourceCommit) ? threadId : undefined,
+            recoveryThreadId: threadId,
+            message: 'Recovered target update after a durable ledger write failure.',
+          });
         }
       }
       if (!this.isMergeStillAllowed(threadId, sourceCommit)) return { status: 'stale', message: 'Task was paused or deleted during integration.' };
@@ -1075,6 +965,43 @@ export class MergeCoordinator {
           startedTargetCommit, sourceCommit);
       }
     }
+  }
+
+  /** Finish one already-landed transaction under the target and repository locks. */
+  private async recoverLandedTransaction(threadId: string, repoPath: string, targetRef: string, sourceCommit: string,
+    tx: any, options: { alreadySyncedCommit: string; syncThreadId?: string; recoveryThreadId?: string; message: string }): Promise<MergeResult> {
+    if (!this.repositoryMutationLock) throw new Error('Landed transaction recovery requires the repository lock.');
+    const file = this.transactionPath(threadId);
+    const stashPhases = ['stash_restoring', 'stash_applied', 'stash_cleanup_started', 'stash_cleanup_prepared',
+      'stash_reflog_published', 'stash_ref_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery',
+      'stash_restored', 'stash_restore_conflict', 'ledger_written'];
+    const sync = tx.phase === 'checkout_synced' || stashPhases.includes(tx.phase)
+      ? { ok: true, error: '', path: tx.checkoutPath, commit: options.alreadySyncedCommit }
+      : await this.syncCheckedOutTarget(repoPath, targetRef, tx.candidateCommit, false, tx.targetOldCommit,
+        options.syncThreadId, options.recoveryThreadId);
+    if (!sync.ok) {
+      this.finishBlocked(threadId, sync.error, tx.targetOldCommit, sourceCommit, sync.path);
+      return { status: 'blocked', message: sync.error };
+    }
+    if (!stashPhases.includes(tx.phase)) { tx.phase = 'checkout_synced'; this.writeTransaction(file, tx); }
+    await this.restoreLandingStash(threadId, tx, file);
+    if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
+    const validationStatus = tx.validationPath ? await this.cleanupValidationWorktree(repoPath, threadId, tx.validationPath) : undefined;
+    await this.finishMerged(threadId, sync.commit || tx.candidateCommit, tx.targetOldCommit, sync.path,
+      tx.validationPath ? this.validationRecord(tx.validationPath, tx.validationCommit, tx.validationResult, validationStatus) : undefined,
+      tx.candidateCommit);
+    tx.phase = 'ledger_written'; this.writeTransaction(file, tx);
+    return { status: 'merged', message: options.message, commit: sync.commit || tx.candidateCommit };
+  }
+
+  /** Materialize exactly the tree that passed validation while the target lock is held. */
+  private async createValidatedCandidate(threadId: string, scratch: string, validationTree: string,
+    targetOldCommit: string, sourceCommit: string): Promise<string> {
+    const candidateCommit = await this.loggedGit(threadId, scratch, ['-c', 'user.name=Agent Mesh Bridge', '-c', 'user.email=agent-mesh-bridge@localhost', 'commit-tree', validationTree, '-p', targetOldCommit, '-p', sourceCommit, '-m', `Merge ${threadId}`]);
+    if (await this.loggedGit(threadId, scratch, ['rev-parse', `${candidateCommit}^{tree}`]) !== validationTree || await this.loggedGit(threadId, scratch, ['write-tree']) !== validationTree) {
+      throw new Error('The recorded validation commit does not match the combined tree that was validated.');
+    }
+    return candidateCommit;
   }
 
   private async createLandingStash(threadId: string, tx: any, file: string): Promise<void> {
@@ -1949,26 +1876,6 @@ export class MergeCoordinator {
   private transactionPath(threadId: string): string { return path.join(this.storageDir, 'merge-transactions', `${threadId}.json`); }
   private readTransaction(file: string): any { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return undefined; } }
   private writeTransaction(file: string, value: unknown): void {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      const fd = fs.openSync(tmp, 'wx', 0o600);
-      try { fs.writeFileSync(fd, JSON.stringify(value, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const injectedRename = (this as any).__transactionRename as ((source: string, destination: string) => void) | undefined;
-          if (injectedRename) injectedRename(tmp, file);
-          else fs.renameSync(tmp, file);
-          break;
-        } catch (error: any) {
-          // Antivirus/indexer/readers may briefly deny replacing an existing
-          // transaction on Windows. Retry the same atomic rename only; never
-          // remove the destination or weaken the durable old transaction.
-          if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 19) throw error;
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-        }
-      }
-      if (process.platform !== 'win32') { const dirFd = fs.openSync(path.dirname(file), 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); } }
-    } finally { try { fs.unlinkSync(tmp); } catch {} }
+    writeMergeTransaction(file, value, (this as any).__transactionRename);
   }
 }
