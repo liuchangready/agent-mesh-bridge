@@ -188,4 +188,3 @@ export function pendingMerges(tasks: DelegationThread[]): DelegationThread[] {
       !(task.status === 'running' && !task.worktree?.integration && !task.worktree?.approvedCommit))
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 }
-
