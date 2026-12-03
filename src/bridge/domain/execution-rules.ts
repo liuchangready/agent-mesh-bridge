@@ -1,4 +1,4 @@
-import { DelegationThread, ExecutionControl } from '../types';
+import { DelegationThread, ExecutionControl, isMergeReview } from '../types';
 
 export type ExecutionEligibilityCode =
   | 'NO_EXECUTION'
@@ -43,6 +43,35 @@ export function isCurrentReviewerRun(thread: DelegationThread | undefined, runId
 
 export function assertCurrentReviewerRun(thread: DelegationThread, runId: string): void {
   if (!isCurrentReviewerRun(thread, runId)) throw new Error('The active reviewer run changed before its verdict could be recorded.');
+}
+
+/** A restricted host carries its stricter admission through every durable write. */
+export type ReviewerRunEvidence = string | { id: string; sessionId: string; strict?: true };
+export type ReviewerAction = 'review' | 'merge_resolution' | 'decision';
+
+/** Normal admission also permits a reviewer bound to the merge-resolution run. */
+export function assertReviewerActionRun(thread: DelegationThread, evidence: ReviewerRunEvidence, action: ReviewerAction): void {
+  const id = typeof evidence === 'string' ? evidence : evidence.id;
+  if (typeof evidence !== 'string' && evidence.sessionId !== thread.reviewerSessionId) {
+    throw new Error('The active reviewer session changed before its verdict could be recorded.');
+  }
+  if (typeof evidence !== 'string' && evidence.strict) {
+    if (isCurrentReviewerRun(thread, id)) return;
+    throw new Error('The active reviewer run changed before its verdict could be recorded.');
+  }
+  const execution = thread.execution;
+  const run = execution?.run;
+  const mergeReview = isMergeReview(thread);
+  const purpose = run?.purpose as string | undefined;
+  const purposeMatches = (execution?.purpose === undefined && !purpose) ||
+    (execution?.purpose === 'merge_resolution' && mergeReview && (!purpose || purpose === 'merge_resolution'));
+  const valid = thread.reviewFlow === 'dedicated' && thread.status === 'reviewing' &&
+    thread.reviewBootstrap?.phase === 'confirmed' && thread.reviewerSessionCaptured === true &&
+    thread.callerSessionId === thread.reviewerSessionId && !thread.reviewBlocked && !thread.cleanup && !thread.archivedAt &&
+    execution?.version === 2 && execution.phase === 'review' && !execution.next && purposeMatches &&
+    (action !== 'merge_resolution' || mergeReview) && !!id && run?.id === id &&
+    run.role === 'reviewer' && run.state === 'active' && !run.unconfirmed;
+  if (!valid) throw new Error('The active reviewer run changed before its verdict could be recorded.');
 }
 
 /**

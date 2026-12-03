@@ -23,10 +23,10 @@ const reviewer: TaskOperationContext = { actor: { kind: 'reviewer', by: 'caller'
 test('review actions require the fixed session and current run, including during blocked startup', async () => {
   const { operations, calls, thread } = fixture();
   await operations.approve(reviewer, { threadId: 't' });
-  assert.equal(calls[0][1], undefined);
+  assert.deepEqual(calls[0][1], { id: 'run', sessionId: 'session' });
   assert.throws(() => operations.approve({ ...reviewer, actor: { kind: 'reviewer', by: 'caller', sessionId: 'wrong', runId: 'run' } }, { threadId: 't' }), /session/);
   await operations.approve({ ...reviewer, admission: 'settle-review' }, { threadId: 't' });
-  assert.equal(calls[1][1], 'run');
+  assert.deepEqual(calls[1][1], { id: 'run', sessionId: 'session', strict: true });
   thread.execution.run.id = 'new';
   assert.throws(() => operations.approve(reviewer, { threadId: 't' }), /reviewer run/);
 });
@@ -94,7 +94,7 @@ test('decision requests require bound reviewer or receiver; a user can answer', 
   await operations.requestDecision(receiver, 't', { ...input, resumePoint: 'continue_develop' });
   await operations.submitDecision(user, 't', 'decision', 'answer');
   assert.deepEqual(calls, [
-    ['t', input, undefined],
+    ['t', input, { id: 'run', sessionId: 'session' }],
     ['t', { ...input, resumePoint: 'continue_develop' }, undefined],
     ['t', 'decision', 'answer', 'user'],
   ]);

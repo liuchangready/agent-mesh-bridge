@@ -188,6 +188,7 @@ describe('MCPServer Protocol Tests', () => {
     const fixtureBaselineCommit = spawnSync(gitExe, ['commit', '-m', 'declare isolated merge validation'], { cwd: process.cwd(), encoding: 'utf8', windowsHide: true });
     assert.equal(fixtureBaselineCommit.status, 0, fixtureBaselineCommit.stderr);
     const previousReviewSession = process.env.MESH_REVIEW_SESSION_ID;
+    const previousReviewRun = process.env.MESH_REVIEW_RUN_ID;
     const previousMergeProtocol = process.env.MESH_MERGE_LOCK_PROTOCOL;
     seedTestMergeLockProtocol(tempDir);
     process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
@@ -301,6 +302,7 @@ describe('MCPServer Protocol Tests', () => {
         requesterSessionUsed ||= reviewer === thread.callerSessionId && reviewer !== 'reviewer-session-fixed';
         process.env.MESH_REVIEW_SESSION_ID = reviewer;
         const doReview = async (pid: number) => {
+          process.env.MESH_REVIEW_RUN_ID = taskStore.getTask(thread.threadId)!.execution!.run!.id;
           if (reviewCalls === 1) {
             const requestRework = () => rpc('request_rework', {
               threadId: thread.threadId, feedback: 'add a second change', callerSessionId: reviewer,
@@ -408,12 +410,85 @@ describe('MCPServer Protocol Tests', () => {
       }
       if (previousReviewSession === undefined) delete process.env.MESH_REVIEW_SESSION_ID;
       else process.env.MESH_REVIEW_SESSION_ID = previousReviewSession;
+      if (previousReviewRun === undefined) delete process.env.MESH_REVIEW_RUN_ID;
+      else process.env.MESH_REVIEW_RUN_ID = previousReviewRun;
       if (previousMergeProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL;
       else process.env.MESH_MERGE_LOCK_PROTOCOL = previousMergeProtocol;
       await controller.waitForActiveExecutions(5000);
       controller.dispose();
       residentWindow.dispose();
       registry.dispose();
+    }
+  });
+
+  test('MCP merge-resolution reviewer is run-bound through submission and decision writes', async () => {
+    const controller = new ExecutionController(taskStore, runner, callbackManager, reworkController.getMergeCoordinator(), undefined,
+      { storageDir: tempDir, standingScanIntervalMs: 0 } as any);
+    const savedSession = process.env.MESH_REVIEW_SESSION_ID, savedRun = process.env.MESH_REVIEW_RUN_ID;
+    const blockers: CutoverBlocker[] = [{ code: 'NATIVE_MERGE_LEASE_UNCONFIRMED', threadId: 'other-merge', evidence: 'unconfirmed' }];
+    const blocked = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner, { ready: false, blockers });
+    const makeReview = (id: string) => {
+      const thread = createThread(id, 'review');
+      thread.status = 'reviewing'; thread.rounds[0].status = 'completed';
+      thread.execution!.purpose = 'merge_resolution';
+      thread.execution!.run = makeBootstrapExecution(id).run;
+      (thread.execution!.run as any).purpose = 'merge_resolution';
+      const oldCommit = gitOutput(process.cwd(), ['rev-parse', 'HEAD']);
+      const root = path.join(tempDir, 'merge-worktrees'); fs.mkdirSync(root, { recursive: true });
+      const resolution = path.join(root, id + '-resolution');
+      const created = spawnSync(gitExe, ['worktree', 'add', '--detach', resolution, oldCommit], { cwd: process.cwd(), encoding: 'utf8', windowsHide: true });
+      assert.equal(created.status, 0, created.stderr);
+      fs.writeFileSync(path.join(resolution, 'resolved.txt'), 'resolved');
+      const staged = spawnSync(gitExe, ['add', 'resolved.txt'], { cwd: resolution, encoding: 'utf8', windowsHide: true });
+      assert.equal(staged.status, 0, staged.stderr);
+      thread.workspace = { ...testWorkspace(process.cwd()), executionPath: resolution };
+      thread.worktree = { path: resolution, commonDir: gitOutput(resolution, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+        approvedCommit: oldCommit, mergeResolutionSourceCommit: oldCommit, mergeResolutionPath: resolution,
+        mergePending: true, integration: { phase: 'conflict', targetOldCommit: oldCommit } } as any;
+      taskStore.upsertTask(thread);
+      process.env.MESH_REVIEW_SESSION_ID = thread.reviewerSessionId;
+      process.env.MESH_REVIEW_RUN_ID = thread.execution!.run!.id;
+      return thread;
+    };
+    try {
+      const submit = makeReview('thread_mcp_merge_submit');
+      const callSubmit = () => mcpServer.handleToolCall('submit_merge_resolution', { threadId: submit.threadId });
+      process.env.MESH_REVIEW_RUN_ID = 'old-run';
+      await assert.rejects(callSubmit, /MESH_REVIEW_RUN_ID=mismatch/);
+      process.env.MESH_REVIEW_RUN_ID = submit.execution!.run!.id;
+      const transition = taskStore.transitionExecution.bind(taskStore);
+      taskStore.transitionExecution = ((id: string, revision: number, change: (task: any) => void) =>
+        transition(id, revision, fresh => { (fresh.execution!.run as any).purpose = 'native_maintenance'; change(fresh); })) as any;
+      try { await assert.rejects(callSubmit, /active reviewer run changed/); }
+      finally { taskStore.transitionExecution = transition; }
+      taskStore.transitionExecution = ((id: string, revision: number, change: (task: any) => void) =>
+        transition(id, revision, fresh => { fresh.reviewerSessionId = 'new-session'; fresh.callerSessionId = 'new-session'; change(fresh); })) as any;
+      try { await assert.rejects(callSubmit, /active reviewer session changed/); }
+      finally { taskStore.transitionExecution = transition; }
+      await assert.rejects(blocked.handleToolCall('submit_merge_resolution', { threadId: submit.threadId }), /V2_STARTUP_BLOCKED/);
+      assert.equal(taskStore.reloadTask(submit.threadId)!.worktree!.mergeResolutionSubmitted, undefined);
+      assert.equal((await callSubmit()).status, 'QUEUED');
+      const submitted = taskStore.reloadTask(submit.threadId)!;
+      assert.equal(submitted.worktree!.mergeResolutionSubmitted, true);
+      assert.equal(submitted.execution!.next!.sourceRunId, submit.execution!.run!.id);
+      assert.equal(submitted.execution!.next!.phase, 'merge');
+
+      const review = makeReview('thread_mcp_merge_decision');
+      const request = { threadId: review.threadId, question: 'How should the conflict be resolved?', background: '', suggestion: '' };
+      process.env.MESH_REVIEW_RUN_ID = 'old-run';
+      await assert.rejects(mcpServer.handleToolCall('request_merge_decision', request), /MESH_REVIEW_RUN_ID=mismatch/);
+      process.env.MESH_REVIEW_RUN_ID = review.execution!.run!.id;
+      await assert.rejects(blocked.handleToolCall('request_merge_decision', request), /V2_STARTUP_BLOCKED/);
+      const result = await mcpServer.handleToolCall('request_merge_decision', request);
+      assert.equal(result.status, 'wait_decision');
+      const waiting = taskStore.reloadTask(review.threadId)!;
+      assert.equal(waiting.decision!.sourceRunId, review.execution!.run!.id);
+      assert.equal(waiting.decision!.resumePoint, 'retry_merge');
+      assert.equal(waiting.execution!.run!.state, 'stopping');
+    } finally {
+      controller.dispose();
+      if (savedSession === undefined) delete process.env.MESH_REVIEW_SESSION_ID; else process.env.MESH_REVIEW_SESSION_ID = savedSession;
+      if (savedRun === undefined) delete process.env.MESH_REVIEW_RUN_ID; else process.env.MESH_REVIEW_RUN_ID = savedRun;
     }
   });
 
@@ -824,6 +899,7 @@ describe('MCPServer Protocol Tests', () => {
     const windowA = new WindowWorkspace(tempDir, [rootA]);
     const windowB = new WindowWorkspace(tempDir, [rootB]);
     windowA.setDefault(workspaceA.id);
+    const heartbeat = setInterval(() => { windowA.publish(); windowB.publish(); }, 5000);
     const realDispatch = dispatcher.dispatchTask.bind(dispatcher);
     dispatcher.dispatchTask = (params) => realDispatch({ ...params, reviewFlow: 'dedicated' });
     try {
@@ -866,7 +942,7 @@ describe('MCPServer Protocol Tests', () => {
         assert.equal(ambiguous.workspace.origin, undefined);
         assert.equal(windowB.adopt(ambiguous.workspace), false);
       } finally { otherA.dispose(); }
-    } finally { windowA.dispose(); windowB.dispose(); }
+    } finally { clearInterval(heartbeat); windowA.dispose(); windowB.dispose(); }
   });
 
   test('lists the MCP tool contract and dispatch schema', async () => {
@@ -1587,6 +1663,46 @@ describe('MCPServer Protocol Tests', () => {
         try { child.kill('SIGKILL'); } catch {}
         await closed;
       }
+    }
+  });
+
+  test('decision requests use one bound receiver identity for admission and default resume point', async () => {
+    const controller = new ExecutionController(taskStore, runner, callbackManager, reworkController.getMergeCoordinator(), undefined,
+      { storageDir: tempDir, standingScanIntervalMs: 0 } as any);
+    const savedReceiver = process.env.MESH_TASK_RECEIVER, savedThread = process.env.MESH_TASK_THREAD_ID;
+    const registry = new TaskExecutionRegistry(tempDir);
+    const originalPpid = Object.getOwnPropertyDescriptor(process, 'ppid');
+    let registration: ReturnType<TaskExecutionRegistry['begin']> | undefined;
+    const original = controller.requestTaskDecision;
+    const calls: any[] = [];
+    controller.requestTaskDecision = (async (id: string, input: any) => { calls.push({ id, input }); return { id: 'decision-1' }; }) as any;
+    const thread = createThread('decision-identity');
+    taskStore.upsertTask(thread);
+    try {
+      process.env.MESH_TASK_RECEIVER = '1'; process.env.MESH_TASK_THREAD_ID = thread.threadId;
+      await mcpServer.handleToolCall('request_task_decision', { threadId: thread.threadId, question: 'q' });
+      assert.equal(calls[0].input.resumePoint, 'continue_develop');
+      await assert.rejects(mcpServer.handleToolCall('request_task_decision', { threadId: 'other', question: 'q' }), /Task thread not found|cannot request decisions/);
+      delete process.env.MESH_TASK_THREAD_ID;
+      await assert.rejects(mcpServer.handleToolCall('request_task_decision', { threadId: thread.threadId, question: 'q' }), /only for its own task/);
+      delete process.env.MESH_TASK_RECEIVER;
+      registration = registry.begin(thread.threadId, 1, 'claude_code', tempDir, 'developer');
+      registry.attachChildPid(4321, registration);
+      Object.defineProperty(process, 'ppid', { value: 4321, configurable: true });
+      await mcpServer.handleToolCall('request_task_decision', { threadId: thread.threadId, question: 'q' });
+      assert.equal(calls[1].input.resumePoint, 'continue_develop');
+      const other = createThread('decision-other'); taskStore.upsertTask(other);
+      await assert.rejects(mcpServer.handleToolCall('request_task_decision', { threadId: other.threadId, question: 'q' }), /cannot request decisions/);
+      registry.end(registration); registration = undefined;
+      if (originalPpid) Object.defineProperty(process, 'ppid', originalPpid);
+      await assert.rejects(mcpServer.handleToolCall('request_task_decision', { threadId: thread.threadId, question: 'q' }), /reviewer run and fixed reviewer session/);
+      assert.equal(calls.length, 2);
+    } finally {
+      controller.requestTaskDecision = original; controller.dispose();
+      if (registration) registry.end(registration); registry.dispose();
+      if (originalPpid) Object.defineProperty(process, 'ppid', originalPpid);
+      if (savedReceiver === undefined) delete process.env.MESH_TASK_RECEIVER; else process.env.MESH_TASK_RECEIVER = savedReceiver;
+      if (savedThread === undefined) delete process.env.MESH_TASK_THREAD_ID; else process.env.MESH_TASK_THREAD_ID = savedThread;
     }
   });
 

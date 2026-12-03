@@ -1,3 +1,5 @@
+import { TaskQueryService } from './application/task-query';
+import { TaskOperations, TaskOperationContext } from './application/task-operations';
 import { assertDedicatedTask } from './types';
 import * as fs from 'fs';
 import * as readline from 'readline';
@@ -21,11 +23,9 @@ import {
   loadModelDefaults,
 } from './model-catalog';
 import { resolveDispatchModel } from './model-approval';
-import { buildFinalSummary, isTerminalThreadStatus } from './task-summary';
 import { findReviewerBootstrapByHostPid, findSolePendingBootstrap, confirmReviewerBootstrapTask } from './reviewer-bootstrap';
 import {
   AgentId,
-  DelegationRound,
   DelegationThread,
   MESH_TASK_THREAD_ENV,
   MESH_TASK_ROUND_ENV,
@@ -36,19 +36,13 @@ import {
   DEFAULT_RAW_LOG_BYTES,
   MAX_RAW_LOG_BYTES,
   bridgeHomeDir,
-  findExistingExecutionLog,
-  findExistingOutputArchive,
   taskArtifactBase,
-  readRecentTaskLogs,
   readTextFilePaged,
-  taskReviewerLogDir,
-  taskWorkerLogDir,
 } from './round-log';
 import {
   findExistingReviewerLog,
   listReviewerLogRounds,
 } from './reviewer-log';
-import { aggregateThreadTokenUsage } from './token-usage-collector';
 import { assertCanExecute } from './agent-capabilities';
 import { WorkspaceRegistry, WorkspaceResolver, readWindow, matchingWindows, physicalDirectory } from './workspace';
 import { listTaskTemplates } from './task-templates';
@@ -56,9 +50,6 @@ import { resolveTemplateWorkspaceRoot } from './git-worktree';
 import { getProcessBirthIds, getWindowsProcessAncestorPids, IS_WINDOWS } from './platform';
 import type { RuntimeActivationReport } from './shutdown-preflight';
 import { REVIEW_VERDICT_TOOLS } from './review-wake';
-
-/** Older non-compacted rounds are excerpted to this many characters. */
-const DETAIL_HISTORY_OUTPUT_MAX_CHARS = 4_000;
 
 /**
  * Tools that create new outbound work. A delegated task's receiver must never
@@ -99,6 +90,8 @@ const V2_EXECUTION_TOOLS = new Set([
 ]);
 
 export class MCPServer {
+  private queries: TaskQueryService;
+  private operations: TaskOperations;
   private dispatcher: AsyncDispatcher;
   private reworkController: ReworkController;
   private taskStore: TaskStore;
@@ -135,6 +128,17 @@ export class MCPServer {
     this.runner = runner;
     this.taskControl = new TaskControlService(taskStore, runner);
     this.modelCatalog = new ModelCatalog(detector);
+    this.queries = new TaskQueryService(taskStore);
+    const controller = () => {
+      const instance = ExecutionController.getInstance();
+      if (!instance) throw new Error('V2 execution controller is unavailable; decision was not recorded.');
+      return instance;
+    };
+    this.operations = new TaskOperations({ store: taskStore, dispatcher, rework: reworkController,
+      control: this.taskControl, execution: {
+        requestTaskDecision: (...args) => controller().requestTaskDecision(...args),
+        submitTaskDecision: (...args) => controller().submitTaskDecision(...args),
+      } });
   }
 
   /** Directory holding the mirrored ledger; archives/logs live beside it. */
@@ -146,160 +150,6 @@ export class MCPServer {
     }
   }
 
-  private resolveRoundOutputArchive(threadId: string, round: number): string | undefined {
-    const artifactDir = this.taskStore.getTask(threadId)?.artifactDir;
-    const root = bridgeHomeDir(this.storeRoot());
-    return findExistingOutputArchive(threadId, round, { root, artifactDir }) ??
-      (!artifactDir && root !== bridgeHomeDir() ? findExistingOutputArchive(threadId, round) : undefined);
-  }
-
-  private resolveRoundExecutionLog(threadId: string, round: number): string | undefined {
-    const artifactDir = this.taskStore.getTask(threadId)?.artifactDir;
-    const root = bridgeHomeDir(this.storeRoot());
-    return findExistingExecutionLog(threadId, round, { root, artifactDir }) ??
-      (!artifactDir && root !== bridgeHomeDir() ? findExistingExecutionLog(threadId, round) : undefined);
-  }
-
-  /**
-   * Bounded view of one round for `get_thread_details`.
-   *
-   * The latest round is returned verbatim (it is the reviewer's evidence).
-   * An older round that was already condensed is returned as its card, and an
-   * older round that predates compaction is excerpted with pointers instead of
-   * shipping its whole body.
-   */
-  private projectRound(threadId: string, round: DelegationRound, isLatest: boolean) {
-    if (isLatest || round.isCompacted) return round;
-    const output = round.output || '';
-    if (output.length <= DETAIL_HISTORY_OUTPUT_MAX_CHARS) return round;
-
-    const archive = round.rawOutputFilePath || this.resolveRoundOutputArchive(threadId, round.round);
-    const executionLog = this.resolveRoundExecutionLog(threadId, round.round);
-    return {
-      ...round,
-      output: `${output.slice(0, DETAIL_HISTORY_OUTPUT_MAX_CHARS)}\n\n…（历史轮次已截断 ${
-        output.length - DETAIL_HISTORY_OUTPUT_MAX_CHARS
-      } 字符；用 get_round_raw_log 读取全文）`,
-      outputTruncated: true,
-      fullOutputChars: output.length,
-      rawOutputPath: archive,
-      executionLogPath: executionLog,
-      recallHint: `get_round_raw_log(threadId="${threadId}", round=${round.round})`,
-    };
-  }
-
-  /**
-   * Verbatim read of one round, always bounded by `maxBytes`.
-   *
-   * `source: "output"` is the archived agent answer; `source: "execution"` is
-   * the raw stdio log. Neither is ever dumped unbounded into a caller's context.
-   */
-  private readRoundRawLog(threadId: string, roundNumber: number, args: any) {
-    const task = this.taskStore.getTask(threadId);
-    if (!task) throw new Error(`Thread not found: ${threadId}`);
-    const round = (task.rounds || []).find((entry) => entry.round === roundNumber);
-    if (!round) {
-      throw new Error(
-        `Round ${roundNumber} not found on ${threadId}. ` +
-          `Available rounds: ${(task.rounds || []).map((entry) => entry.round).join(', ') || 'none'}.`,
-      );
-    }
-
-    const source = args?.source === 'execution' ? 'execution' : args?.source === 'native_compaction' ? 'native_compaction' : 'output';
-    const maxBytes = Math.min(
-      Math.max(1, Number(args?.maxBytes) || DEFAULT_RAW_LOG_BYTES),
-      MAX_RAW_LOG_BYTES,
-    );
-    const offsetBytes = Math.max(0, Number(args?.offsetBytes) || 0);
-
-    if (source === 'native_compaction') {
-      const operation = round.nativeSessionCompactions?.find((entry) => entry.id === args?.operationId);
-      if (!operation) throw new Error(`Native compaction operation not found on round ${roundNumber}.`);
-      const root = path.dirname(this.taskStore.getStoragePath());
-      const dir = taskArtifactBase(threadId, root, task.artifactDir);
-      const allowedDir = operation.role === 'reviewer' ? taskReviewerLogDir(dir) : taskWorkerLogDir(dir);
-      const file = path.resolve(operation.logPath);
-      if (path.dirname(file) !== path.resolve(allowedDir)) throw new Error('Native compaction log path is outside its agent log directory.');
-      const page = readTextFilePaged(file, { offsetBytes, maxBytes });
-      return { threadId, round: roundNumber, operationId: operation.id, source, available: true,
-        unit: 'bytes', ...page, returnedBytes: Buffer.byteLength(page.content, 'utf8'),
-        hint: page.truncated ? `Paged: continue with offsetBytes=${page.nextOffset}.` : 'End of file.' };
-    }
-
-    if (source === 'execution') {
-      const logPath = this.resolveRoundExecutionLog(threadId, roundNumber);
-      if (!logPath) {
-        return {
-          threadId,
-          round: roundNumber,
-          source,
-          available: false,
-          reason: 'no_execution_log',
-          hint:
-            'No stdio log exists for this round (it may predate per-round logging). ' +
-            'Try source:"output" for the archived agent answer.',
-        };
-      }
-      const page = readTextFilePaged(logPath, { offsetBytes, maxBytes });
-      return {
-        threadId,
-        round: roundNumber,
-        source,
-        available: true,
-        unit: 'bytes',
-        ...page,
-        returnedBytes: Buffer.byteLength(page.content, 'utf8'),
-        isCompacted: round.isCompacted === true,
-        hint:
-          page.truncated
-            ? `Paged: continue with offsetBytes=${page.nextOffset}.`
-            : 'End of file.',
-      };
-    }
-
-    const archivePath =
-      round.rawOutputFilePath || this.resolveRoundOutputArchive(threadId, roundNumber);
-    if (archivePath) {
-      const page = readTextFilePaged(archivePath, { offsetBytes, maxBytes });
-      return {
-        threadId,
-        round: roundNumber,
-        source,
-        available: true,
-        unit: 'bytes',
-        ...page,
-        returnedBytes: Buffer.byteLength(page.content, 'utf8'),
-        isCompacted: round.isCompacted === true,
-        hint: page.truncated ? `Paged: continue with offsetBytes=${page.nextOffset}.` : 'End of file.',
-      };
-    }
-
-    // Not archived yet: serve the ledger copy, but keep the same hard bound.
-    const text = round.output || '';
-    const start = Math.min(offsetBytes, text.length);
-    const content = text.slice(start, start + maxBytes);
-    const nextOffset = start + content.length;
-    return {
-      threadId,
-      round: roundNumber,
-      source,
-      available: true,
-      unit: 'characters',
-      path: undefined,
-      content,
-      startOffset: start,
-      nextOffset,
-      totalBytes: Buffer.byteLength(text, 'utf8'),
-      totalChars: text.length,
-      returnedBytes: Buffer.byteLength(content, 'utf8'),
-      truncated: nextOffset < text.length,
-      isCompacted: round.isCompacted === true,
-      hint:
-        'This round is not archived yet; serving the ledger copy. ' +
-        (nextOffset < text.length ? `Continue with offsetBytes=${nextOffset}.` : 'End of output.'),
-    };
-  }
-
   /**
    * Verbatim, bounded read of the reviewer side of one round.
    *
@@ -308,7 +158,7 @@ export class MCPServer {
    */
   private readReviewerLog(args: any) {
     const threadId: string = args?.threadId;
-    const task = this.taskStore.getTask(threadId);
+    const task = this.queries.getTask(threadId);
     if (!task) throw new Error(`Thread not found: ${threadId}`);
 
     const artifactDir = task.artifactDir;
@@ -1145,7 +995,7 @@ export class MCPServer {
    * This blocks a stale reviewer process (one that already handed off) from
    * approving or reopening the task later.
    */
-  private assertActiveReviewerRole(threadId: string, thread = this.taskStore.getTask(threadId)): void {
+  private assertActiveReviewerRole(threadId: string, thread = this.queries.getTask(threadId)): void {
     if (thread) {
       assertDedicatedTask(thread);
       assertCanExecute(thread.initiatorAgent, 'review or approve tasks', 'initiator');
@@ -1154,14 +1004,15 @@ export class MCPServer {
     const run = thread.execution.run;
     const ownSession = (process.env.MESH_REVIEW_SESSION_ID || '').trim();
     const sessionMatches = ownSession === thread.reviewerSessionId;
+    const ownRun = (process.env.MESH_REVIEW_RUN_ID || '').trim();
     if (!run || run.role !== 'reviewer' || !['starting', 'active'].includes(run.state) ||
-        run.unconfirmed || !ownSession || !thread.reviewerSessionCaptured || !sessionMatches) {
+        run.unconfirmed || !ownSession || !thread.reviewerSessionCaptured || !sessionMatches || !ownRun || ownRun !== run.id) {
       const sessionEnv = !ownSession ? 'missing' : sessionMatches ? 'matches' : 'mismatch';
       throw new Error(
         `[Agent Mesh Bridge] Refusing review action for thread ${threadId}: current v2 reviewer run and fixed reviewer session do not match. ` +
         `runId=${run?.id ?? 'none'} runRole=${run?.role ?? 'none'} runState=${run?.state ?? 'none'} ` +
         `reviewerSessionRecorded=${Boolean(thread.reviewerSessionId)} reviewerSessionCaptured=${Boolean(thread.reviewerSessionCaptured)} ` +
-        `MESH_REVIEW_SESSION_ID=${sessionEnv}`,
+        `MESH_REVIEW_SESSION_ID=${sessionEnv} MESH_REVIEW_RUN_ID=${!ownRun ? 'missing' : ownRun === run?.id ? 'matches' : 'mismatch'}`,
       );
     }
   }
@@ -1308,7 +1159,7 @@ export class MCPServer {
   /** Execute a tool call and return result object. */
   public async handleToolCall(name: string, args: any): Promise<any> {
     await this.assertReceiverMayCall(name, args);
-    const controlledTask = typeof args?.threadId === 'string' ? this.taskStore.getTask(args.threadId) : undefined;
+    const controlledTask = typeof args?.threadId === 'string' ? this.queries.getTask(args.threadId) : undefined;
     if (controlledTask && V2_EXECUTION_TOOLS.has(name)) {
       assertDedicatedTask(controlledTask);
       requireV2ExecutionEligibility(controlledTask, `perform ${name}`);
@@ -1326,6 +1177,17 @@ export class MCPServer {
       throw new Error('A failed merge only permits retry_merge, pause_task, or delete_task.');
     }
     if (controlledTask && (CONTROL_TOOLS.has(name) || name === 'request_rework' || name === 'approve_task' || name === 'retry_merge') && !['pause_task', 'delete_task', 'record_merge_request'].includes(name)) assertDedicatedTask(controlledTask);
+    const operationTools = new Set(['dispatch_task', 'request_rework', 'approve_task', 'request_merge_decision',
+      'submit_merge_decision', 'request_task_decision', 'submit_task_decision', 'retry_merge',
+      'submit_merge_resolution', 'pause_task', 'resume_task', 'retarget_task', 'retry_task']);
+    const receiver = operationTools.has(name) ? await this.resolveReceiverTask() : null;
+    const reviewAction = ['request_rework', 'approve_task', 'request_merge_decision', 'submit_merge_resolution', 'request_task_decision'].includes(name);
+    const reviewer = { sessionId: (process.env.MESH_REVIEW_SESSION_ID || '').trim(), runId: (process.env.MESH_REVIEW_RUN_ID || '').trim() };
+    const operationContext: TaskOperationContext = {
+      admission: this.startupAdmission?.ready === false ? (reviewerRunId ? 'settle-review' : 'blocked') : 'ready',
+      actor: receiver ? { kind: 'receiver', by: 'agent', threadId: receiver.threadId, reviewer } :
+        reviewAction ? { kind: 'reviewer', by: 'caller', ...reviewer } : { kind: 'caller', by: 'agent' },
+    };
     switch (name) {
       case 'list_task_templates': {
         const explicit = !!(args.workspaceId || args.workspaceRoot);
@@ -1366,7 +1228,7 @@ export class MCPServer {
         const windowContext = resolvedContext?.origin && readWindow(path.dirname(this.taskStore.getStoragePath()), resolvedContext.origin);
         const inheritedWorkspaceId = !args.workspaceRoot && !args.workspaceId
           ? windowContext?.defaultWorkspaceId || resolvedContext?.id : undefined;
-        const dispatched = await this.dispatcher.dispatchTask({
+        const dispatched = await this.operations.dispatch(operationContext, {
           targetAgent: args.targetAgent,
           initiatorAgent,
           title: args.title,
@@ -1387,7 +1249,7 @@ export class MCPServer {
         // Guard the task this process just created: repeated status reads at the
         // same progress return a status-only payload instead of feeding a poll
         // loop the caller was told to stop running.
-        const created = this.taskStore.getTask(dispatched.threadId);
+        const created = this.queries.getTask(dispatched.threadId);
         if (created) {
           this.pollGuard.noteDispatch(created.threadId, progressSignature(created));
         }
@@ -1399,7 +1261,7 @@ export class MCPServer {
         // "This task passed, but the batch still waits for X" is not a rework:
         // park it, and let the dependency's completion wake the review.
         if (args.blocked === true) {
-          const parked = await this.reworkController.blockReview({
+          const parked = await this.operations.blockReview(operationContext, {
             threadId: args.threadId,
             reason: args.feedback,
             waitingForThreadId:
@@ -1407,55 +1269,50 @@ export class MCPServer {
                 ? args.waitingForThreadId.trim()
                 : undefined,
             by: 'caller',
-          }, reviewerRunId);
+          });
           this.pollGuard.forget(args.threadId);
           return parked;
         }
-        const result = await this.reworkController.requestRework({
+        const result = await this.operations.rework(operationContext, {
           threadId: args.threadId,
           feedback: args.feedback,
           callerSessionId: args.callerSessionId,
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
-        }, reviewerRunId);
+        });
         return result;
       }
 
       case 'request_merge_decision': {
         this.assertActiveReviewerRole(args.threadId);
-        return await this.reworkController.requestMergeDecision(args.threadId, args.question, args.background, args.suggestion, args.conflictFiles, args.logPath, reviewerRunId);
+        return await this.operations.requestMergeDecision(operationContext, { threadId: args.threadId, question: args.question, background: args.background, suggestion: args.suggestion, conflictFiles: args.conflictFiles, logPath: args.logPath });
       }
 
       case 'submit_merge_decision':
-        return this.reworkController.submitMergeDecision(args.threadId, args.answer, 'agent');
+        return this.operations.submitMergeDecision(operationContext, args.threadId, args.answer);
 
       case 'request_task_decision': {
-        const callerAgent = (process.env.MESH_CALLER_AGENT as AgentId) || undefined;
-        const thread = this.taskStore.getTask(args.threadId);
+        const thread = this.queries.getTask(args.threadId);
         if (!thread) throw new Error(`Task thread not found: ${args.threadId}`);
-        const isReceiver = process.env.MESH_TASK_RECEIVER === '1';
-        if (isReceiver && process.env.MESH_TASK_THREAD_ID && process.env.MESH_TASK_THREAD_ID !== args.threadId) {
-          throw new Error(`Receiver process for thread ${process.env.MESH_TASK_THREAD_ID} cannot request decisions for thread ${args.threadId}`);
+        if (receiver && receiver.threadId !== args.threadId) {
+          throw new Error(receiver.threadId
+            ? `Receiver process for thread ${receiver.threadId} cannot request decisions for thread ${args.threadId}`
+            : 'A task receiver can request a decision only for its own task.');
         }
-        const isDeveloper = Boolean(
-          isReceiver &&
-          (process.env.MESH_TASK_THREAD_ID === args.threadId || thread.targetAgent === callerAgent)
-        );
-        if (!isDeveloper) {
-          this.assertActiveReviewerRole(args.threadId);
-        }
+        const isDeveloper = !!receiver;
+        if (!isDeveloper) this.assertActiveReviewerRole(args.threadId);
         const controller = ExecutionController.getInstance();
         if (!controller) throw new Error('V2 execution controller is unavailable; decision was not recorded.');
         const resumePoint = args.resumePoint || (isDeveloper ? 'continue_develop' : 'continue_review');
-        const decision = await controller.requestTaskDecision(args.threadId, {
+        const decision = await this.operations.requestDecision(operationContext, args.threadId, {
           question: args.question,
           background: args.background,
           suggestion: args.suggestion,
           resumePoint,
           conflictFiles: args.conflictFiles,
           logPath: args.logPath,
-        }, reviewerRunId);
+        });
         return {
           threadId: args.threadId,
           status: 'wait_decision',
@@ -1468,7 +1325,7 @@ export class MCPServer {
       case 'submit_task_decision': {
         const controller = ExecutionController.getInstance();
         if (!controller) throw new Error('V2 execution controller is unavailable; decision was not submitted.');
-        const updated = await controller.submitTaskDecision(args.threadId, args.decisionId, args.answer, 'agent');
+        const updated = await this.operations.submitDecision(operationContext, args.threadId, args.decisionId, args.answer);
         return {
           threadId: args.threadId,
           status: updated.status,
@@ -1478,10 +1335,10 @@ export class MCPServer {
       }
 
       case 'retry_merge':
-        return this.reworkController.retryMerge(args.threadId);
+        return this.operations.retryMerge(operationContext, args.threadId);
 
       case 'get_merge_log': {
-        const thread = this.taskStore.getTask(args.threadId);
+        const thread = this.queries.getTask(args.threadId);
         const event = thread?.mergeHistory?.find((entry) => entry.number === Number(args.number));
         if (!thread || !event?.logPath) throw new Error('Merge log not found.');
         const safeId = thread.threadId.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -1512,26 +1369,26 @@ export class MCPServer {
 
       case 'submit_merge_resolution': {
         this.assertActiveReviewerRole(args.threadId);
-        return this.reworkController.submitMergeResolution(args.threadId, reviewerRunId);
+        return this.operations.submitMergeResolution(operationContext, args.threadId);
       }
 
       case 'approve_task': {
         this.assertActiveReviewerRole(args.threadId);
-        const result = await this.reworkController.approveTask({
+        const result = await this.operations.approve(operationContext, {
           threadId: args.threadId,
           remarks: args.remarks,
-        }, reviewerRunId);
+        });
         // The reviewer decision is recorded. A code task may still be waiting for local integration.
         this.pollGuard.forget(args.threadId);
         return result;
       }
 
       case 'pause_task': {
-        return await this.taskControl.pauseTask(args.threadId, args.reason, 'agent');
+        return await this.operations.pause(operationContext, args.threadId, args.reason);
       }
 
       case 'resume_task': {
-        const resumed = await this.reworkController.resumeTask(args.threadId, {
+        const resumed = await this.operations.resume(operationContext, args.threadId, {
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
@@ -1544,16 +1401,16 @@ export class MCPServer {
       }
 
       case 'retarget_task': {
-        const result = await this.reworkController.retargetTask(args.threadId, {
+        const result = await this.operations.retarget({ ...operationContext, actor: { ...operationContext.actor, by: (process.env.MESH_CALLER_AGENT as string) || 'caller' } }, args.threadId, {
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
-        }, args.reason, (process.env.MESH_CALLER_AGENT as string) || 'caller');
+        }, args.reason);
         return result;
       }
 
       case 'retry_task': {
-        await this.reworkController.retryTask(args.threadId, {
+        await this.operations.retry(operationContext, args.threadId, {
           targetAgent: args.targetAgent,
           model: args.model,
           modelRequestedByUser: args.modelRequestedByUser === true,
@@ -1606,7 +1463,7 @@ export class MCPServer {
 
       case 'list_workspaces': {
         const registry = new WorkspaceRegistry(path.dirname(this.taskStore.getStoragePath()));
-        const tasks = this.taskStore.listTasks(1000);
+        const tasks = this.queries.listTasks(1000);
         return registry.list().slice(0, 1000).map((workspace) => ({ ...workspace,
           available: fs.existsSync(workspace.rootPath),
           taskCount: tasks.filter((task) => task.workspace.id === workspace.id).length }));
@@ -1618,7 +1475,7 @@ export class MCPServer {
         const windowContext = queryContext?.origin && readWindow(path.dirname(this.taskStore.getStoragePath()), queryContext.origin);
         const workspaceId = args.workspaceId || (args.scope === 'current' ? windowContext?.defaultWorkspaceId : undefined);
         if (args.scope === 'current' && !workspaceId) throw new Error('WORKSPACE_REQUIRED: no current window default');
-        const tasks = this.taskStore.listTasks(limit, statusFilter, workspaceId);
+        const tasks = this.queries.listTasks(limit, statusFilter, workspaceId);
         // Every task carries both ends of its model routing so a caller can see
         // which model it dispatched from and which model the receiver runs, plus
         // the derived token rollup so a list can be compared by cost.
@@ -1628,17 +1485,17 @@ export class MCPServer {
           modelRouting: getModelRouting(task),
           archived: !!task.archivedAt,
           finalSummary: task.finalSummary?.summary || null,
-          tokenUsage: aggregateThreadTokenUsage(task.rounds || []),
+          tokenUsage: this.queries.tokenUsage(task),
         }));
       }
 
       case 'get_task_token_usage': {
-        const task = this.taskStore.getTask(args.threadId);
+        const task = this.queries.getTask(args.threadId);
         if (!task) {
           throw new Error(`Thread not found: ${args.threadId}`);
         }
         const rounds = task.rounds || [];
-        const summary = aggregateThreadTokenUsage(rounds);
+        const summary = this.queries.tokenUsage(task);
 
         if (args.round !== undefined && args.round !== null) {
           const roundNumber = Number(args.round);
@@ -1690,7 +1547,7 @@ export class MCPServer {
       }
 
       case 'get_thread_details': {
-        const task = this.taskStore.getTask(args.threadId);
+        const task = this.queries.getTask(args.threadId);
         if (!task) {
           throw new Error(`Thread not found: ${args.threadId}`);
         }
@@ -1703,22 +1560,20 @@ export class MCPServer {
 
         const includeRawLogs = args.includeRawLogs === true || args.includeFullHistory === true;
         if (includeRawLogs) {
-          const recentLogsInfo = readRecentTaskLogs(this.taskStore, args.threadId);
+          const recentLogsInfo = this.queries.recentLogs(args.threadId);
           return {
             ...task,
             modelRouting: getModelRouting(task),
-            tokenUsage: aggregateThreadTokenUsage(task.rounds || []),
+            tokenUsage: this.queries.tokenUsage(task),
             recentLogs: recentLogsInfo.logs,
             totalLogLines: recentLogsInfo.totalLines,
           };
         }
 
         const rounds = task.rounds || [];
-        const projected = rounds.map((round, index) =>
-          this.projectRound(task.threadId, round, index === rounds.length - 1),
-        );
+        const projected = this.queries.rounds(task);
         const latestLog = rounds.length
-          ? this.resolveRoundExecutionLog(task.threadId, rounds[rounds.length - 1].round)
+          ? this.queries.resolveRoundExecutionLog(task.threadId, rounds[rounds.length - 1].round)
           : undefined;
         return {
           ...task,
@@ -1734,7 +1589,7 @@ export class MCPServer {
           modelRouting: getModelRouting(task),
           // Derived on read: a stored aggregate could be rolled back by a
           // stale process writing an old copy of the task.
-          tokenUsage: aggregateThreadTokenUsage(rounds),
+          tokenUsage: this.queries.tokenUsage(task),
           // Do not ship 1,000 log lines by default; hand out a pointer instead.
           logReference: latestLog
             ? {
@@ -1751,13 +1606,11 @@ export class MCPServer {
       }
 
       case 'get_task_summary': {
-        const task = this.taskStore.getTask(args.threadId);
+        const task = this.queries.getTask(args.threadId);
         if (!task) {
           throw new Error(`Thread not found: ${args.threadId}`);
         }
-        const summary = isTerminalThreadStatus(task.status)
-          ? task.finalSummary || (task.archivedAt ? undefined : buildFinalSummary(task))
-          : undefined;
+        const summary = this.queries.summary(task);
         return {
           threadId: task.threadId,
           title: task.title,
@@ -1791,7 +1644,7 @@ export class MCPServer {
         if (!Number.isFinite(roundNumber) || roundNumber < 1) {
           throw new Error('`round` must be a positive round number.');
         }
-        return this.readRoundRawLog(args.threadId, roundNumber, args);
+        return this.queries.readRoundRawLog(args.threadId, roundNumber, args);
       }
 
       case 'get_reviewer_log': {
@@ -1800,14 +1653,14 @@ export class MCPServer {
 
       case 'get_recent_logs': {
         const maxLines = typeof args.maxLines === 'number' ? args.maxLines : 1000;
-        const task = this.taskStore.getTask(args.threadId);
+        const task = this.queries.getTask(args.threadId);
         if (task) {
           const verdict = this.pollGuard.check(task.threadId, progressSignature(task), 'logs');
           if (verdict.verdict === 'repeat') {
             return CallerPollGuard.repeatPayload(task, verdict.reads);
           }
         }
-        return readRecentTaskLogs(this.taskStore, args.threadId, maxLines);
+        return this.queries.recentLogs(args.threadId, maxLines);
       }
 
       case 'list_agent_models': {
