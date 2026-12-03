@@ -1316,6 +1316,21 @@ export function isPendingReworkHandoff(thread: DelegationThread): boolean {
     execution.phase === 'review' && execution.next?.phase === 'develop';
 }
 
+/** A pause during review exit can leave the accepted rework as the next round. */
+export function findPausedReworkHandoff(thread: DelegationThread): DelegationRound | undefined {
+  const execution = thread.execution;
+  const rework = thread.rounds.at(-1);
+  const pause = thread.interruption;
+  if (thread.status === 'paused' && execution?.version === 2 && execution.phase === 'review' &&
+      !execution.purpose && !thread.reviewBlocked && pause?.kind === 'paused' &&
+      rework?.type === 'rework' && rework.status === 'paused' && rework.round === thread.currentRound &&
+      rework.round > execution.round && rework.durationMs === 0 &&
+      rework.interruption?.kind === 'paused' && rework.interruption.at === pause.at &&
+      rework.interruption.by === pause.by &&
+      thread.rounds.some(round => round.round === execution.round && round.status === 'completed')) return rework;
+  return undefined;
+}
+
 /**
  * Next round number for a thread.
  *

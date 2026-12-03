@@ -1,13 +1,16 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
-import { DelegationThread, ExecutionPhase, findInFlightRound, isReviewerBootstrapPending, requireDeliveryTarget } from './types';
+import { DelegationThread, ExecutionPhase, findInFlightRound, findPausedReworkHandoff, isReviewerBootstrapPending, requireDeliveryTarget } from './types';
 import { validateV2ExecutionEligibility } from './execution-gate';
 import { probeProcessIdentity } from './platform';
 import { gitOutput } from './git-worktree';
 import { TASK_DATA_ROOT_DIRNAME } from './task-data-dir';
 import { windowsMeshMutexName } from './windows-process-helper';
 import { meshRepositoryMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef, verifyScopedRepositoryOwnerExitReceipt } from './mesh-file-lock';
+import { SessionOwnershipStore } from './session-ownership';
+import { WORKER_LOG_DIRNAME } from './round-log';
+import { inspectWindowsProcessScopeEvidence } from './windows-job';
 
 export interface PreflightComponentVersion {
   component: string;
@@ -28,6 +31,19 @@ export interface ShutdownPreflightReport {
   components: PreflightComponentVersion[];
   blockers: CutoverBlocker[];
   preservedMergeHandoffs?: PreservedMergeHandoff[];
+  preservedPausedReworks?: PreservedPausedRework[];
+}
+
+export interface PreservedPausedRework {
+  threadId: string;
+  operationId: string;
+  generation: number;
+  round: number;
+  pausedAt: string;
+  worktreePath: string;
+  targetRef: string;
+  reviewerRunId: string;
+  exitReceipt: string;
 }
 
 export interface PreservedMergeHandoff {
@@ -591,6 +607,73 @@ function inspectUnstartedMergeHandoff(task: DelegationThread, storageDir: string
   };
 }
 
+/** Preserve an accepted, unstarted rework only after proving the source review exited. */
+function inspectPausedRework(task: DelegationThread, storageDir: string, probe: typeof probeProcessIdentity): PreservedPausedRework | undefined {
+  const round = findPausedReworkHandoff(task);
+  const { execution, worktree } = task;
+  if (!round || !execution || task.reviewFlow !== 'dedicated' || !validateV2ExecutionEligibility(task).eligible ||
+      isReviewerBootstrapPending(task) || task.reviewWake || task.failure || task.decision && !task.decision.answer ||
+      execution.run || execution.next || execution.queue || findInFlightRound(task) ||
+      round.output || round.error || round.assessment || round.executorAgent || round.tokenUsage ||
+      !worktree || worktree.approvedCommit || worktree.integration || task.mergeHistory?.length ||
+      !task.artifactDir || !path.isAbsolute(task.artifactDir) ||
+      !task.receiverSessionCaptured || !task.reviewerSessionCaptured) return undefined;
+
+  const ownership = new SessionOwnershipStore(storageDir);
+  for (const role of ['developer', 'reviewer'] as const) {
+    const sessionId = role === 'developer' ? task.receiverSessionId : task.reviewerSessionId;
+    const agent = role === 'developer' ? task.targetAgent : task.initiatorAgent;
+    const assignment = task.nativeSessionAssignments?.[role];
+    if (!sessionId || !assignment || !ownership.verify({ ...assignment, agent, sessionId, role, threadId: task.threadId }).ok) {
+      throw new Error(`The paused rework has no verified ${role} session binding.`);
+    }
+  }
+  const target = requireDeliveryTarget(worktree);
+  const worktreePath = fs.realpathSync(worktree.path);
+  if (!worktree.commonDir || !path.isAbsolute(worktree.commonDir) ||
+      gitOutput(worktreePath, ['symbolic-ref', '--quiet', 'HEAD'], storageDir) !== `refs/heads/${worktree.taskBranch}`) {
+    throw new Error('The paused rework worktree or its pinned task branch cannot be verified.');
+  }
+  resolveGitMergeLockIdentity(target.repositoryPath, worktree.commonDir, storageDir);
+  resolveGitMergeLockIdentity(worktreePath, worktree.commonDir, storageDir);
+  verifyGitMergeTargetRef(target.repositoryPath, target.ref, storageDir);
+
+  const pausedAt = task.interruption!.at;
+  const pauseTime = Date.parse(pausedAt);
+  if (!Number.isFinite(pauseTime) || Date.parse(round.timestamp) > pauseTime) throw new Error('The pause timestamp is invalid.');
+  const logs = path.join(fs.realpathSync(task.artifactDir), WORKER_LOG_DIRNAME);
+  if (!fs.lstatSync(logs).isDirectory()) throw new Error('The pinned task log directory is invalid.');
+  const ids = new Set(fs.readdirSync(logs).flatMap(name => {
+    const match = /^bridge-job-([a-f0-9-]{36})\.(?:bound|gate|done)(?:\..+)?$/.exec(name);
+    return match ? [match[1]] : [];
+  }));
+  const exitedAtPause: Array<{ reviewerRunId: string; exitReceipt: string }> = [];
+  for (const id of ids) {
+    const prefix = path.join(logs, `bridge-job-${id}`);
+    const exitReceipt = prefix + '.done';
+    const stat = fs.lstatSync(exitReceipt);
+    if (!stat.isFile() || stat.size > 16_384) throw new Error('The task has an invalid process scope receipt.');
+    const receipt = JSON.parse(fs.readFileSync(exitReceipt, 'utf8'));
+    if (receipt.operationId !== execution.operationId || receipt.generation !== execution.generation) continue;
+    const evidence = inspectWindowsProcessScopeEvidence({
+      backend: 'windows-job', id, scopeId: id, prefix,
+      threadId: task.threadId, operationId: execution.operationId, generation: execution.generation,
+      runId: receipt.runId, launchId: receipt.launchId,
+    });
+    if (receipt.backend !== 'windows-job' || receipt.id !== id || receipt.prefix !== prefix ||
+        evidence.state !== 'exited' || (evidence.launcher && probe(evidence.launcher.pid, evidence.launcher.birthId) !== 'exited')) {
+      throw new Error('The paused review has an unconfirmed process scope exit.');
+    }
+    if (evidence.result === 'exited' && evidence.launcher && receipt.receiptSource === 'windows-job-helper-v1' &&
+        Date.parse(receipt.completedAt) >= pauseTime) {
+      exitedAtPause.push({ reviewerRunId: receipt.runId, exitReceipt });
+    }
+  }
+  if (exitedAtPause.length !== 1) throw new Error('The pause does not have exactly one matching reviewer exit receipt.');
+  return { threadId: task.threadId, operationId: execution.operationId, generation: execution.generation,
+    round: round.round, pausedAt, worktreePath, targetRef: target.ref, ...exitedAtPause[0] };
+}
+
 /** Pure, read-only cutover decision. An omitted/unverifiable identity or
  * component version is a blocker, never an implicit green result. */
 export function inspectShutdownPreflight(input: {
@@ -609,6 +692,7 @@ export function inspectShutdownPreflight(input: {
 }): ShutdownPreflightReport {
   const blockers: CutoverBlocker[] = [];
   const preservedMergeHandoffs: PreservedMergeHandoff[] = [];
+  const preservedPausedReworks: PreservedPausedRework[] = [];
   const components = input.components || [];
   const required = input.requiredComponents || ['extension-host', 'standalone-mcp'];
   for (const name of required) {
@@ -663,19 +747,23 @@ export function inspectShutdownPreflight(input: {
   }
   for (const thread of input.tasks) {
     let preserved: PreservedMergeHandoff | undefined;
+    let pausedRework: PreservedPausedRework | undefined;
     if (input.mergeLockCutover && input.storageDir &&
         !blockers.some((item) => item.threadId === thread.threadId) &&
         !input.pendingMergeTransactions?.some((item) => item.threadId === thread.threadId)) {
       try {
         preserved = inspectUnstartedMergeHandoff(thread, input.storageDir);
+        pausedRework = inspectPausedRework(thread, input.storageDir, probe);
       } catch (error: any) {
-        blockers.push({ code: 'QUEUED_MERGE_HANDOFF_UNVERIFIED', threadId: thread.threadId, evidence: String(error?.message || error) });
+        blockers.push({ code: thread.status === 'paused' ? 'PAUSED_REWORK_UNVERIFIED' : 'QUEUED_MERGE_HANDOFF_UNVERIFIED',
+          threadId: thread.threadId, evidence: String(error?.message || error) });
       }
       if (preserved) preservedMergeHandoffs.push(preserved);
+      if (pausedRework) preservedPausedReworks.push(pausedRework);
     }
-    if (thread.status === 'paused') blockers.push({ code: 'PAUSED_TASK', threadId: thread.threadId, evidence: 'Task is paused and requires old-version resume or explicit disposition.' });
+    if (thread.status === 'paused' && !pausedRework) blockers.push({ code: 'PAUSED_TASK', threadId: thread.threadId, evidence: 'Task is paused and requires old-version resume or explicit disposition.' });
     if (thread.status === 'wait_decision') blockers.push({ code: 'WAITING_FOR_DECISION', threadId: thread.threadId, evidence: 'Task has a pending user decision.' });
-    if (!preserved && thread.status !== 'completed') blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: `Task status is ${thread.status}; delivery/terminal disposition is incomplete.` });
+    if (!preserved && !pausedRework && thread.status !== 'completed') blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: `Task status is ${thread.status}; delivery/terminal disposition is incomplete.` });
     if (thread.reviewWake && !thread.reviewWake.gaveUp) blockers.push({ code: 'PENDING_WAKE', threadId: thread.threadId,
       evidence: `Reviewer wake for round ${thread.reviewWake.round} is pending${thread.reviewWake.autoRetryAt ? ` until ${thread.reviewWake.autoRetryAt}` : ''}.` });
     if (!preserved && thread.worktree?.approvedCommit && !['merged', 'no_changes'].includes(thread.worktree.integration?.phase || '')) {
@@ -748,7 +836,7 @@ export function inspectShutdownPreflight(input: {
     evidence: `${transaction.path} is in phase ${transaction.phase || 'unknown'} and requires merge recovery.` });
   return {
     ready: blockers.length === 0, checkedAt: new Date().toISOString(), expectedVersion: input.expectedVersion, components, blockers,
-    ...(input.mergeLockCutover ? { preservedMergeHandoffs } : {}),
+    ...(input.mergeLockCutover ? { preservedMergeHandoffs, preservedPausedReworks } : {}),
   };
 }
 

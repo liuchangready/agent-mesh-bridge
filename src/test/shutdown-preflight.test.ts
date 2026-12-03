@@ -15,6 +15,8 @@ import { enableTestMergeLockProtocol } from './merge-lock-fixture';
 import { gitOutput, snapshotTaskWorktree } from '../bridge/git-worktree';
 import type { DelegationThread } from '../bridge/types';
 import { testWorkspace } from './workspace-fixture';
+import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
+import { reserveWindowsProcessScope } from '../bridge/windows-job';
 
 const mutableFs = require('node:fs') as typeof fs;
 const cliPackageVersion: string = require('../../package.json').version;
@@ -906,6 +908,55 @@ function makeCutoverHome(prefix: string) {
   fs.writeFileSync(path.join(storage, 'v2-runtime-components.json'), JSON.stringify(runtimeInventory(packageRoot, version)));
   return { home, storage, packageRoot, version, entry: path.resolve(__dirname, '../../bin/agent-bridge-preflight.cjs') };
 }
+
+test('lock cutover preserves the paused accepted rework only with its exact reviewer exit and session bindings', (t) => {
+  const { home, storage, version } = makeCutoverHome('bridge-cutover-paused-rework-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { tasks: [task] } = makeQueuedMergeHandoffs(home, storage);
+  const pausedAt = new Date().toISOString();
+  const interruption = { kind: 'paused' as const, at: pausedAt, reason: 'Operator pause', by: 'user' };
+  task.status = 'paused';
+  task.queuePhase = undefined;
+  task.interruption = interruption;
+  task.artifactDir = path.join(home, 'artifacts');
+  task.receiverSessionCaptured = true;
+  task.rounds[1] = { ...task.rounds[1], type: 'rework', status: 'paused', interruption };
+  Object.assign(task.execution!, { phase: 'review', next: undefined, queue: undefined, operationId: 'review-before-pause' });
+  for (const name of ['approvedCommit', 'approvedSnapshot', 'integration'] as const) delete task.worktree![name];
+  const ownership = new SessionOwnershipStore(storage);
+  for (const role of ['developer', 'reviewer'] as const) {
+    const agent = role === 'developer' ? task.targetAgent : task.initiatorAgent;
+    const sessionId = role === 'developer' ? task.receiverSessionId! : task.reviewerSessionId!;
+    const assignment = { namespace: nativeSessionNamespace(agent), sessionEpoch: 1 };
+    task.nativeSessionAssignments = { ...task.nativeSessionAssignments, [role]: assignment };
+    assert.equal(ownership.claim({ ...assignment, agent, sessionId, role, threadId: task.threadId }).ok, true);
+  }
+  const scope = reserveWindowsProcessScope(path.join(task.artifactDir, 'worker_log'), {
+    threadId: task.threadId, operationId: task.execution!.operationId, generation: task.execution!.generation,
+    runId: 'reviewer-run', launchId: 'launch',
+  });
+  const pid = 45678;
+  const birthId = '123456';
+  fs.writeFileSync(scope.prefix + '.bound', JSON.stringify({ ...scope, pid, birthId }));
+  fs.writeFileSync(scope.prefix + '.gate', 'allow');
+  const receipt = { ...scope, gate: 'closed', activeProcesses: 0, result: 'exited', receiptSource: 'windows-job-helper-v1',
+    completedAt: pausedAt, launcherPid: pid, launcherBirthId: birthId };
+  const file = scope.prefix + '.done';
+  fs.writeFileSync(file, JSON.stringify(receipt));
+  const before = structuredClone(task);
+  const components = ['extension-host', 'standalone-mcp'].map(component => ({ component, version }));
+  const inspect = (probe: () => 'exited' | 'alive', mergeLockCutover = true) =>
+    inspectShutdownPreflight({ tasks: [task], storageDir: storage, expectedVersion: version, components, mergeLockCutover, probe });
+  const report = inspect(() => 'exited');
+  assert.equal(report.ready, true, JSON.stringify(report.blockers));
+  assert.equal(report.preservedPausedReworks?.[0]?.round, 2);
+  assert.equal(report.preservedPausedReworks?.[0]?.reviewerRunId, 'reviewer-run');
+  assert.deepEqual(task, before);
+  assert.equal(inspect(() => 'alive').ready, false);
+  assert.equal(inspect(() => 'exited', false).ready, false);
+  fs.writeFileSync(file, JSON.stringify({ ...receipt, runId: 'other-run' }));
+  assert.ok(inspect(() => 'exited').blockers.some(b => b.code === 'PAUSED_REWORK_UNVERIFIED'));
+});
 
 test('merge lock cutover rejects unproven or already-started queued merges', (t) => {
   const { home, storage, version } = makeCutoverHome('bridge-preflight-queued-merge-');

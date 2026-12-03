@@ -15,6 +15,7 @@ import { createMergeRecoveryCheck, inspectV2RuntimeActivation, prepareRuntimePre
 import { ReworkController } from './bridge/rework-controller';
 import { ExecutionController } from './bridge/execution-controller';
 import { ConfigSyncService } from './config/config-sync';
+import { MERGE_LOCK_PROTOCOL } from './bridge/merge-lock-protocol';
 import { StatusBarController } from './ui/status-bar';
 import { registerStandaloneMcpStatus } from './ui/standalone-mcp-status';
 import { TaskTreeProvider, TaskTreeItem } from './ui/task-tree-provider';
@@ -264,6 +265,9 @@ export function activate(context: vscode.ExtensionContext) {
   /** Variables every registered bridge MCP process receives. */
   const agentMcpEnvFor = (provider: DshProviderConfig | null): Record<string, string> => {
     const env: Record<string, string> = {};
+    if (process.env.MESH_MERGE_LOCK_PROTOCOL === MERGE_LOCK_PROTOCOL) {
+      env.MESH_MERGE_LOCK_PROTOCOL = MERGE_LOCK_PROTOCOL;
+    }
     if (dshApiKey) {
       env.DEEPSEEK_API_KEY = dshApiKey;
       env.DSH_API_KEY = dshApiKey;

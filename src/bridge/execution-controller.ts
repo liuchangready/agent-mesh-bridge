@@ -21,6 +21,7 @@ import {
   clearTaskFailure,
   enterTaskFailure,
   findInFlightRound,
+  findPausedReworkHandoff,
   isMergeReview,
   isReviewerBootstrapPending,
   isUserInterruption,
@@ -3238,15 +3239,10 @@ export class ExecutionController {
           throw new Error(`Cannot resume task ${threadId}: previous run exit is not confirmed`);
         }
       }
-      const rework = t.rounds.at(-1);
-      const pause = t.interruption;
       // Pause removes the runnable handoff but retains the newly accepted round
       // and its pause event. Resume that round once the source review has settled.
-      if (t.status === 'paused' && e.phase === 'review' && !e.purpose && !t.reviewBlocked &&
-          pause?.kind === 'paused' && rework?.type === 'rework' && rework.status === 'paused' &&
-          rework.round === t.currentRound && rework.round > e.round && rework.durationMs === 0 &&
-          rework.interruption?.kind === 'paused' && rework.interruption.at === pause.at &&
-          rework.interruption.by === pause.by && t.rounds.some(round => round.round === e.round && round.status === 'completed')) {
+      const rework = findPausedReworkHandoff(t);
+      if (rework) {
         e.phase = 'develop';
         e.round = rework.round;
         e.operationId = `develop_${rework.round}_${this.wallClockNow()}`;
