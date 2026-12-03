@@ -93,3 +93,65 @@ test('temp execution-registry directories are removed', () => {
     fs.rmSync(dirs.pop()!, { recursive: true, force: true });
   }
 });
+
+// Exercise the public domain entry points with ledger snapshots, without a store or process probes.
+describe('record-only execution domain rules', () => {
+  test('historical records and terminal or reserved tasks fail v2 admission', async () => {
+    const { validateV2ExecutionEligibility } = await import('../bridge/domain/execution-rules');
+    const task = { threadId: 'historical', status: 'queued' } as import('../bridge/types').DelegationThread;
+    assert.equal(validateV2ExecutionEligibility(task).eligible, false);
+    const v1 = { ...task, execution: { version: 1 } } as import('../bridge/types').DelegationThread;
+    assert.deepStrictEqual((validateV2ExecutionEligibility(v1) as { code: string }).code, 'LEGACY_VERSION_1');
+    const v2 = { ...task, execution: { version: 2, revision: 0, operationId: 'op', phase: 'develop' } } as import('../bridge/types').DelegationThread;
+    assert.equal(validateV2ExecutionEligibility(v2).eligible, true);
+    assert.equal((validateV2ExecutionEligibility({ ...v2, status: 'completed' }) as { code: string }).code, 'TERMINAL_STATUS');
+    assert.equal((validateV2ExecutionEligibility({ ...v2, archivedAt: 'then' }) as { code: string }).code, 'ARCHIVED');
+  });
+
+  test('a verdict belongs only to the active dedicated reviewer run', async () => {
+    const { isCurrentReviewerRun } = await import('../bridge/domain/execution-rules');
+    const task = {
+      reviewFlow: 'dedicated', status: 'reviewing', reviewBootstrap: { phase: 'confirmed' },
+      reviewerSessionCaptured: true, callerSessionId: 'reviewer-session', reviewerSessionId: 'reviewer-session',
+      execution: { version: 2, phase: 'review', run: { id: 'run-a', role: 'reviewer', state: 'active' } },
+    } as import('../bridge/types').DelegationThread;
+    assert.equal(isCurrentReviewerRun(task, 'run-a'), true);
+    assert.equal(isCurrentReviewerRun(task, 'run-b'), false);
+    assert.equal(isCurrentReviewerRun({ ...task, reviewFlow: 'legacy' }, 'run-a'), false);
+    assert.equal(isCurrentReviewerRun({ ...task, status: 'running' }, 'run-a'), false);
+    assert.equal(isCurrentReviewerRun({ ...task, callerSessionId: 'other' }, 'run-a'), false);
+    assert.equal(isCurrentReviewerRun({ ...task, execution: { ...task.execution!, next: { phase: 'develop', round: 2 } } }, 'run-a'), false);
+    assert.equal(isCurrentReviewerRun({ ...task, execution: { ...task.execution!, run: { ...task.execution!.run!, unconfirmed: true } } }, 'run-a'), false);
+  });
+});
+
+describe('phase admission and failure classification domain rules', () => {
+  test('compares the requested phase and round to the persisted handoff or current execution', async () => {
+    const { executionPhaseMismatch } = await import('../bridge/domain/execution-rules');
+    const current = { phase: 'review', round: 1 } as import('../bridge/types').ExecutionControl;
+    assert.equal(executionPhaseMismatch(current, 'review', 1), undefined);
+    assert.equal(executionPhaseMismatch(current, 'develop', 1), 'PHASE_MISMATCH: expected develop, found review');
+    assert.equal(executionPhaseMismatch(current, 'review', 2), 'ROUND_MISMATCH: expected 2, found 1');
+    const handoff = { ...current, next: { phase: 'develop' as const, round: 2 } };
+    assert.equal(executionPhaseMismatch(handoff, 'develop', 2), undefined);
+    assert.equal(executionPhaseMismatch(handoff, 'review', 1), 'NEXT_MISMATCH: persisted handoff no longer matches the requested phase.');
+    assert.equal(executionPhaseMismatch(handoff, 'develop', 1), 'NEXT_MISMATCH: persisted handoff no longer matches the requested phase.');
+    assert.equal(executionPhaseMismatch({ ...current, round: 0 }, 'review', 2), undefined);
+  });
+
+  test('quota precedes retry and either automatic path requires both budgets', async () => {
+    const { classifyPhaseFailure } = await import('../bridge/domain/execution-rules');
+    const execution = { autoRetriesUsed: 0, budget: { maxAutoRetries: 2, spentActiveMs: 0, limitMs: 100 } };
+    assert.deepStrictEqual(classifyPhaseFailure({ code: 'OTHER', transient: true, quotaResetsAt: 'reset' }, execution), { kind: 'quota', quotaResetsAt: 'reset' });
+    assert.deepStrictEqual(classifyPhaseFailure({ code: 'TRANSIENT', transient: true }, execution), { kind: 'retry', nextUsed: 1 });
+    assert.deepStrictEqual(classifyPhaseFailure({ code: 'RATE_LIMITED', transient: true }, execution), { kind: 'fail' });
+    assert.deepStrictEqual(classifyPhaseFailure({ code: 'OTHER' }, execution), { kind: 'fail' });
+    for (const exhausted of [
+      { ...execution, autoRetriesUsed: 2 },
+      { ...execution, budget: { ...execution.budget, spentActiveMs: 100 } },
+    ]) {
+      assert.deepStrictEqual(classifyPhaseFailure({ code: 'RATE_LIMITED', quotaResetsAt: 'reset' }, exhausted), { kind: 'fail' });
+      assert.deepStrictEqual(classifyPhaseFailure({ code: 'TRANSIENT', transient: true }, exhausted), { kind: 'fail' });
+    }
+  });
+});
