@@ -12,6 +12,9 @@ export class TaskQueryService {
   constructor(private readonly taskStore: TaskStore) {}
 
   public getTask(threadId: string) { return this.taskStore.getTask(threadId); }
+  /** Re-read the durable row for host reconciliation. Missing or unreadable
+   * rows must be treated as unknown, never as permission to recreate a task. */
+  public getFreshTask(threadId: string) { return this.taskStore.reloadTask(threadId); }
   public listTasks(limit = 20, statusFilter?: string, workspaceId?: string) {
     return this.taskStore.listTasks(limit, statusFilter, workspaceId);
   }

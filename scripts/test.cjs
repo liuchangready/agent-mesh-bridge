@@ -32,6 +32,7 @@ const LAYER_MAPPING = {
     'merge-validation-strategy.test.js',
     'model-approval.test.js',
     'model-catalog.test.js',
+    'plan-admission.test.js',
     'rate-limit-tracker.test.js',
     'reviewer-bootstrap-credentials.test.js',
     'session-ownership.test.js',
@@ -56,9 +57,11 @@ const LAYER_MAPPING = {
   boundary: new Set([
     'planning-core.test.js',
     'plan-pm-service.test.js',
+    'plan-pm-event-pump.test.js',
     'controller-start-admission.test.js',
     'failed-round-recovery.test.js',
     'review-handoff-recovery.test.js',
+    'task-ledger-boundary.test.js',
     'task-store-atomic-write.test.js',
     'autonomous-runner.test.js',
     'codex-session.test.js',
@@ -85,6 +88,7 @@ const LAYER_MAPPING = {
   ]),
   integration: new Set([
     ...mockAgentE2eSuites,
+    'plan-scheduler.test.js',
     'native-merge-pause-recovery.test.js',
     'native-post-cas-recovery.test.js',
     'concurrency.test.js',
