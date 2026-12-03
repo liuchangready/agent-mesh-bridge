@@ -41,6 +41,7 @@ const LAYER_MAPPING = {
     'rework-loop-guard.test.js',
     'round-invariant.test.js',
     'task-control.test.js',
+    'task-operations.test.js',
     'task-retarget.test.js',
     'task-query.test.js',
     'task-summary.test.js',
