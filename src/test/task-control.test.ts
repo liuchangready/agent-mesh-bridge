@@ -120,6 +120,7 @@ describe('TaskControlService - pause/delete reasons', () => {
     const threadId = 'thread_control_v2_pause_handoff';
     taskStore.upsertTask(makeThread({
       threadId, status: 'wait_decision',
+      rounds: makeThread().rounds.map(round => ({ ...round, status: 'completed' })),
       execution: {
         version: 2, revision: 2, operationId: 'op_pause_handoff', phase: 'review', round: 1,
         generation: 1, attempt: 1, autoRetriesUsed: 0,
@@ -136,6 +137,7 @@ describe('TaskControlService - pause/delete reasons', () => {
     assert.equal(paused.execution?.next, undefined);
     assert.equal(paused.execution?.queue, undefined);
     assert.equal(paused.interruption?.reason, 'cancel pending decision handoff');
+    assert.equal(paused.rounds[0].status, 'completed');
   });
 
   test('deleting a task removes it, stops the child, and writes a tombstone reason', async () => {

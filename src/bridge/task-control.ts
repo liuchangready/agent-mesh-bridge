@@ -275,7 +275,7 @@ export class TaskControlService {
               execution.queue = undefined;
               if (execution.run) execution.run.state = 'stopping';
               task.status = 'paused';
-              const round = this.resolveCurrentRound(task);
+              const round = findInFlightRound(task);
               if (round) { round.status = 'paused'; round.interruption = task.interruption; }
             });
           } catch (error) {

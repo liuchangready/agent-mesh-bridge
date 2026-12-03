@@ -21,6 +21,8 @@ import {
 } from '../bridge/platform';
 import { captureChildDescendants, registerRunChildV2 } from '../bridge/process-binding';
 import { SessionOwnershipStore } from '../bridge/session-ownership';
+import { readRecentTaskLogs } from '../bridge/round-log';
+import { formatTaskTreeStatus } from '../ui/task-status-formatter';
 import {
   createThread,
   setupFixture,
@@ -83,6 +85,7 @@ describe('Unified Execution Boundary Tests', () => {
       assert.equal(paused.execution?.run?.id, 'pause-spawn-run');
       assert.equal(paused.execution?.run?.state, 'stopping');
       assert.equal(paused.status, 'paused', 'pause blocks scheduling immediately while retaining unconfirmed spawn evidence');
+      assert.equal(readRecentTaskLogs(fixture.store, thread.threadId).isRunning, false);
       assert.equal(paused.execution?.generation, 3);
       await assert.rejects(fixture.controller.resumeOperation(thread.threadId), /previous run exit is not confirmed|state paused is not resumable/);
       lateChild = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
@@ -268,6 +271,50 @@ describe('Unified Execution Boundary Tests', () => {
       assert.ok(fresh.execution?.queue);
     } finally {
       (fixture.store as any).persistThread = originalPersist;
+      await fixture.cleanup();
+    }
+  });
+
+  test('pausing a review-to-rework handoff resumes the accepted development round in place', async () => {
+    const fixture = await setupFixture({ useFastLock: true });
+    let finish!: () => void;
+    const working = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      const thread = createThread('thread_paused_review_to_rework', 'review');
+      thread.status = 'running';
+      thread.currentRound = 2;
+      thread.rounds[0].status = 'completed';
+      thread.rounds.push({ round: 2, type: 'rework', status: 'running', prompt: 'Fix the reported issue',
+        durationMs: 0, timestamp: thread.createdAt });
+      thread.execution!.next = { phase: 'develop', round: 2, sourceRunId: 'settled-review' };
+      thread.execution!.budget.spentActiveMs = thread.execution!.budget.limitMs;
+      fixture.addRunnableThread(thread);
+      assert.equal(formatTaskTreeStatus(thread).statusLabel, 'Queued for development (Round 2)');
+
+      const service = new TaskControlService(fixture.store, fixture.runner as any, new CancellationRegistry(fixture.dir), fixture.dir);
+      assert.equal((await service.pauseTask(thread.threadId, 'user pause')).status, 'PAUSED');
+      const paused = fixture.store.reloadTask(thread.threadId)!;
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.rounds[1].status, 'paused');
+      assert.equal(paused.execution?.next, undefined);
+      assert.equal(readRecentTaskLogs(fixture.store, thread.threadId).isRunning, false);
+      assert.equal(await fixture.controller.wakeReviewerV2(thread.threadId, 1, true), false);
+
+      fixture.runner.setOnExecute(async () => {
+        await working;
+        return { exitCode: 1, error: 'end of controlled test run' };
+      });
+      const resumed = await fixture.controller.resumeOperation(thread.threadId);
+      assert.equal(resumed.status, 'running');
+      assert.equal(resumed.execution?.phase, 'develop');
+      assert.equal(resumed.execution?.round, 2);
+      assert.equal(resumed.execution?.run?.role, 'developer');
+      assert.equal(resumed.rounds.length, 2);
+      assert.equal(resumed.rounds[1].status, 'running');
+      assert.deepEqual(resumed.rounds[1].interruption, paused.rounds[1].interruption);
+      assert.equal(resumed.receiverSessionId, thread.receiverSessionId);
+    } finally {
+      finish();
       await fixture.cleanup();
     }
   });

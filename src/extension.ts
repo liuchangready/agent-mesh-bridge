@@ -23,7 +23,8 @@ import { TaskDetailPanel } from './ui/detail-panel';
 import { ModelApprovalService } from './ui/model-approval-service';
 import { TaskRetargetService } from './bridge/task-retarget';
 import { AgentId, isValidSessionId, isMergePending, isMergeReview } from './bridge/types';
-import { readRecentTaskLogs } from './bridge/round-log';
+import { isTaskLogRunning, readRecentTaskLogs } from './bridge/round-log';
+import { taskDisplayStatus } from './ui/task-status-formatter';
 import { TaskControlService } from './bridge/task-control';
 import { TaskArchiveService } from './bridge/task-archive';
 import { TaskExecutionRegistry } from './bridge/task-execution-registry';
@@ -738,11 +739,12 @@ export function activate(context: vscode.ExtensionContext) {
           }
 
           const picks = tasks.map((t) => {
-            const isRunning = t.execution?.version === 2 && Boolean(t.execution.run);
-            const prefix = isRunning ? '⚡ [运行中] ' : t.status === 'queued' ? '⏳ [排队中] ' : '';
+            const isRunning = isTaskLogRunning(t);
+            const displayStatus = taskDisplayStatus(t);
+            const prefix = isRunning ? '⚡ [运行中] ' : displayStatus === 'queued' ? '⏳ [排队中] ' : '';
             return {
               label: `${prefix}${t.title}`,
-              description: `[${t.initiatorAgent} ➔ ${t.targetAgent}] · ${t.status}`,
+              description: `[${t.initiatorAgent} ➔ ${t.targetAgent}] · ${displayStatus}`,
               detail: `Thread ID: ${t.threadId}`,
               threadId: t.threadId,
             };
@@ -770,8 +772,13 @@ export function activate(context: vscode.ExtensionContext) {
         channel.appendLine('='.repeat(80));
         channel.appendLine(`[Agent Mesh Bridge] 最近 1,000 行实时日志 (Thread: ${threadId})`);
         channel.appendLine(`任务标题: ${title}`);
+        const logStatus = thread?.status === 'paused' && thread.execution?.run
+          ? '已请求暂停，等待进程退出确认'
+          : logInfo.isRunning ? '⚡ 正在运行中 (Running)'
+          : thread?.status === 'paused' ? '已暂停'
+          : thread ? taskDisplayStatus(thread) : 'unknown';
         channel.appendLine(
-          `运行状态: ${logInfo.isRunning ? '⚡ 正在运行中 (Running)' : `已停止 (${thread?.status || 'unknown'})`}`,
+          `运行状态: ${logStatus}`,
         );
         channel.appendLine(
           `总输出行数: ${logInfo.totalLines} 行 | 本次打印: 最近 ${logInfo.returnedLines} 行`,

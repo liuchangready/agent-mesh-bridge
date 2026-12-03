@@ -1,8 +1,12 @@
-import { DelegationThread, findInFlightRound } from '../bridge/types';
+import { DelegationThread, findInFlightRound, isPendingReworkHandoff, ThreadStatus } from '../bridge/types';
 
 export interface TaskStatusDisplay {
   iconName: string;
   statusLabel: string;
+}
+
+export function taskDisplayStatus(thread: DelegationThread): ThreadStatus {
+  return isPendingReworkHandoff(thread) ? 'queued' : thread.status;
 }
 
 /**
@@ -12,12 +16,14 @@ export interface TaskStatusDisplay {
 export function formatTaskTreeStatus(thread: DelegationThread): TaskStatusDisplay {
   const roundText = `Round ${thread.currentRound || 1}`;
   let iconName = 'symbol-misc';
-  let statusLabel = thread.status.toUpperCase();
+  const status = taskDisplayStatus(thread);
+  let statusLabel = status.toUpperCase();
 
-  switch (thread.status) {
+  switch (status) {
     case 'queued':
       iconName = 'clock';
       statusLabel = thread.queuePhase === 'merge' ? 'Queued for integration' : `Queued (排队中)`;
+      if (thread.status === 'running') statusLabel = `Queued for development (${roundText})`;
       break;
     case 'running': {
       iconName = 'sync~spin';
@@ -46,7 +52,7 @@ export function formatTaskTreeStatus(thread: DelegationThread): TaskStatusDispla
       break;
     case 'paused':
       iconName = 'debug-pause';
-      statusLabel = `Paused (已暂停)`;
+      statusLabel = thread.execution?.run ? '暂停已请求 · 等待进程退出确认' : 'Paused (已暂停)';
       break;
     case 'completed':
       iconName = 'check';

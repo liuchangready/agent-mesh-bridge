@@ -898,6 +898,10 @@ export class ExecutionController {
               [role]: assignment || { namespace: nativeSessionNamespace(assignmentAgent), sessionEpoch: 1 },
             };
           }
+          if (phase === 'develop') {
+            const round = t.rounds.find(entry => entry.round === finalRound && entry.status === 'paused');
+            if (round) round.status = 'running';
+          }
           t.status =
             phase === 'develop'
               ? 'running'
@@ -3234,6 +3238,24 @@ export class ExecutionController {
           throw new Error(`Cannot resume task ${threadId}: previous run exit is not confirmed`);
         }
       }
+      const rework = t.rounds.at(-1);
+      const pause = t.interruption;
+      // Pause removes the runnable handoff but retains the newly accepted round
+      // and its pause event. Resume that round once the source review has settled.
+      if (t.status === 'paused' && e.phase === 'review' && !e.purpose && !t.reviewBlocked &&
+          pause?.kind === 'paused' && rework?.type === 'rework' && rework.status === 'paused' &&
+          rework.round === t.currentRound && rework.round > e.round && rework.durationMs === 0 &&
+          rework.interruption?.kind === 'paused' && rework.interruption.at === pause.at &&
+          rework.interruption.by === pause.by && t.rounds.some(round => round.round === e.round && round.status === 'completed')) {
+        e.phase = 'develop';
+        e.round = rework.round;
+        e.operationId = `develop_${rework.round}_${this.wallClockNow()}`;
+        e.attempt = 0;
+        e.autoRetriesUsed = 0;
+        e.budget.spentActiveMs = 0;
+        e.lastOutcome = undefined;
+        t.queuePhase = 'development';
+      }
       if (t.interruption?.kind === 'paused') t.interruption = undefined;
       e.run = undefined;
       e.queue = undefined;
@@ -3250,7 +3272,7 @@ export class ExecutionController {
         task.status = 'queued';
       });
     }
-    await this.startExecution(threadId, captured.phase, { allowStates: ['paused', 'queued'] });
+    await this.startExecution(threadId, updated.execution!.phase, { allowStates: ['paused', 'queued'] });
     return this.taskStore.getTask(threadId) || updated;
   }
 

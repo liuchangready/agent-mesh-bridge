@@ -1310,6 +1310,12 @@ export function findInFlightRound(thread: DelegationThread): DelegationRound | u
   return running.reduce((a, b) => ((b.round || 0) >= (a.round || 0) ? b : a));
 }
 
+export function isPendingReworkHandoff(thread: DelegationThread): boolean {
+  const execution = thread.execution;
+  return thread.status === 'running' && execution?.version === 2 &&
+    execution.phase === 'review' && execution.next?.phase === 'develop';
+}
+
 /**
  * Next round number for a thread.
  *

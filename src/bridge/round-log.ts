@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { TaskStore } from './task-store';
+import { isPendingReworkHandoff, type DelegationThread } from './types';
 
 export const BRIDGE_HOME_DIRNAME = '.agent-mesh-bridge';
 export const ROUND_OUTPUT_ARCHIVE_SUFFIX = '.output.md';
@@ -270,6 +271,11 @@ function readLogExcerpt(filePath: string): string {
   }
 }
 
+export function isTaskLogRunning(task?: DelegationThread): boolean {
+  return task?.execution?.version === 2 && task.execution.run?.state === 'active' &&
+    task.status !== 'paused' && !isPendingReworkHandoff(task);
+}
+
 export function readRecentTaskLogs(store: TaskStore, threadId: string, maxLines = 1000) {
   store.ensureUpToDate();
   const task = store.getTask(threadId);
@@ -285,7 +291,7 @@ export function readRecentTaskLogs(store: TaskStore, threadId: string, maxLines 
   const logs = tail.join('\n');
   return {
     threadId,
-    isRunning: task?.execution?.version === 2 && Boolean(task.execution.run),
+    isRunning: isTaskLogRunning(task),
     totalLines: lines.length,
     returnedLines: tail.length,
     logs,

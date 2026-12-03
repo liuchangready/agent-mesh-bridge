@@ -223,12 +223,12 @@
         },
         {
           "command": "agent-mesh-bridge.approveTask",
-          "when": "viewItem != historical_task && (viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.requestRework",
-          "when": "viewItem != historical_task && (viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {
@@ -243,12 +243,12 @@
         },
         {
           "command": "agent-mesh-bridge.pauseTask",
-          "when": "viewItem != historical_task && viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
+          "when": "viewItem != historical_task && viewItem != workspace_group && viewItem != paused_task && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.retargetTask",
-          "when": "viewItem != historical_task && (viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {

@@ -24,6 +24,7 @@ import { aggregateThreadTokenUsage, formatTokenCount } from '../bridge/token-usa
 import { nativeCompactionCapability } from '../bridge/native-session-compactor';
 import { renderWorktreeDetails } from './worktree-details';
 import { renderFailedTaskRetryAction, renderStashRecoveryAction } from './detail-actions';
+import { taskDisplayStatus } from './task-status-formatter';
 
 export class TaskDetailPanel {
   public static currentPanel: TaskDetailPanel | undefined;
@@ -95,10 +96,6 @@ export class TaskDetailPanel {
             break;
           case 'pauseTask':
             await vscode.commands.executeCommand('agent-mesh-bridge.pauseTask', this.currentThreadId);
-            this.update();
-            break;
-          case 'compactNativeSession':
-            await vscode.commands.executeCommand('agent-mesh-bridge.compactNativeSession', this.currentThreadId);
             this.update();
             break;
           case 'deleteTask':
@@ -452,6 +449,8 @@ export class TaskDetailPanel {
     };
 
     const historical = thread.reviewFlow !== 'dedicated';
+    const displayStatus = taskDisplayStatus(thread);
+    const pausePending = thread.status === 'paused' && Boolean(thread.execution?.run);
     const mergeFailed = thread.status === 'failed' && thread.failure?.stage === 'merge';
     const retryFailed = renderFailedTaskRetryAction(thread);
     const safeMrUrl =
@@ -471,7 +470,7 @@ export class TaskDetailPanel {
       failed: '#ef4444',
     };
 
-    const badgeColor = statusBadgeColors[thread.status] || '#6b7280';
+    const badgeColor = statusBadgeColors[displayStatus] || '#6b7280';
     const recentLogs = readRecentTaskLogs(this.taskStore, thread.threadId);
     // Derived on every render: a stored aggregate could be stale after a
     // cross-process write.
@@ -488,6 +487,8 @@ export class TaskDetailPanel {
     const roundsHtml = thread.rounds
       .map((r) => {
         const durationSec = Math.round((r.durationMs || 0) / 1000);
+        const queuedRound = r.status === 'running' && displayStatus === 'queued' && r.round === thread.currentRound;
+        const developerLive = r.status === 'running' && displayStatus === 'running';
         const isFailed = r.status === 'failed';
         const isPaused = r.status === 'paused';
         const roundBorderColor = isFailed ? '#ef4444' : isPaused ? '#f97316' : '#334155';
@@ -532,7 +533,7 @@ export class TaskDetailPanel {
                 ? `<span class="round-badge" style="background:#4c1d95;border:1px solid #7c3aed;color:#ddd6fe;margin-left:6px;" title="本轮指令与第 ${r.repeatOfRound} 轮完全相同；建议改用 retry_task 重跑失败轮">↻ 重复第 ${r.repeatOfRound} 轮指令</span>`
                 : ''
             }
-            <span class="round-meta">${new Date(r.timestamp).toLocaleTimeString()} · ${durationSec}s · Status: <strong>${r.status}</strong></span>
+            <span class="round-meta">${new Date(r.timestamp).toLocaleTimeString()} · ${durationSec}s · Status: <strong>${queuedRound ? 'queued' : r.status}</strong></span>
             ${
               r.tokenUsage
                 ? `<span class="round-badge" style="margin-left:6px;background:#1e293b;border:1px solid #334155;color:#cbd5e1;" title="${escapeHtml(
@@ -611,8 +612,8 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
                 : `
           <div class="output-section">
             <div class="section-title" style="display: flex; align-items: center; gap: 8px;">
-              ${r.status === 'running' ? `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 6px #10b981;"></span>` : ''}
-              Receiver Output ${r.status === 'running' ? '(实时流式更新中 · 每30s自动刷新):' : ':'}
+              ${developerLive ? `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 6px #10b981;"></span>` : ''}
+              Receiver Output ${developerLive ? '(实时流式更新中 · 每30s自动刷新):' : ':'}
             </div>
             <pre class="code-block output-text">${escapeHtml(r.output)}</pre>
           </div>`
@@ -859,7 +860,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   <div class="header">
     <div class="title-row">
       <h2 class="title">[${escapeHtml(thread.initiatorAgent)} -> ${escapeHtml(thread.targetAgent)}] ${escapeHtml(thread.title)}</h2>
-      <span class="badge" style="background: ${badgeColor};">${escapeHtml(thread.status.toUpperCase())}</span>
+      <span class="badge" style="background: ${badgeColor};">${escapeHtml(displayStatus.toUpperCase())}</span>
     </div>
 
     <div class="meta-grid">
@@ -992,7 +993,6 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
       <div class="meta-item" style="grid-column:1/-1;">
         <div class="meta-label">Native Session Compaction / 原生会话压缩</div>
         <div class="meta-val">Bridge mode: off by default · ${escapeHtml(nativeStatus('developer', thread.targetAgent, thread.receiverSessionCaptured ? thread.receiverSessionId : undefined))}<br/>${escapeHtml(nativeStatus('reviewer', thread.initiatorAgent, thread.reviewerSessionCaptured ? thread.reviewerSessionId : undefined))}</div>
-        ${!historical && thread.status === 'paused' ? '<button class="secondary" style="margin-top:8px;" onclick="compactNativeSession()">Compress a captured task session…</button>' : ''}
       </div>
       ${thread.worktree ? renderWorktreeDetails(thread.worktree) : ''}
       ${
@@ -1060,8 +1060,8 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   </div>`
       : thread.status === 'queued' && thread.queuePhase === 'merge'
       ? `<div style="border: 1px solid #a855f7; border-radius: 8px; padding: 16px; margin-bottom: 20px;"><strong>Queued for local integration</strong><div>The approved commit will be merged and validated when the global integration lock is available.</div></div>`
-      : thread.status === 'queued'
-      ? `<div style="border: 1px solid #a855f7; border-radius: 8px; padding: 16px; margin-bottom: 20px;"><strong>Queued for development</strong><div>The task will start when its execution requirements are available.</div></div>`
+      : displayStatus === 'queued'
+      ? `<div style="border: 1px solid #a855f7; border-radius: 8px; padding: 16px; margin-bottom: 20px;"><strong>Queued for development</strong><div>${thread.status === 'running' ? '等待审阅进程退出后开始返修。' : 'The task will start when its execution requirements are available.'}</div></div>`
       : thread.status === 'merging'
       ? thread.worktree?.integration?.stashRecoveryPending
       ? `
@@ -1135,9 +1135,9 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   <div style="background: rgba(249, 115, 22, 0.15); border: 1px solid #f97316; border-radius: 8px; padding: 16px; margin-bottom: 20px; display: flex; align-items: center; gap: 14px;">
     <div style="font-size: 28px;">⏸️</div>
     <div>
-      <div style="font-weight: 700; font-size: 16px; color: #fb923c;">任务已暂停 · 第 ${thread.currentRound || 1} 轮已中断</div>
+      <div style="font-weight: 700; font-size: 16px; color: #fb923c;">${pausePending ? '已请求暂停 · 等待进程退出确认' : `任务已暂停 · 第 ${thread.currentRound || 1} 轮已中断`}</div>
       <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;"><strong>中断原因：</strong>${escapeHtml(thread.interruption?.reason || '未记录')}${thread.interruption?.by ? `（by ${escapeHtml(thread.interruption.by)}）` : ''}</div>
-      <div style="font-size: 12px; opacity: 0.75; margin-top: 4px;">Agent 进程已停止，当前轮次与原生会话已保留。点击下方“恢复执行”可从原轮次继续。</div>
+      <div style="font-size: 12px; opacity: 0.75; margin-top: 4px;">${pausePending ? '进程退出确认后可恢复执行。' : '当前轮次与原生会话已保留。点击下方“恢复执行”可从原轮次继续。'}</div>
     </div>
   </div>`
       : thread.status === 'running'
@@ -1173,12 +1173,12 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   }
 
   ${!historical && mergeFailed ? `<div class="action-bar">${retryFailed}<button onclick="deleteTask()">删除任务</button></div>` : ''}
-  ${renderStashRecoveryAction(thread, historical)}
+  ${thread.status === 'paused' ? '' : renderStashRecoveryAction(thread, historical)}
   <div class="action-bar" ${(historical || thread.status === 'failed' && thread.failure?.stage === 'merge') ? 'style="display:none"' : ''}>
     ${mergeFailed ? '' : retryFailed}
     ${thread.status === 'failed' && thread.failure?.stage === 'review' ? `<button class="notify-btn" onclick="wakeUpCaller()">🔁 重新检视下发者</button>` : ''}
-    ${(['running', 'queued', 'merging', 'wait_decision'].includes(thread.status) || !!thread.execution?.run || !!thread.execution?.next || !!thread.execution?.queue || (thread.status === 'reviewing' && thread.worktree?.mergePending && ['blocked', 'conflict', 'validation_failed'].includes(thread.worktree.integration?.phase || ''))) ? `<button style="background:#ea580c;color:white;" onclick="pauseTask()">⏸ 暂停任务 (Pause)</button>` : ''}
-    ${thread.status === 'paused' ? `<button class="resume-btn" onclick="resumeTask()">▶ 恢复执行 (Resume)</button>` : ''}
+    ${thread.status !== 'paused' && (['running', 'queued', 'merging', 'wait_decision'].includes(thread.status) || !!thread.execution?.run || !!thread.execution?.next || !!thread.execution?.queue || (thread.status === 'reviewing' && thread.worktree?.mergePending && ['blocked', 'conflict', 'validation_failed'].includes(thread.worktree.integration?.phase || ''))) ? `<button style="background:#ea580c;color:white;" onclick="pauseTask()">⏸ 暂停任务 (Pause)</button>` : ''}
+    ${thread.status === 'paused' ? `<button class="resume-btn" onclick="resumeTask()"${pausePending ? ' disabled' : ''}>▶ 恢复执行 (Resume)</button>` : ''}
     ${(thread.status === 'reviewing' || (thread.status === 'failed' && ['execution', 'review'].includes(thread.failure?.stage || ''))) ? `<button class="resume-btn" onclick="resumeTask()">▶ 下发返修要求 / 重新执行</button>` : ''}
     ${(thread.status === 'reviewing' || (thread.status === 'failed' && ['execution', 'review'].includes(thread.failure?.stage || ''))) ? `<button onclick="approveTask()">✓ 手动验收通过 (Approve Task)</button>` : ''}
     <button style="background:#7f1d1d;color:white;" onclick="deleteTask()">🗑 删除任务 (Delete)</button>
@@ -1189,7 +1189,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   <div class="live-logs-box" style="${(thread.status === 'failed' && thread.failure?.stage === 'merge') ? 'display:none;' : ''}margin-top: 16px; margin-bottom: 24px; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 16px;">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 12px; flex-wrap:wrap; gap:8px;">
       <div style="font-weight:600; font-size:14px; display:flex; align-items:center; gap:8px;">
-        ${thread.status === 'running' ? `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 6px #10b981;"></span>` : ''}
+        ${recentLogs.isRunning && displayStatus === 'running' ? `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 6px #10b981;"></span>` : ''}
         <span>最近 1,000 行实时日志 (Live Logs)</span>
         <span id="recentLogCount" style="font-size:12px;opacity:0.6;font-weight:normal;">(${recentLogs.returnedLines} / ${recentLogs.totalLines} 行${recentLogs.isRunning ? ' · 实时运行中' : ''})</span>
       </div>
@@ -1224,7 +1224,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
   ${!historical && thread.status === 'wait_decision' ? `<div class="rework-box"><h3>提交检视决定</h3><textarea id="mergeDecision" placeholder="输入您的决定"></textarea><button onclick="submitMergeDecision()">提交决定并唤醒 Reviewer</button></div>` : ''}
 
   ${
-    !historical && thread.status !== 'completed' && !(thread.status === 'failed' && thread.failure?.stage === 'merge') && thread.status !== 'wait_decision'
+    !historical && thread.status !== 'paused' && thread.status !== 'completed' && !(thread.status === 'failed' && thread.failure?.stage === 'merge') && thread.status !== 'wait_decision'
       ? `
   <div class="rework-box">
     <h3>Manual Rework Intervention</h3>
@@ -1257,10 +1257,6 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
 
     function pauseTask() {
       vscode.postMessage({ command: 'pauseTask' });
-    }
-
-    function compactNativeSession() {
-      vscode.postMessage({ command: 'compactNativeSession' });
     }
 
     function deleteTask() {
