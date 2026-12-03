@@ -59,7 +59,7 @@ import {
   verifyCapturedSubtreeOwnership,
   RunIdentity,
 } from './process-binding';
-import { assertCurrentReviewerRun, requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
+import { assertReviewerActionRun, ReviewerRunEvidence, requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
 import { classifyPhaseFailure, executionPhaseMismatch } from './domain/execution-rules';
 import { writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { CancellationRegistry } from './cancellation-registry';
@@ -2535,7 +2535,7 @@ export class ExecutionController {
       conflictFiles?: string[];
       logPath?: string;
     },
-    reviewerRunId?: string,
+    reviewerRunId?: ReviewerRunEvidence,
   ): Promise<TaskDecisionRecord> {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -2543,7 +2543,7 @@ export class ExecutionController {
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
 
     requireV2ExecutionEligibility(thread, 'request a decision for this task');
-    if (reviewerRunId) assertCurrentReviewerRun(thread, reviewerRunId);
+    if (reviewerRunId) assertReviewerActionRun(thread, reviewerRunId, 'decision');
 
     const decisionId = crypto.randomUUID();
     const phase: ExecutionPhase = thread.execution?.phase || 'develop';
@@ -2571,7 +2571,7 @@ export class ExecutionController {
 
     // CAS FIRST: Persist decision and wait_decision before stopping any process
     await this.transitionTask(threadId, (t) => {
-      if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
+      if (reviewerRunId) assertReviewerActionRun(t, reviewerRunId, 'decision');
       if (capturedV2) {
         if (t.cleanup || t.execution?.version !== 2 || t.execution.operationId !== capturedV2.operationId ||
             t.execution.generation !== capturedV2.generation || t.execution.phase !== capturedV2.phase ||

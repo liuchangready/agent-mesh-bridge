@@ -1,3 +1,5 @@
+﻿import { createRetargetCommand } from '../ui/retarget-command';
+import { TaskOperations } from '../bridge/application/task-operations';
 import { testWorkspace } from './workspace-fixture';
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import * as assert from 'node:assert';
@@ -146,6 +148,47 @@ describe('TaskRetargetService - switching a task executor', () => {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {}
     }
+  });
+
+  test('VS Code retarget command approves only the selected model and cancellation leaves the task untouched', async () => {
+    taskStore.upsertTask(makeThread());
+    let ordinaryApprovals = 0;
+    service.setModelApprovalHandler(async request => { ordinaryApprovals++; return { id: request.id, status: 'cancelled', at: new Date().toISOString() }; });
+    const operations = new TaskOperations({ store: taskStore, dispatcher: {} as any, control: {} as any, execution: {} as any,
+      rework: { retargetTask: (id: string, overrides: any, reason: string, by: string, handler: any) =>
+        service.retargetTask({ threadId: id, ...overrides, reason, by }, handler) } as any });
+    let choices = ['deepseek_harness', OTHER];
+    let calls = 0;
+    const errors: string[] = [];
+    const api: any = { ProgressLocation: { Notification: 1 }, window: {
+      showQuickPick: async (items: any[]) => { const choice = choices.shift(); if (!choice) return undefined; return items.find(item => item.agent === choice || item.model === choice || item.action === choice); },
+      withProgress: async (_: any, run: any) => run(), showInputBox: async () => undefined,
+      showErrorMessage: (message: string) => errors.push(message), showWarningMessage: () => {}, showInformationMessage: () => {},
+    } };
+    const command = createRetargetCommand({ vscode: api, taskStore, operations,
+      operationContext: { actor: { kind: 'user', by: 'user' }, admission: 'ready' },
+      modelCatalog: { get: async () => ({ models: [{ id: OTHER }] }) } as any,
+      labels: { antigravity: 'Antigravity', codex: 'Codex', claude_code: 'Claude', deepseek_harness: 'DSH' }, refresh: () => { calls++; } });
+    await command('thread_retarget_1');
+    const changed = taskStore.getTask('thread_retarget_1')!;
+    assert.equal(changed.targetModel, OTHER);
+    assert.equal(changed.receiverSessionId, 'session-old');
+    assert.equal(changed.retargets?.length, 1);
+    assert.equal(ordinaryApprovals, 0);
+    assert.equal(calls, 1);
+    assert.ok(fs.readFileSync(path.join(bridgeHome, 'model-approvals.log'), 'utf8').includes(OTHER));
+    choices = ['deepseek_harness'];
+    await command('thread_retarget_1');
+    assert.equal(taskStore.getTask('thread_retarget_1')!.retargets?.length, 1);
+    assert.equal(calls, 1);
+    assert.deepEqual(errors, []);
+    choices = ['deepseek_harness', 'default'];
+    await command('thread_retarget_1');
+    assert.equal(taskStore.getTask('thread_retarget_1')!.targetModel, CONFIGURED);
+    assert.equal(taskStore.getTask('thread_retarget_1')!.receiverSessionId, 'session-old');
+    assert.equal(ordinaryApprovals, 0);
+    await assert.rejects(service.retargetTask({ threadId: 'thread_retarget_1', model: 'another-model', modelRequestedByUser: true }), (error: any) => error.code === 'MODEL_APPROVAL_DENIED');
+    assert.equal(ordinaryApprovals, 1);
   });
 
   test('switching the agent drops the native session and keeps the task', async () => {
