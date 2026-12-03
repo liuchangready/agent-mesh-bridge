@@ -13,7 +13,7 @@ import {
 } from './windows-job';
 
 /** Durable, JSON-safe reference to one serialized launch. ChildProcess handles never enter this shape. */
-export type ProcessScopeRef = WindowsJobBinding & { backend: 'windows-job' };
+export type ProcessScopeRef = WindowsJobBinding & { backend: 'windows-job'; purpose?: 'plan_pm' };
 
 export interface ProcessScopeBackend {
   reserve(directory: string, identity: WindowsJobScopeIdentity): ProcessScopeRef;
