@@ -1,3 +1,7 @@
+import { createRetargetCommand } from './ui/retarget-command';
+import { TaskOperations, TaskOperationContext } from './bridge/application/task-operations';
+import { TaskQueryService } from './bridge/application/task-query';
+import { AsyncDispatcher } from './bridge/async-dispatcher';
 import { getTaskExecutionPath } from './bridge/types';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -22,9 +26,8 @@ import { TaskTreeProvider, TaskTreeItem } from './ui/task-tree-provider';
 import { AgentNodesProvider, AgentNodeItem } from './ui/agent-nodes-provider';
 import { TaskDetailPanel } from './ui/detail-panel';
 import { ModelApprovalService } from './ui/model-approval-service';
-import { TaskRetargetService } from './bridge/task-retarget';
 import { AgentId, isValidSessionId, isMergePending, isMergeReview } from './bridge/types';
-import { isTaskLogRunning, readRecentTaskLogs } from './bridge/round-log';
+import { isTaskLogRunning } from './bridge/round-log';
 import { taskDisplayStatus } from './ui/task-status-formatter';
 import { TaskControlService } from './bridge/task-control';
 import { TaskArchiveService } from './bridge/task-archive';
@@ -439,6 +442,12 @@ export function activate(context: vscode.ExtensionContext) {
   );
   context.subscriptions.push({ dispose: () => executionController.dispose() });
   const taskControl = new TaskControlService(taskStore, runner);
+  const queries = new TaskQueryService(taskStore);
+  const operations = new TaskOperations({ store: taskStore,
+    dispatcher: new AsyncDispatcher(taskStore, resolver, { admitted: runtimeAdmission.ready }),
+    rework: reworkController, control: taskControl, execution: executionController });
+  const operationContext: TaskOperationContext = { actor: { kind: 'user', by: 'user' },
+    admission: runtimeAdmission.ready ? 'ready' : 'blocked' };
   const configSync = new ConfigSyncService(undefined, dshProvider);
   configSync.setAgentMcpEnv(agentMcpEnvFor(dshProvider));
   if (runtimeAdmission.ready) {
@@ -765,7 +774,7 @@ export function activate(context: vscode.ExtensionContext) {
         const thread = taskStore.getTask(threadId);
         const title = thread ? thread.title : threadId;
 
-        const logInfo = readRecentTaskLogs(taskStore, threadId);
+        const logInfo = queries.recentLogs(threadId);
 
         const channel = vscode.window.createOutputChannel(
           `Agent Bridge: ${title.slice(0, 20)} Logs`,
@@ -817,7 +826,7 @@ export function activate(context: vscode.ExtensionContext) {
         let threadId = typeof itemOrThreadId === 'string' ? itemOrThreadId : itemOrThreadId?.thread?.threadId;
         if (!threadId) {
           taskStore.loadFromDisk();
-          const tasks = taskStore.listTasks().filter((task) => task.status === 'paused' && !task.archivedAt);
+          const tasks = queries.listTasks().filter((task) => task.status === 'paused' && !task.archivedAt);
           const picked = await vscode.window.showQuickPick(tasks.map((task) => ({
             label: task.title,
             description: task.threadId,
@@ -879,7 +888,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (reason === undefined) return;
 
         try {
-          const result = await taskControl.pauseTask(threadId, reason, 'user');
+          const result = await operations.pause(operationContext, threadId, reason);
           vscode.window.showInformationMessage(result.message);
           taskStore.loadFromDisk();
           activeTreeProvider.refresh();
@@ -910,7 +919,7 @@ export function activate(context: vscode.ExtensionContext) {
           const input = await vscode.window.showInputBox({ prompt: 'Enter Thread ID to approve:' });
           if (!input) return;
           try {
-            await reworkController.approveTask({ threadId: input });
+            await operations.approve(operationContext, { threadId: input });
             vscode.window.showInformationMessage(`Task ${input} approved.`);
           } catch (e: any) {
             vscode.window.showErrorMessage(e.message);
@@ -919,7 +928,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         try {
-          await reworkController.approveTask({ threadId });
+          await operations.approve(operationContext, { threadId });
           vscode.window.showInformationMessage(`Task ${threadId} approved.`);
         } catch (e: any) {
           vscode.window.showErrorMessage(e.message);
@@ -944,7 +953,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (!feedback) return;
 
         try {
-          await reworkController.requestRework({ threadId, feedback });
+          await operations.rework(operationContext, { threadId, feedback });
           vscode.window.showInformationMessage(`Rework requested for ${threadId} in same session.`);
         } catch (e: any) {
           vscode.window.showErrorMessage(e.message);
@@ -952,145 +961,11 @@ export function activate(context: vscode.ExtensionContext) {
       },
     ),
 
-    vscode.commands.registerCommand(
-      'agent-mesh-bridge.retargetTask',
-      async (itemOrThreadId?: TaskTreeItem | string) => {
-        let threadId =
-          typeof itemOrThreadId === 'string' ? itemOrThreadId : itemOrThreadId?.thread?.threadId;
-
-        if (!threadId) {
-          const input = await vscode.window.showInputBox({
-            prompt: '输入要切换执行者的 Thread ID:',
-          });
-          if (!input) return;
-          threadId = input.trim();
-        }
-
-        taskStore.loadFromDisk();
-        const thread = taskStore.getTask(threadId);
-        if (!thread) {
-          vscode.window.showErrorMessage(`未找到任务: ${threadId}`);
-          return;
-        }
-
-        // 1) Which agent should run it from now on.
-        const agentItems = (['antigravity', 'codex', 'claude_code', 'deepseek_harness'] as AgentId[]).map(
-          (agent) => ({
-            label: `${AGENT_LABELS[agent]}${agent === thread.targetAgent ? '（当前）' : ''}`,
-            description: agent,
-            agent,
-          }),
-        );
-        const agentPick = await vscode.window.showQuickPick(agentItems, {
-          placeHolder: `当前执行者：${AGENT_LABELS[thread.targetAgent]} · 选择新的接收 Agent`,
-          matchOnDescription: true,
-        });
-        if (!agentPick) return;
-        const targetAgent = agentPick.agent;
-        const agentChanged = targetAgent !== thread.targetAgent;
-
-        // 2) Which model of that agent (its configured default shown first).
-        let catalog;
-        try {
-          catalog = await vscode.window.withProgress(
-            {
-              location: vscode.ProgressLocation.Notification,
-              title: `Agent Bridge: 正在探测 ${AGENT_LABELS[targetAgent]} 可用模型...`,
-            },
-            () => modelCatalog.get(targetAgent, true),
-          );
-        } catch {
-          catalog = { models: [] as { id: string; hint?: string }[] };
-        }
-        const defaultModel = resolveConfiguredModel(targetAgent);
-
-        const modelItems: Array<{
-          label: string;
-          description?: string;
-          action: 'keep' | 'default' | 'model' | 'manual';
-          model?: string;
-        }> = [];
-        if (!agentChanged && thread.targetModel) {
-          modelItems.push({
-            label: `保持当前模型 ${thread.targetModel}`,
-            description: 'keep',
-            action: 'keep',
-          });
-        }
-        if (defaultModel) {
-          modelItems.push({
-            label: `${defaultModel}`,
-            description: '该 Agent 的配置默认',
-            action: 'default',
-            model: defaultModel,
-          });
-        }
-        for (const option of catalog.models) {
-          if (option.id === defaultModel) continue;
-          modelItems.push({ label: option.id, description: option.hint, action: 'model', model: option.id });
-        }
-        modelItems.push({ label: '$(edit) 手动输入模型 ID...', action: 'manual' });
-
-        const modelPick = await vscode.window.showQuickPick(modelItems, {
-          placeHolder: `为 ${AGENT_LABELS[targetAgent]} 选择模型（当前任务：${
-            thread.targetModel || 'Agent 默认'
-          }）`,
-          matchOnDescription: true,
-        });
-        if (!modelPick) return;
-
-        let model: string | undefined;
-        if (modelPick.action === 'keep') {
-          model = undefined;
-        } else if (modelPick.action === 'manual') {
-          const input = await vscode.window.showInputBox({
-            prompt: `输入 ${AGENT_LABELS[targetAgent]} 要使用的模型 ID`,
-            value: thread.targetModel || '',
-            placeHolder: '例如 gpt-6.1-sol / sonnet / deepseek/deepseek-v4.1-flash',
-          });
-          if (input === undefined) return;
-          model = normalizeModelId(input);
-          if (!model) {
-            vscode.window.showWarningMessage('模型 ID 不能为空。');
-            return;
-          }
-        } else if (modelPick.action === 'default') {
-          // Explicitly asking for the configured default: no model pin.
-          model = undefined;
-        } else {
-          model = modelPick.model;
-        }
-
-        // The user is picking here, so this click IS the model-switch consent:
-        // answer the approval gate inline instead of asking again.
-        const retargetService = new TaskRetargetService(taskStore, true, runtimeAdmission.ready);
-        retargetService.setModelApprovalHandler(async (request) => ({
-          id: request.id,
-          status: 'approved',
-          at: new Date().toISOString(),
-          by: 'user',
-          note: 'Confirmed from the VS Code task action',
-        }));
-
-        try {
-          const result = await retargetService.retargetTask({
-            threadId,
-            targetAgent,
-            model,
-            modelRequestedByUser: true,
-            reason: 'Switched from the VS Code executor picker',
-            by: 'user',
-          });
-          vscode.window.showInformationMessage(result.message);
-          activeTreeProvider.refresh();
-          recentTreeProvider.refresh();
-          statusBar.update();
-          TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`切换执行者失败: ${e.message}`);
-        }
-      },
-    ),
+    vscode.commands.registerCommand('agent-mesh-bridge.retargetTask', createRetargetCommand({
+      vscode, taskStore, operations, operationContext, modelCatalog, labels: AGENT_LABELS,
+      refresh: threadId => { activeTreeProvider.refresh(); recentTreeProvider.refresh(); statusBar.update();
+        TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId); },
+    })),
 
     vscode.commands.registerCommand(
       'agent-mesh-bridge.resumeTask',
@@ -1121,9 +996,11 @@ export function activate(context: vscode.ExtensionContext) {
             const needsMergeReview = thread.execution?.version === 2 &&
               isMergeReview({ ...thread, status: 'reviewing' }) &&
               [...thread.rounds].reverse().find(round => round.type !== 'approval')?.status !== 'paused';
-            const round = needsMergeReview
-              ? (await reworkController.resumePausedTask(threadId)).round
-              : (await executionController.resumeOperation(threadId)).execution?.round ?? thread.currentRound;
+            const resumed = await operations.resume(operationContext, threadId);
+            const roundNumber = resumed.execution?.round;
+            const resumedRound = resumed.rounds.find(entry => entry.round === roundNumber && entry.type !== 'approval');
+            if (needsMergeReview && !resumedRound) throw new Error(`Resume was accepted but round ${roundNumber ?? 'unknown'} is missing.`);
+            const round = needsMergeReview ? resumedRound!.round : roundNumber ?? thread.currentRound;
             vscode.window.showInformationMessage(
               `已请求恢复任务 ${threadId} 第 ${round} 轮。`,
             );
@@ -1175,7 +1052,7 @@ export function activate(context: vscode.ExtensionContext) {
 
           if (choice.action === 'retry') {
             try {
-              await reworkController.retryTask(threadId);
+              await operations.retry(operationContext, threadId);
             } catch (e: any) {
               vscode.window.showErrorMessage(`重试失败轮次失败: ${e.message}`);
               return;
@@ -1201,7 +1078,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (!feedback) return;
 
         try {
-          await reworkController.requestRework({ threadId, feedback: feedback.trim() });
+          await operations.rework(operationContext, { threadId, feedback: feedback.trim() });
           vscode.window.showInformationMessage(
             `已成功恢复任务 ${threadId}，并在原生会话中继续执行。`,
           );
@@ -1231,7 +1108,7 @@ export function activate(context: vscode.ExtensionContext) {
           if (task?.status !== 'failed') {
             throw new Error(task ? `任务 ${threadId} 当前状态为 ${task.status}。` : `未找到任务 ${threadId}。`);
           }
-          await reworkController.retryTask(threadId);
+          await operations.retry(operationContext, threadId);
           vscode.window.showInformationMessage(`已提交任务 ${threadId} 的重试请求。`);
           TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
         } catch (e: any) {

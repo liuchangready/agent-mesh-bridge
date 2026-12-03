@@ -1,11 +1,12 @@
+import type { ModelApprovalHandler } from '../model-approval';
 import { AsyncDispatcher } from '../async-dispatcher';
 import { ReworkController } from '../rework-controller';
 import { TaskControlService } from '../task-control';
 import { ExecutionController } from '../execution-controller';
 import { TaskStore } from '../task-store';
 import { assertCanExecute } from '../agent-capabilities';
-import { assertCurrentReviewerRun, requireV2ExecutionEligibility } from '../execution-gate';
-import { assertDedicatedTask, ApproveTaskParams, DispatchTaskParams, ExecutorOverride, RequestReworkParams } from '../types';
+import { assertCurrentReviewerRun, requireV2ExecutionEligibility, ReviewerRunEvidence } from '../execution-gate';
+import { assertDedicatedTask, ApproveTaskParams, DispatchTaskParams, ExecutorOverride, RequestReworkParams, PlanRef } from '../types';
 
 /** Built by the trusted host from verified process/session identity, never from tool arguments.
  * A receiver with an unknown thread must use threadId: undefined. */
@@ -32,13 +33,13 @@ type BlockInput = Parameters<ReworkController['blockReview']>[0];
 export class TaskOperations {
   constructor(private readonly services: {
     store: TaskStore;
-    dispatcher: Pick<AsyncDispatcher, 'dispatchTask'>;
+    dispatcher: Pick<AsyncDispatcher, 'dispatchTask'> & Partial<Pick<AsyncDispatcher, 'dispatchPlanTask' | 'reconcilePlanDispatch'>>;
     rework: Pick<ReworkController, 'requestRework' | 'blockReview' | 'approveTask' | 'requestMergeDecision' | 'submitMergeDecision' | 'submitMergeResolution' | 'retryMerge' | 'resumeTask' | 'retryTask' | 'retargetTask'>;
     control: Pick<TaskControlService, 'pauseTask'>;
     execution: Pick<ExecutionController, 'requestTaskDecision' | 'submitTaskDecision'>;
   }) {}
 
-  private admit(ctx: TaskOperationContext, threadId: string | undefined, action: 'dispatch' | 'control' | 'review' | 'decision-request', override = false): string | undefined {
+  private admit(ctx: TaskOperationContext, threadId: string | undefined, action: 'dispatch' | 'control' | 'review' | 'decision-request', override = false): ReviewerRunEvidence | undefined {
     const actor = ctx.actor;
     if (actor.kind === 'receiver') {
       if (action === 'dispatch' || (action !== 'decision-request' && (!actor.threadId || actor.threadId === threadId))) {
@@ -48,7 +49,7 @@ export class TaskOperations {
         throw new Error('A task receiver can request a decision only for its own task.');
       }
     }
-    let reviewerRunId: string | undefined;
+    let reviewerRunId: ReviewerRunEvidence | undefined;
     if (action === 'review' || (action === 'decision-request' && actor.kind !== 'receiver')) {
       const reviewer = actor.kind === 'reviewer' ? actor : actor.kind === 'receiver' ? actor.reviewer : undefined;
       if (reviewer) {
@@ -60,17 +61,15 @@ export class TaskOperations {
             !run || run.id !== reviewer.runId || run.role !== 'reviewer' || !['starting', 'active'].includes(run.state) || run.unconfirmed) {
           throw new Error('The current reviewer run and fixed reviewer session do not match.');
         }
-        if (ctx.admission === 'settle-review' && actor.kind !== 'receiver') {
-          assertCurrentReviewerRun(thread, reviewer.runId);
-          reviewerRunId = reviewer.runId;
-        }
+        if (ctx.admission === 'settle-review') assertCurrentReviewerRun(thread, reviewer.runId);
+        reviewerRunId = { id: reviewer.runId, sessionId: reviewer.sessionId, ...(ctx.admission === 'settle-review' ? { strict: true as const } : {}) };
       } else if (actor.kind !== 'user' || action === 'decision-request') {
         throw new Error(action === 'decision-request'
           ? 'A decision request requires the dedicated reviewer or the task receiver.'
           : 'A review action requires the dedicated reviewer or an authenticated user.');
       }
     }
-    if (ctx.admission !== 'ready' && !(ctx.admission === 'settle-review' && reviewerRunId && !override)) {
+    if (ctx.admission !== 'ready' && !(ctx.admission === 'settle-review' && actor.kind !== 'receiver' && reviewerRunId && !override)) {
       throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     }
     return reviewerRunId;
@@ -79,6 +78,16 @@ export class TaskOperations {
   dispatch(ctx: TaskOperationContext, params: DispatchTaskParams) {
     this.admit(ctx, undefined, 'dispatch');
     return this.services.dispatcher.dispatchTask(params);
+  }
+  /** For resident host plan orchestration only; never map MCP arguments here. */
+  dispatchPlan(ctx: TaskOperationContext, params: DispatchTaskParams, ref: PlanRef) {
+    this.admit(ctx, undefined, 'dispatch');
+    if (!this.services.dispatcher.dispatchPlanTask) throw new Error('Plan dispatch is unavailable');
+    return this.services.dispatcher.dispatchPlanTask(params, ref);
+  }
+  reconcilePlanDispatch(ref: PlanRef) {
+    if (!this.services.dispatcher.reconcilePlanDispatch) throw new Error('Plan dispatch reconciliation is unavailable');
+    return this.services.dispatcher.reconcilePlanDispatch(ref);
   }
   rework(ctx: TaskOperationContext, params: RequestReworkParams) {
     const run = this.admit(ctx, params.threadId, 'review', !!(params.targetAgent || params.model));
@@ -131,8 +140,9 @@ export class TaskOperations {
     this.admit(ctx, threadId, 'control');
     return this.services.rework.retryMerge(threadId);
   }
-  retarget(ctx: TaskOperationContext, threadId: string, overrides: ExecutorOverride, reason: string) {
+  retarget(ctx: TaskOperationContext, threadId: string, overrides: ExecutorOverride, reason: string, approvalHandler?: ModelApprovalHandler) {
     this.admit(ctx, threadId, 'control');
-    return this.services.rework.retargetTask(threadId, overrides, reason, ctx.actor.by);
+    if (approvalHandler && ctx.actor.kind !== 'user') throw new Error('Only an authenticated user may supply a model approval.');
+    return this.services.rework.retargetTask(threadId, overrides, reason, ctx.actor.by, approvalHandler);
   }
 }

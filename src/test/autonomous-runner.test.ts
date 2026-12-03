@@ -52,6 +52,38 @@ test('plan auxiliary scrubs inherited and overridden task and reviewer identitie
   }
 });
 
+test('plan auxiliary redacts a secret split across output chunks', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-secret-'));
+  try {
+    const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    const logPath = path.join(dir, 'turn.log');
+    await runner.executeAuxiliary({ ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'secret', agent: 'codex',
+      prompt: '', cwd: dir, logPath, receiverSessionId: '', isRework: false, onChildPid: () => {}, redactStrings: ['secret-token'],
+      customCommand: { command: process.execPath, args: ['-e', "process.stdout.write('secret-'); setTimeout(() => process.stdout.write('token\\n'), 100)"] } });
+    const log = fs.readFileSync(logPath, 'utf8');
+    assert.ok(log.includes('[redacted]')); assert.ok(!log.includes('secret-token')); assert.ok(!log.includes('secret-'));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('plan auxiliary redacts self-overlapping tokens in one chunk, across chunks and at EOF', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-overlap-'));
+  try {
+    const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    for (const [name, script] of [
+      ['one', "process.stdout.write('a12a');setTimeout(()=>process.stdout.write('\\n'),100)"],
+      ['split', "process.stdout.write('a1');setTimeout(()=>process.stdout.write('2a'),100)"],
+      ['eof', "process.stdout.write('a12a')"],
+    ]) {
+      const logPath = path.join(dir, `${name}.log`);
+      await runner.executeAuxiliary({ ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: name, agent: 'codex', prompt: '', cwd: dir,
+        logPath, receiverSessionId: '', isRework: false, onChildPid: () => {}, redactStrings: ['a12a'],
+        customCommand: { command: process.execPath, args: ['-e', script] } });
+      const log = fs.readFileSync(logPath, 'utf8').replace(/\[(stdout|stderr)\] /g, '');
+      assert.ok(log.includes('[redacted]'), `${name}: ${log}`); assert.ok(!log.includes('a12a'), `${name}: ${log}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('plan auxiliary execution keeps its own identity, log and captured session', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-auxiliary-'));
   const store = new TaskStore(path.join(dir, 'ledger'));

@@ -21,6 +21,8 @@ import {
 import { AgentDetector } from './agent-detector';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
 import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
+import { PosixPmScope, posixNotStarted, spawnPosixPm } from './planning/posix-pm-scope';
+import { claimPmLauncher } from './planning/pm-launch-fence';
 import { bindSpawnedChildIdentity, getProcessBirthId, killProcessTree } from './platform';
 import { normalizeModelId, resolveConfiguredModel } from './model-catalog';
 import { accumulateTokenUsage, collectTokenUsage } from './token-usage-collector';
@@ -311,6 +313,9 @@ export interface RunOptions {
   };
   /** Durable v2 scope reservation; called before creating its blocked launcher. */
   onProcessScopeReserved?: (scope: ProcessScopeRef) => Promise<void>;
+  /** Already persisted plan-owned launch scope, independent of task execution. */
+  auxiliaryScope?: ProcessScopeRef | PosixPmScope;
+  auxiliarySpawnAttempted?: () => void;
   /**
    * How to treat an output gap that exceeds the threshold while the process
    * still exited 0 with a real final answer. Default `warn`: keep the round
@@ -434,6 +439,9 @@ export interface AuxiliaryRunOptions {
   silenceTimeoutMs?: number;
   streamGapPolicy?: StreamGapPolicy;
   extraEnv?: NodeJS.ProcessEnv;
+  /** Secrets removed from the persistent log, including across chunks. */
+  redactStrings?: string[];
+  processScope?: ProcessScopeRef | PosixPmScope;
   onChildPid: NonNullable<RunOptions['onChildPid']>;
   onNativeSessionId?: RunOptions['onNativeSessionId'];
   preSpawnGuard?: RunOptions['preSpawnGuard'];
@@ -696,15 +704,29 @@ export class AutonomousRunner extends CliAdapter {
         typeof options.onChildPid !== 'function') {
       throw new Error('Auxiliary execution requires a plan owner, absolute cwd and log path, and a child identity callback.');
     }
-    assertCanExecute(options.agent, 'run as a plan assistant', 'initiator');
     // Exclusive creation prevents two turns from accidentally sharing a log.
-    const fd = fs.openSync(options.logPath, 'wx');
+    let spawnAttempted = false;
+    let fd: number | undefined;
     let logError: string | undefined;
-    const write = (stream: string, chunk: string) => {
-      try { fs.writeSync(fd, `[${stream}] ${chunk}`); }
+    const secrets = (options.redactStrings || []).filter(Boolean);
+    const pending: Record<string, string> = {};
+    const write = (stream: string, chunk: string, flush = false) => {
+      const input = (pending[stream] || '') + chunk;
+      let output = ''; let at = 0;
+      while (at < input.length) {
+        const match = secrets.find(secret => input.startsWith(secret, at));
+        if (match) { output += '[redacted]'; at += match.length; continue; }
+        const suffix = input.slice(at);
+        if (!flush && secrets.some(secret => secret.startsWith(suffix))) break;
+        output += input[at++];
+      }
+      pending[stream] = input.slice(at);
+      try { if (output && fd !== undefined) fs.writeSync(fd, `[${stream}] ${output}`); }
       catch (error: any) { logError ||= String(error?.message || error); }
     };
     try {
+      assertCanExecute(options.agent, 'run as a plan assistant', 'initiator');
+      fd = fs.openSync(options.logPath, 'wx');
       const result = await this.executeOnce({
         agent: options.agent, prompt: options.prompt, cwd: options.cwd,
         isRework: options.isRework, receiverSessionId: options.receiverSessionId,
@@ -714,13 +736,20 @@ export class AutonomousRunner extends CliAdapter {
         preSpawnGuard: options.preSpawnGuard, onChildPid: options.onChildPid,
         onNativeSessionId: options.onNativeSessionId,
         extraEnv: options.extraEnv,
+        auxiliaryScope: options.processScope,
+        auxiliarySpawnAttempted: () => { spawnAttempted = true; },
         onStdoutChunk: chunk => write('stdout', chunk),
         onStderrChunk: chunk => write('stderr', chunk),
       }, 'plan_pm');
+      write('stdout', '', true); write('stderr', '', true);
       if (logError) throw new Error(`Auxiliary log write failed: ${logError}`);
       return { ownerKind: options.ownerKind, ownerId: options.ownerId, executionId: options.executionId, logPath: options.logPath, result };
     } finally {
-      fs.closeSync(fd);
+      if (options.processScope && !spawnAttempted) {
+        if (options.processScope.backend === 'windows-job') windowsJobProcessScope.recordNotStarted(options.processScope, true);
+        else posixNotStarted(options.processScope);
+      }
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
 
@@ -1347,7 +1376,20 @@ export class AutonomousRunner extends CliAdapter {
         const spawnOptions: child_process.SpawnOptions = {
           cwd, env, shell: useShell, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
         };
-        if (process.platform === 'win32' && options.executionIdentity) {
+        if (options.auxiliaryScope && ((process.platform === 'win32') !== (options.auxiliaryScope.backend === 'windows-job'))) {
+          throw new Error('PM process scope backend does not match the host platform');
+        }
+        if (process.platform !== 'win32' && options.auxiliaryScope?.backend === 'posix-process-group') {
+          options.auxiliarySpawnAttempted?.();
+          child = spawnPosixPm(options.auxiliaryScope, command, args, spawnOptions);
+        } else if (process.platform === 'win32' && options.auxiliaryScope?.backend === 'windows-job') {
+          reservedScope = options.auxiliaryScope;
+          claimPmLauncher(reservedScope);
+          options.auxiliarySpawnAttempted?.();
+          child = windowsJobProcessScope.spawnBlocked(reservedScope, command, args, spawnOptions,
+            path.dirname(reservedScope.prefix), getProcessBirthId(process.pid) ?? '');
+          helperSpawnAttempted = true;
+        } else if (process.platform === 'win32' && options.executionIdentity) {
           if (!options.artifactDir || !taskThreadId || !options.onProcessScopeReserved) {
             throw new Error('Windows v2 launch requires a durable task process-scope reservation callback.');
           }

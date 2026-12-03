@@ -1,0 +1,350 @@
+﻿import { test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { PlanPmService, PlanRecord, PlanStore } from '../bridge/planning';
+import { AutonomousRunner, AuxiliaryRunOptions, AuxiliaryRunResult } from '../bridge/autonomous-runner';
+import { AgentDetector } from '../bridge/agent-detector';
+import { inspectWindowsProcessScopeEvidence } from '../bridge/windows-job';
+import { spawn } from 'child_process';
+import { getProcessBirthId } from '../bridge/platform';
+import { reservePosixPmScope, spawnPosixPm } from '../bridge/planning/posix-pm-scope';
+import { windowsJobProcessScope } from '../bridge/process-scope';
+
+const id = 'plan_20261203_120000_abcdef01';
+function record(): PlanRecord {
+  return { schema: 'mesh-plan/v1', planId: id, revision: 0, title: 'test', workspaceId: 'workspace', deliveryTarget: 'refs/heads/master', source: { path: 'source', sha256: 'hash', importedAt: 'now', id: 'x' }, status: 'running', policy: { maxActiveTasks: 1, maxRetriesPerNode: 0, countWaitingAsActive: true }, pm: { agent: 'codex', sessionCaptured: false, consecutiveFailures: 0 }, nodes: [], eventCursor: 0, nextEventSeq: 3, createdAt: 'now', updatedAt: 'now' };
+}
+const success = (o: AuxiliaryRunOptions) => ({ ownerKind: 'plan_pm', ownerId: id, executionId: o.executionId, logPath: o.logPath, result: { assessment: { success: true } } } as AuxiliaryRunResult);
+
+test('PM turns coalesce wakeups, rotate credentials and resume the captured session', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-service-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    const calls: AuxiliaryRunOptions[] = []; let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; }); const ready = new Promise<void>(r => { started = r; });
+    let service!: PlanPmService;
+    service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => true,
+      executeAuxiliary: async o => { calls.push(o); await o.onChildPid(123, undefined, 'birth'); o.onNativeSessionId!('session-123'); const token = o.prompt.match(/turnToken: (\w+)/)![1]; await service.ack(id, token, 'done'); if (calls.length === 1) { started(); await gate; } return success(o); } });
+    const first = service.wake(id, { kind: 'event', prompt: 'one', eventThrough: 1 }); await ready;
+    const token = store.get(id)!.pm.turn!.token;
+    const second = service.wake(id, { kind: 'event', prompt: 'two', eventThrough: 2 });
+    const duplicate = service.wake(id, { kind: 'event', prompt: 'two', eventThrough: 2 });
+    release(); await Promise.all([first, second, duplicate]);
+    assert.equal(calls.length, 2); assert.equal(calls[1].isRework, true); assert.equal(calls[1].receiverSessionId, 'session-123');
+    assert.equal(store.get(id)!.eventCursor, 2); assert.equal(store.get(id)!.pm.turn, undefined);
+    await assert.rejects(service.ack(id, token, 'late'), /Invalid or expired/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PM serializes queued chats in order before the coalesced event', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    let release!: () => void; let started!: () => void; const ready = new Promise<void>(r => { started = r; }); const gate = new Promise<void>(r => { release = r; });
+    const calls: string[] = []; let inflight = 0; let maximum = 0; let service!: PlanPmService;
+    service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'plan'), confirmExit: async () => true,
+      executeAuxiliary: async o => { inflight++; maximum = Math.max(maximum, inflight); const label = o.prompt.split('\n')[0]; calls.push(label); await o.onChildPid(123, undefined, 'birth'); o.onNativeSessionId!('session-123');
+        if (label.startsWith('event')) await service.ack(id, o.prompt.match(/turnToken: (\w+)/)![1], 'ok');
+        if (label === 'event one') { started(); await gate; } inflight--; return success(o); } });
+    const first = service.wake(id, { kind: 'event', prompt: 'event one', eventThrough: 1 }); await ready;
+    const chatOne = service.wake(id, { kind: 'chat', prompt: 'chat one', eventThrough: 0 });
+    const event = service.wake(id, { kind: 'event', prompt: 'event two', eventThrough: 2 });
+    const chatTwo = service.wake(id, { kind: 'chat', prompt: 'chat two', eventThrough: 0 });
+    let chatDone = false; void chatOne.then(() => { chatDone = true; }); await Promise.resolve(); assert.equal(chatDone, false);
+    release(); await Promise.all([first, chatOne, chatTwo, event]);
+    assert.deepEqual(calls, ['event one', 'chat one', 'chat two', 'event two']); assert.equal(maximum, 1); assert.equal(store.get(id)!.eventCursor, 2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('queued chat is rejected rather than silently lost when a turn enters backoff', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-backoff-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const plan = record(); plan.pm.sessionId = 'session-123'; plan.pm.sessionCaptured = true; await store.create(plan);
+    let release!: () => void; let started!: () => void; const gate = new Promise<void>(r => { release = r; }); const ready = new Promise<void>(r => { started = r; });
+    const service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'plan'), confirmExit: async () => true,
+      executeAuxiliary: async o => { await o.onChildPid(123, undefined, 'birth'); started(); await gate; return success(o); } });
+    const first = service.wake(id, { kind: 'event', prompt: 'event', eventThrough: 1 }); await ready;
+    const chat = service.wake(id, { kind: 'chat', prompt: 'keep me', eventThrough: 1 });
+    const rejected = assert.rejects(chat, /backoff/); release(); await first; await rejected;
+    assert.equal(store.get(id)!.eventCursor, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('failed chat execution rejects its own caller', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-failure-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const plan = record(); plan.pm.sessionId = 'session-123'; plan.pm.sessionCaptured = true; await store.create(plan);
+    const service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'plan'), confirmExit: async () => true,
+      executeAuxiliary: async o => { await o.onChildPid(123, undefined, 'birth'); const result = success(o); result.result.assessment!.success = false; return result; } });
+    await assert.rejects(service.wake(id, { kind: 'chat', prompt: 'question', eventThrough: 0 }), /chat turn failed/);
+    assert.equal(store.get(id)!.pm.lastTurn!.result, 'failed');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('restart revokes token, waits for exit proof and keeps the session for retry', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-recover-')); let now = 1000000;
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const p = record();
+    p.pm.sessionId = 'session-123'; p.pm.sessionCaptured = true; p.pm.nextTurn = 1;
+    p.pm.turn = { id: 'old', n: 1, kind: 'event', token: 'old-token', tokenValid: true, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + 10000).toISOString(), eventThrough: 1, pid: 44, birthId: 'birth' };
+    await store.create(p); let exited = false; const calls: AuxiliaryRunOptions[] = [];
+    let service!: PlanPmService;
+    service = new PlanPmService({ store, now: () => now, planDirectory: () => path.join(dir, 'plan'), confirmExit: async () => exited,
+      executeAuxiliary: async o => { calls.push(o); await o.onChildPid(45, undefined, 'new'); const token = o.prompt.match(/turnToken: (\w+)/)![1]; await service.ack(id, token, 'ok'); return success(o); } });
+    assert.equal(await service.recover(id), false); await assert.rejects(service.ack(id, 'old-token', 'late'), /Invalid or expired/);
+    await assert.rejects(service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 }), /not been settled/);
+    exited = true; assert.equal(await service.recover(id), true); assert.equal(store.get(id)!.eventCursor, 0);
+    await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 }); assert.equal(calls.length, 0);
+    now += 30001; await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    assert.equal(calls[0].isRework, true); assert.equal(calls[0].receiverSessionId, 'session-123'); assert.equal(store.get(id)!.eventCursor, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unacknowledged events do not advance and repeated failures enter needs_attention', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-backoff-')); let now = 1000000;
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const plan = record();
+    plan.pm.sessionId = 'session-123'; plan.pm.sessionCaptured = true; await store.create(plan);
+    const service = new PlanPmService({ store, now: () => now, failureThreshold: 2, planDirectory: () => path.join(dir, 'plan'), confirmExit: async () => true,
+      executeAuxiliary: async o => { await o.onChildPid(123, undefined, 'birth'); return success(o); } });
+    await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    assert.equal(store.get(id)!.pm.lastTurn!.result, 'no_action'); assert.equal(store.get(id)!.eventCursor, 0);
+    now += 30001; await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    assert.equal(store.get(id)!.status, 'needs_attention'); assert.equal(store.get(id)!.eventCursor, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('due retries rebuild durable event input and stop at the failure threshold', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-due-')); let now = 1000000; let calls = 0;
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const plan = record(); plan.pm.sessionId = 'session-123'; plan.pm.sessionCaptured = true; await store.create(plan);
+    const deps = { store, now: () => now, failureThreshold: 2, planDirectory: () => path.join(dir, 'plan'), confirmExit: async () => true,
+      executeAuxiliary: async (o: AuxiliaryRunOptions) => { calls++; await o.onChildPid(123, undefined, 'birth'); return success(o); } };
+    const service = new PlanPmService(deps); await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    const restarted = new PlanPmService(deps); assert.equal(restarted.nextRetryAt(), now + 30000);
+    await Promise.all([restarted.wake(id, { kind: 'event', prompt: 'duplicate', eventThrough: 1 }), restarted.wake(id, { kind: 'event', prompt: 'new event', eventThrough: 2 })]);
+    await restarted.runDueRetries(async () => ({ kind: 'event', prompt: '', eventThrough: 2 })); assert.equal(calls, 1);
+    now += 30001; await restarted.runDueRetries(async p => ({ kind: 'event', prompt: `cursor ${p.eventCursor}`, eventThrough: p.nextEventSeq - 1 }));
+    assert.equal(calls, 2); assert.equal(store.get(id)!.eventCursor, 0); assert.equal(store.get(id)!.status, 'needs_attention');
+    await restarted.runDueRetries(async () => { throw new Error('must not wake'); }); assert.equal(calls, 2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('directory failure is settled and placed in retry backoff', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-prepare-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    const service = new PlanPmService({ store, planDirectory: () => 'relative', executeAuxiliary: async () => { throw new Error('must not launch'); } });
+    await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    assert.equal(store.get(id)!.pm.turn, undefined); assert.ok(store.get(id)!.pm.retryAt);
+    assert.equal(await new PlanPmService({ store, planDirectory: () => dir, executeAuxiliary: async () => { throw new Error('unused'); } }).recover(id), true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows scope proves prelaunch log failure without leaving an orphan turn', { skip: process.platform !== 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-not-started-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    fs.mkdirSync(path.join(dir, 'plan', 'pm'), { recursive: true }); fs.writeFileSync(path.join(dir, 'plan', 'pm', 'turn_1.log'), 'occupied');
+    const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    const service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'plan'), executeAuxiliary: o => runner.executeAuxiliary(o) });
+    await service.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    assert.equal(store.get(id)!.pm.turn, undefined); assert.ok(store.get(id)!.pm.retryAt);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unknown launch outcome remains isolated without a no-start receipt', { skip: process.platform !== 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-unknown-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    const deps = { store, planDirectory: () => path.join(dir, 'plan'), executeAuxiliary: async () => { throw new Error('launch outcome unknown'); } };
+    await assert.rejects(new PlanPmService(deps).wake(id, { kind: 'event', prompt: '', eventThrough: 1 }), /exit is not confirmed/);
+    const turn = store.get(id)!.pm.turn!; assert.ok(turn.scope); assert.equal(turn.tokenValid, false);
+    assert.equal(await new PlanPmService(deps).recover(id), false);
+    await assert.rejects(new PlanPmService(deps).wake(id, { kind: 'event', prompt: '', eventThrough: 1 }), /not been settled/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows PM scope survives root exit and blocks a restarted host until descendants exit', { skip: process.platform !== 'win32', timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-tree-')); let now = 1000000;
+  const waitFor = async (f: () => boolean) => { const deadline = Date.now() + 25000; while (!f()) { if (Date.now() > deadline) throw new Error('timed out waiting for controlled process'); await new Promise(r => setTimeout(r, 30)); } };
+  const release = path.join(dir, 'release');
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    const rootDone = path.join(dir, 'root-done'); const descendantReady = path.join(dir, 'child-ready'); const childError = path.join(dir, 'child-error');
+    const childCode = `const fs=require('fs');fs.writeFileSync(${JSON.stringify(descendantReady + '.tmp')},String(process.pid));fs.renameSync(${JSON.stringify(descendantReady + '.tmp')},${JSON.stringify(descendantReady)});setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){fs.appendFileSync(${JSON.stringify(childError)},'released');process.exit(0)}},25);setTimeout(()=>{fs.appendFileSync(${JSON.stringify(childError)},'timeout');process.exit(0)},50000)`;
+    const rootCode = `const fs=require('fs');const cp=require('child_process');cp.spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{detached:true,stdio:['ignore','ignore',fs.openSync(${JSON.stringify(childError)},'w')]}).unref();console.log(JSON.stringify({type:'thread.started',thread_id:'session-123'}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'done'}}));setTimeout(()=>{fs.writeFileSync(${JSON.stringify(rootDone)},'1');process.exit(0)},200)`;
+    let launches = 0; const resumed: Array<{ isRework: boolean; id: string }> = []; let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(r => { releaseFirst = r; });
+    const deps = { store, now: () => now, planDirectory: () => path.join(dir, 'plan'), executeAuxiliary: async (o: AuxiliaryRunOptions) => {
+      launches++; const call = launches; resumed.push({ isRework: o.isRework, id: o.receiverSessionId });
+      const result = await runner.executeAuxiliary({ ...o, customCommand: { command: process.execPath, args: ['-e', rootCode] } });
+      if (call === 1) await firstGate; return result;
+    } };
+    const first = new PlanPmService(deps); const running = first.wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    await waitFor(() => fs.existsSync(rootDone) && fs.existsSync(descendantReady) && !!store.get(id)?.pm.sessionCaptured);
+    const descendantPid = Number(fs.readFileSync(descendantReady, 'utf8'));
+    assert.ok(Number.isSafeInteger(descendantPid) && descendantPid > 0);
+    try { process.kill(descendantPid, 0); } catch (e) {
+      const turn = store.get(id)?.pm.turn; const scope = turn?.scope;
+      throw new Error(`descendant ${descendantPid} exited; scope=${JSON.stringify(scope)} evidence=${scope?.backend === 'windows-job' ? JSON.stringify(inspectWindowsProcessScopeEvidence(scope)) : 'missing'} childError=${fs.readFileSync(childError, 'utf8')} log=${fs.readFileSync(path.join(dir, 'plan', 'pm', 'turn_1.log'), 'utf8')}: ${String(e)}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 11000));
+    process.kill(descendantPid, 0);
+    const second = new PlanPmService(deps); assert.equal(await second.recover(id), false);
+    assert.equal(store.get(id)!.pm.turn!.tokenValid, false);
+    const originalScope = store.get(id)!.pm.turn!.scope!;
+    const current = store.get(id)!; await store.update(id, current.revision, p => { p.pm.turn!.scope!.runId = 'wrong-turn'; });
+    assert.equal(await second.recover(id), false);
+    const corrupted = store.get(id)!; await store.update(id, corrupted.revision, p => { p.pm.turn!.scope = originalScope; });
+    await assert.rejects(second.wake(id, { kind: 'event', prompt: '', eventThrough: 1 }), /not been settled/);
+    fs.writeFileSync(release, '1');
+    await waitFor(() => { const scope = store.get(id)?.pm.turn?.scope; return !!scope && scope.backend === 'windows-job' && inspectWindowsProcessScopeEvidence(scope).state === 'exited'; });
+    assert.equal(await second.recover(id), true); releaseFirst(); await running;
+    assert.equal(store.get(id)!.pm.sessionId, 'session-123');
+    now += 30001;
+    await second.runDueRetries(async () => ({ kind: 'event', prompt: '', eventThrough: 1 }));
+    assert.equal(launches, 2); assert.deepEqual(resumed[1], { isRework: true, id: 'session-123' }); assert.equal(store.get(id)!.pm.sessionId, 'session-123');
+  } finally { fs.writeFileSync(release, '1'); await new Promise(r => setTimeout(r, 200)); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows PM scope survives independent host termination and resumes its session', { skip: process.platform !== 'win32', timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-host-restart-'));
+  const ready = path.join(dir, 'ready'); const ledger = path.join(dir, 'ledger'); const planDir = path.join(dir, 'plan');
+  const store = new PlanStore(ledger); await store.create(record());
+  const runnerModule = require.resolve('../bridge/autonomous-runner'); const detectorModule = require.resolve('../bridge/agent-detector'); const planModule = require.resolve('../bridge/planning');
+  const descendant = `const fs=require('fs');fs.writeFileSync(${JSON.stringify(ready + '.tmp')},String(process.pid));fs.renameSync(${JSON.stringify(ready + '.tmp')},${JSON.stringify(ready)});setInterval(()=>{},1000)`;
+  const business = `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{detached:true,stdio:'ignore'}).unref();console.log(JSON.stringify({type:'thread.started',thread_id:'session-123'}));setInterval(()=>{},1000)`;
+  const script = `const {PlanStore,PlanPmService}=require(${JSON.stringify(planModule)});const {AutonomousRunner}=require(${JSON.stringify(runnerModule)});const {AgentDetector}=require(${JSON.stringify(detectorModule)});const r=new AutonomousRunner(new AgentDetector({codex:process.execPath}));const s=new PlanPmService({store:new PlanStore(${JSON.stringify(ledger)}),planDirectory:()=>${JSON.stringify(planDir)},executeAuxiliary:o=>r.executeAuxiliary({...o,customCommand:{command:process.execPath,args:['-e',${JSON.stringify(business)}]}})});s.wake(${JSON.stringify(id)},{kind:'event',prompt:'',eventThrough:1}).catch(e=>{console.error(e);process.exit(2)});`;
+  const host = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  const waitFor = async (fn: () => boolean) => { const end = Date.now() + 25000; while (!fn()) { if (Date.now() > end) throw new Error('timed out waiting for host'); await new Promise(r => setTimeout(r, 40)); } };
+  try {
+    await waitFor(() => fs.existsSync(ready) && !!store.get(id)?.pm.sessionCaptured);
+    const turn = store.get(id)!.pm.turn!; assert.equal(turn.scope!.backend, 'windows-job'); process.kill(Number(fs.readFileSync(ready, 'utf8')), 0);
+    const early = new PlanPmService({ store, planDirectory: () => planDir, executeAuxiliary: async () => { throw new Error('unexpected'); } });
+    assert.equal(await early.recover(id), false); process.kill(Number(fs.readFileSync(ready, 'utf8')), 0);
+    const hostExited = new Promise<void>(r => host.once('exit', () => r())); host.kill(); await hostExited;
+    await waitFor(() => inspectWindowsProcessScopeEvidence(turn.scope as import('../bridge/process-scope').ProcessScopeRef).state === 'exited');
+    const calls: Array<{ rework: boolean; id: string }> = []; const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath })); let now = Date.now();
+    const service = new PlanPmService({ store, now: () => now, planDirectory: () => planDir, executeAuxiliary: o => { calls.push({ rework: o.isRework, id: o.receiverSessionId }); return runner.executeAuxiliary({ ...o, customCommand: { command: process.execPath, args: ['-e', `console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'done'}}))`] } }); } });
+    assert.equal(await service.recover(id), true); now += 30001;
+    await service.runDueRetries(async () => ({ kind: 'event', prompt: '', eventThrough: 1 }));
+    assert.deepEqual(calls, [{ rework: true, id: 'session-123' }]);
+  } finally { if (host.exitCode === null) host.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('POSIX PM group blocks resume until the group exits and preserves the session', { skip: process.platform === 'win32', timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-posix-')); const ready = path.join(dir, 'ready'); const release = path.join(dir, 'release'); let now = 1000000;
+  const waitFor = async (fn: () => boolean) => { const end = Date.now() + 20000; while (!fn()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(r => setTimeout(r, 25)); } };
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record()); const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    const childCode = `const fs=require('fs');fs.writeFileSync(${JSON.stringify(ready + '.tmp')},String(process.pid));fs.renameSync(${JSON.stringify(ready + '.tmp')},${JSON.stringify(ready)});setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)}))process.exit()},30)`;
+    const rootCode = `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:'ignore'});console.log(JSON.stringify({type:'thread.started',thread_id:'session-123'}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'done'}}));setTimeout(()=>process.exit(),200)`;
+    let calls = 0; const resumes: Array<{ rework: boolean; session: string }> = [];
+    const deps = { store, now: () => now, planDirectory: () => path.join(dir, 'plan'), executeAuxiliary: (o: AuxiliaryRunOptions) => { calls++; resumes.push({ rework: o.isRework, session: o.receiverSessionId }); return runner.executeAuxiliary({ ...o, customCommand: { command: process.execPath, args: ['-e', rootCode] } }); } };
+    const running = new PlanPmService(deps).wake(id, { kind: 'event', prompt: '', eventThrough: 1 });
+    await waitFor(() => fs.existsSync(ready) && !!store.get(id)?.pm.sessionCaptured); process.kill(Number(fs.readFileSync(ready, 'utf8')), 0);
+    const turn = store.get(id)!.pm.turn!; assert.equal(turn.scope?.backend, 'posix-process-group'); assert.equal(turn.processGroupId, turn.pid);
+    const restarted = new PlanPmService(deps); assert.equal(await restarted.recover(id), false); process.kill(-turn.processGroupId!, 0);
+    fs.writeFileSync(release, '1'); await running;
+    const final = store.get(id)!; if (final.pm.turn) assert.equal(await restarted.recover(id), true);
+    now += 30001; await restarted.runDueRetries(async () => ({ kind: 'event', prompt: '', eventThrough: 1 }));
+    assert.equal(calls, 2); assert.deepEqual(resumes[1], { rework: true, session: 'session-123' });
+  } finally { fs.writeFileSync(release, '1'); await new Promise(r => setTimeout(r, 300)); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('actual POSIX launcher records owner-exit no-start proof before and after PID persistence', { timeout: 60000 }, async () => {
+  const waitFor = async (fn: () => boolean) => { const end = Date.now() + 15000; while (!fn()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(r => setTimeout(r, 25)); } };
+  for (const persistPid of [false, true]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-posix-gate-'));
+    const owner = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+    let launcher: ReturnType<typeof spawn> | undefined;
+    try {
+      const ownerBirthId = getProcessBirthId(owner.pid!); assert.ok(ownerBirthId);
+      const store = new PlanStore(path.join(dir, 'ledger')); const plan = record();
+      const scope = reservePosixPmScope(path.join(dir, 'pm'), id, 'turn-old', 1); scope.ownerPid = owner.pid!; scope.ownerBirthId = ownerBirthId;
+      fs.mkdirSync(path.dirname(scope.prefix), { recursive: true });
+      plan.pm.sessionId = 'session-123'; plan.pm.sessionCaptured = true;
+      plan.pm.turn = { id: 'turn-old', n: 1, kind: 'event', token: 'token', tokenValid: true, startedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString(), eventThrough: 1, scope, launchPhase: 'reserved' };
+      await store.create(plan);
+      const businessMarker = path.join(dir, 'business');
+      launcher = spawnPosixPm(scope, process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(businessMarker)},'started')`], { cwd: dir, env: process.env, stdio: 'ignore' });
+      const launcherExited = new Promise<number | null>((resolve, reject) => { launcher!.once('error', reject); launcher!.once('exit', resolve); });
+      await waitFor(() => fs.existsSync(scope.prefix + '.bound'));
+      const bound = JSON.parse(fs.readFileSync(scope.prefix + '.bound', 'utf8'));
+      if (persistPid) { const current = store.get(id)!; await store.update(id, current.revision, p => { p.pm.turn!.pid = bound.pid; p.pm.turn!.birthId = bound.birthId; p.pm.turn!.processGroupId = bound.pid; }); }
+      const service = new PlanPmService({ store, planDirectory: () => dir, executeAuxiliary: async () => { throw new Error('unexpected launch'); } });
+      assert.equal(await service.recover(id), false);
+      const ownerExited = new Promise<void>(resolve => owner.once('exit', () => resolve())); owner.kill(); await ownerExited;
+      assert.equal(await launcherExited, 125); assert.ok(!fs.existsSync(businessMarker));
+      const receiptPath = scope.prefix + '.not-started'; assert.ok(fs.existsSync(receiptPath));
+      const receipt = fs.readFileSync(receiptPath, 'utf8'); const bad = JSON.parse(receipt); bad.binding.scope.runId = 'wrong-turn'; fs.writeFileSync(receiptPath, JSON.stringify(bad));
+      assert.equal(await service.recover(id), false); fs.writeFileSync(receiptPath, receipt);
+      assert.equal(await service.recover(id), true); assert.equal(store.get(id)!.pm.sessionId, 'session-123'); assert.ok(store.get(id)!.pm.retryAt);
+    } finally { if (owner.exitCode === null) owner.kill(); if (launcher && launcher.exitCode === null) launcher.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('POSIX proof refuses a live group, a mismatched binding and a changed gate', { timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-posix-proof-'));
+  try {
+    const scope = reservePosixPmScope(dir, id, 'turn-proof', 1);
+    const binding = { scope, pid: 123456, birthId: 'birth', processGroupId: 123456 };
+    fs.writeFileSync(scope.prefix + '.bound', JSON.stringify(binding));
+    fs.writeFileSync(scope.prefix + '.gate', 'stop');
+    fs.writeFileSync(scope.prefix + '.not-started', JSON.stringify({ kind: 'owner-exited-before-allow', binding }));
+    const modulePath = require.resolve('../bridge/planning/posix-pm-scope'); const platformPath = require.resolve('../bridge/platform');
+    const code = `const fs=require('fs');const p=require(${JSON.stringify(platformPath)});const {posixPmExited}=require(${JSON.stringify(modulePath)});const s=${JSON.stringify(scope)};Object.defineProperty(process,'platform',{value:'linux'});p.setProcessProbeProvider(()=> 'exited');let active=true;process.kill=()=>{if(active)return true;const e=new Error('gone');e.code='ESRCH';throw e};const r=[];r.push(posixPmExited(s));active=false;r.push(posixPmExited(s));p.setProcessProbeProvider((pid,birth)=>birth?'exited':'alive');r.push(posixPmExited(s));p.setProcessProbeProvider(()=> 'exited');fs.writeFileSync(s.prefix+'.gate','allow');r.push(posixPmExited(s));fs.unlinkSync(s.prefix+'.not-started');active=true;r.push(posixPmExited(s,123456,'birth'));active=false;r.push(posixPmExited(s,123456,'birth'));r.push(posixPmExited(s,123456,'wrong'));process.stdout.write(JSON.stringify(r));`;
+    const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = ''; let stderr = ''; child.stdout!.on('data', d => { stdout += d; }); child.stderr!.on('data', d => { stderr += d; });
+    const codeResult = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+    assert.equal(codeResult, 0, stderr); assert.deepEqual(JSON.parse(stdout), [false, true, false, false, false, true, false]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('dead owner with an uncreated reservation is sealed; a delayed launcher cannot run', { timeout: 60000 }, async () => {
+  const waitFor = async (fn: () => boolean) => { const end = Date.now() + 15000; while (!fn()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(r => setTimeout(r, 25)); } };
+  for (const backend of process.platform === 'win32' ? ['posix', 'windows'] : ['posix']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-reserved-')); const ledger = path.join(dir, 'ledger'); const pmDir = path.join(dir, 'pm');
+    const store = new PlanStore(ledger); const plan = record(); const ready = path.join(dir, 'ready');
+    const planModule = require.resolve('../bridge/planning'); const scopeModule = require.resolve('../bridge/planning/posix-pm-scope');
+    const processModule = require.resolve('../bridge/process-scope'); const platformModule = require.resolve('../bridge/platform');
+    const script = `const fs=require('fs');const {PlanStore}=require(${JSON.stringify(planModule)});const {reservePosixPmScope}=require(${JSON.stringify(scopeModule)});const {windowsJobProcessScope}=require(${JSON.stringify(processModule)});const {getProcessBirthId}=require(${JSON.stringify(platformModule)});const p=${JSON.stringify(plan)};const d=${JSON.stringify(pmDir)};fs.mkdirSync(d,{recursive:true});let s=${JSON.stringify(backend)}==='posix'?reservePosixPmScope(d,p.planId,'reserved-turn',1):windowsJobProcessScope.reserve(d,{threadId:p.planId,runId:'reserved-turn',operationId:'reserved-turn',generation:1,launchId:'launch-id'});if(s.backend==='windows-job'){s.purpose='plan_pm';s.ownerPid=process.pid;s.ownerBirthId=getProcessBirthId(process.pid);s.launchFence='pm-create-v1'}p.pm.sessionId='session-123';p.pm.sessionCaptured=true;p.pm.turn={id:'reserved-turn',n:1,kind:'event',token:'token',tokenValid:true,startedAt:new Date().toISOString(),expiresAt:new Date(Date.now()+60000).toISOString(),eventThrough:1,scope:s,launchPhase:'reserved'};new PlanStore(${JSON.stringify(ledger)}).create(p).then(()=>{fs.writeFileSync(${JSON.stringify(ready)},'1');setInterval(()=>{},1000)},e=>{console.error(e);process.exit(2)});`;
+    const owner = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    try {
+      await waitFor(() => fs.existsSync(ready) && !!store.get(id)?.pm.turn); const turn = store.get(id)!.pm.turn!; const scope = turn.scope!;
+      const service = new PlanPmService({ store, planDirectory: () => pmDir, executeAuxiliary: async () => { throw new Error('unexpected'); } });
+      assert.equal(await service.recover(id), false); assert.ok(!fs.existsSync(scope.prefix + '.gate'));
+      const exited = new Promise<void>(r => owner.once('exit', () => r())); owner.kill(); await exited;
+      assert.equal(await service.recover(id), true); assert.equal(store.get(id)!.pm.turn, undefined); assert.ok(store.get(id)!.pm.retryAt);
+      assert.equal(fs.readFileSync(scope.prefix + '.gate', 'utf8'), 'stop');
+      const business = path.join(dir, 'business'); let delayed: ReturnType<typeof spawn>;
+      if (scope.backend === 'posix-process-group') {
+        assert.throws(() => spawnPosixPm(scope, process.execPath, [], { cwd: dir, env: process.env, stdio: 'ignore' }), /gate/);
+        const payload = Buffer.from(JSON.stringify({ command: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(business)},'bad')`], shell: false, scope })).toString('base64');
+        delayed = spawn(process.execPath, [require.resolve('../bridge/planning/posix-pm-launcher'), payload], { cwd: dir, stdio: 'ignore', detached: true, windowsHide: true });
+      } else {
+        delayed = windowsJobProcessScope.spawnBlocked(scope, process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(business)},'bad')`], { cwd: dir, stdio: 'ignore', windowsHide: true }, pmDir, getProcessBirthId(process.pid)!);
+        assert.throws(() => windowsJobProcessScope.allowStart(delayed), /closed|gate/);
+      }
+      await new Promise<void>((resolve, reject) => { delayed.once('error', reject); delayed.once('exit', () => resolve()); });
+      assert.equal(fs.existsSync(business), false);
+    } finally { if (owner.exitCode === null) owner.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('dead owner with a creation claim but no launcher evidence stays isolated', { timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-claimed-')); const owner = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const birth = getProcessBirthId(owner.pid!); assert.ok(birth); const scope = reservePosixPmScope(dir, id, 'unknown-turn', 1);
+    scope.ownerPid = owner.pid!; scope.ownerBirthId = birth; fs.writeFileSync(scope.prefix + '.create', JSON.stringify(scope));
+    const plan = record(); plan.pm.turn = { id: 'unknown-turn', n: 1, kind: 'event', token: 'token', tokenValid: true, startedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString(), eventThrough: 1, scope, launchPhase: 'reserved' };
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(plan);
+    const exited = new Promise<void>(r => owner.once('exit', () => r())); owner.kill(); await exited;
+    const service = new PlanPmService({ store, planDirectory: () => dir, executeAuxiliary: async () => { throw new Error('unexpected'); } });
+    assert.equal(await service.recover(id), false); assert.ok(store.get(id)!.pm.turn); assert.equal(fs.existsSync(scope.prefix + '.gate'), false);
+  } finally { if (owner.exitCode === null) owner.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

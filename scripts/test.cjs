@@ -55,6 +55,7 @@ const LAYER_MAPPING = {
   ]),
   boundary: new Set([
     'planning-core.test.js',
+    'plan-pm-service.test.js',
     'controller-start-admission.test.js',
     'failed-round-recovery.test.js',
     'review-handoff-recovery.test.js',

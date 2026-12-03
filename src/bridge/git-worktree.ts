@@ -289,7 +289,7 @@ function readTaskTarget(repositoryPath: string, storageDir: string): TaskTargetM
   }
 }
 
-export function createTaskWorktree(repo: GitRepository, threadId: string, storageDir: string, artifactDir?: string): WorktreeInfo {
+export function createTaskWorktree(repo: GitRepository, threadId: string, storageDir: string, artifactDir?: string, beforeGitWrite?: () => void): WorktreeInfo {
   // Unified task directory: the worktree is a child of the task's own dir, so
   // logs/Archive and the checkout can never drift to different roots.
   if (!repo.deliveryTarget) throw new Error('MISSING_DELIVERY_TARGET: A task requires a real local delivery branch.');
@@ -298,6 +298,7 @@ export function createTaskWorktree(repo: GitRepository, threadId: string, storag
   const taskBranch = `mesh/task/${threadId}`;
   fs.mkdirSync(pathRoot, { recursive: true });
   if (fs.existsSync(worktreePath)) throw new Error(`Task worktree already exists: ${worktreePath}`);
+  beforeGitWrite?.();
   gitOutput(repo.repositoryPath, ['worktree', 'add', '-b', taskBranch, worktreePath, repo.baseCommit], storageDir);
   try {
     const exclude = path.resolve(worktreePath, gitOutput(worktreePath, ['rev-parse', '--git-path', 'info/exclude'], storageDir));
