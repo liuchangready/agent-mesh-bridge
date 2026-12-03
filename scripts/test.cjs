@@ -59,6 +59,7 @@ const LAYER_MAPPING = {
     'controller-start-admission.test.js',
     'failed-round-recovery.test.js',
     'review-handoff-recovery.test.js',
+    'task-ledger-boundary.test.js',
     'task-store-atomic-write.test.js',
     'autonomous-runner.test.js',
     'codex-session.test.js',
