@@ -279,7 +279,8 @@ internal static class WindowsJob
         {
             string mode = args[3];
             bool sharedJob = mode.StartsWith("shared-job:", StringComparison.Ordinal);
-            bool scopedMode = mode == "scope:direct" || mode == "scope:cmd";
+            bool planScope = mode == "scope:pm:direct" || mode == "scope:pm:cmd";
+            bool scopedMode = mode == "scope:direct" || mode == "scope:cmd" || planScope;
             int commandIndex = 4;
             if (scopedMode)
             {
@@ -391,13 +392,19 @@ internal static class WindowsJob
             }
 
             // A normal CLI exit can leave background tasks behind too.
-            if (!sharedJob && (cancelled || ActiveProcesses(job) != 0))
+            if (!sharedJob && (cancelled || (!planScope && ActiveProcesses(job) != 0)))
                 Check(TerminateJobObject(job, 125), "Stop Job Object processes");
             if (!Exited(child.Process, 10000)) throw new InvalidOperationException("Job root exit timed out");
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            bool planStopRequested = cancelled;
             while (!sharedJob && ActiveProcesses(job) != 0)
             {
-                if (watch.ElapsedMilliseconds >= 10000) throw new InvalidOperationException("Job descendants did not exit");
+                if (planScope && (File.Exists(prefix + ".stop") || Exited(owner, 0)))
+                {
+                    Check(TerminateJobObject(job, 125), "Stop orphaned plan Job Object processes");
+                    if (!planStopRequested) { planStopRequested = true; watch.Restart(); }
+                }
+                if ((!planScope || planStopRequested) && watch.ElapsedMilliseconds >= 10000) throw new InvalidOperationException("Job descendants did not exit");
                 Thread.Sleep(20);
             }
             uint exitCode;
