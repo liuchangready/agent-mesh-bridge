@@ -42,6 +42,7 @@ const LAYER_MAPPING = {
     'round-invariant.test.js',
     'task-control.test.js',
     'task-retarget.test.js',
+    'task-query.test.js',
     'task-summary.test.js',
     'task-templates-fail-closed.test.js',
     'task-templates.test.js',
