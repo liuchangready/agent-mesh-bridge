@@ -8,7 +8,7 @@ export class PlanPmEventPump {
   private readonly active = new Map<string, Promise<void>>();
   private readonly dirty = new Set<string>();
   private disposed = false;
-  constructor(private readonly store: PlanStore, private readonly pm: PlanPmService, private readonly readyWakeKey: (plan: PlanRecord) => string | undefined = () => undefined, private readonly view: (plan: PlanRecord) => { slots: number; dispatchable: string[]; waiting: string[] } = () => ({ slots: 0, dispatchable: [], waiting: [] })) {}
+  constructor(private readonly store: PlanStore, private readonly pm: PlanPmService, private readonly readyWakeKey: (plan: PlanRecord) => string | undefined = () => undefined, private readonly view: (plan: PlanRecord) => { slots: number; dispatchable: string[]; waiting: string[] } = () => ({ slots: 0, dispatchable: [], waiting: [] }), private readonly admitLaunch: (plan: PlanRecord) => boolean = () => true) {}
 
   trigger(id: string): void {
     if (this.disposed) return;
@@ -23,6 +23,7 @@ export class PlanPmEventPump {
     await this.store.withPmLock(id, async () => {
       let plan: PlanRecord | undefined = await this.store.sync(id); if (plan.status !== 'running') return;
       if (plan.pm.turn) { if (!await this.pm.recover(id)) return; plan = this.store.get(id); if (!plan || plan.status !== 'running') return; }
+      if (!this.admitLaunch(plan)) return;
       if (plan.pm.retryAt && Date.parse(plan.pm.retryAt) > Date.now()) return;
       const wake = this.buildWake(plan); if (!wake) return;
       const key = this.readyWakeKey(plan); const previousTurn = plan.pm.nextTurn ?? 0;
@@ -41,12 +42,21 @@ export class PlanPmEventPump {
     const key = this.readyWakeKey(plan);
     const actionable = events.some(e => ['node_failed', 'node_detached', 'intent_failed', 'plan_amended'].includes(e.type)) || (!!key && (events.length > 0 || key !== plan.pm.readyWakeKey));
     if (!actionable) return undefined;
+    const snapshot = JSON.stringify(buildPmSnapshot(plan, this.view(plan)));
+    const batch: typeof events = [];
+    for (const event of events) { const item = { ...event, message: event.message?.slice(0, 512) }; if (Buffer.byteLength(JSON.stringify([...batch, item]), 'utf8') > 8 * 1024) break; batch.push(item); }
+    if (events.length && !batch.length) throw new Error('Plan event cannot fit in PM input');
+    return { kind: 'event', eventThrough: batch.at(-1)?.seq ?? plan.eventCursor,
+      prompt: `计划事件和当前快照。处理后使用当前 turnToken 确认事件。\n事件：\n${JSON.stringify(batch)}\n计划：\n${snapshot}` };
+  }
+}
+
+export function buildPmSnapshot(plan: PlanRecord, view: { slots: number; dispatchable: string[]; waiting: string[] }): any {
     const terminal = new Set(['completed', 'skipped']);
     const completedSeq = new Map<string, number>(); for (const event of plan.events || []) if (event.type === 'node_completed' && event.nodeId) completedSeq.set(event.nodeId, event.seq);
     const terminalNodes = plan.nodes.filter(n => terminal.has(n.state)).sort((a, b) => (completedSeq.get(a.id) || 0) - (completedSeq.get(b.id) || 0));
     const selected = plan.nodes.length > 60 ? [...plan.nodes.filter(n => !terminal.has(n.state)), ...terminalNodes.slice(-20)] : plan.nodes;
     const counts: Record<string, number> = {}; for (const node of plan.nodes) counts[node.state] = (counts[node.state] || 0) + 1;
-    const view = this.view(plan);
     const base = { planId: plan.planId, title: plan.title.slice(0, 256), status: plan.status, revision: plan.revision, counts, slots: view.slots, dispatchable: view.dispatchable, waiting: view.waiting, nodes: selected.map(n => ({ id: n.id, state: n.state, dependsOn: n.dependsOn, agent: n.agent, reviewer: n.reviewer, threadId: n.threadId, retriesUsed: n.retriesUsed, retryLimit: plan.policy.maxRetriesPerNode, exclusiveGroup: n.exclusiveGroup })) };
     let snapshot = JSON.stringify(base);
     if (Buffer.byteLength(snapshot, 'utf8') > 24 * 1024) snapshot = JSON.stringify({ ...base, nodes: selected.map(n => ({ id: n.id, state: n.state, threadId: n.threadId })) });
@@ -57,10 +67,5 @@ export class PlanPmEventPump {
         nodes: selected.map(n => [n.id, n.state]), dispatchableIndexes: indexes(view.dispatchable), waitingIndexes: indexes(view.waiting) });
     }
     if (Buffer.byteLength(snapshot, 'utf8') > 24 * 1024) throw new Error('Plan snapshot exceeds 24 KB');
-    const batch: typeof events = [];
-    for (const event of events) { const item = { ...event, message: event.message?.slice(0, 512) }; if (Buffer.byteLength(JSON.stringify([...batch, item]), 'utf8') > 8 * 1024) break; batch.push(item); }
-    if (events.length && !batch.length) throw new Error('Plan event cannot fit in PM input');
-    return { kind: 'event', eventThrough: batch.at(-1)?.seq ?? plan.eventCursor,
-      prompt: `计划事件和当前快照。处理后使用当前 turnToken 确认事件。\n事件：\n${JSON.stringify(batch)}\n计划：\n${snapshot}` };
-  }
+    return JSON.parse(snapshot);
 }

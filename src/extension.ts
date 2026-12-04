@@ -35,6 +35,7 @@ import { TaskControlService } from './bridge/task-control';
 import { TaskArchiveService } from './bridge/task-archive';
 import { TaskExecutionRegistry } from './bridge/task-execution-registry';
 import { saveBridgePolicy } from './bridge/bridge-policy';
+import { createPlanNodeRouteValidator } from './bridge/planning/node-route';
 import { probeCodexResumeSupport } from './bridge/codex-session';
 import { NativeSessionCompactor } from './bridge/native-session-compactor';
 import {
@@ -293,6 +294,7 @@ export function activate(context: vscode.ExtensionContext) {
   const applyBridgePolicy = (): void => {
     const bridgeCfg = vscode.workspace.getConfiguration('agentMeshBridge');
     saveBridgePolicy({
+      planMaxActiveTasksCap: bridgeCfg.get<number>('plan.maxActiveTasksCap', 6),
       gitPath: vscode.workspace.getConfiguration('git').get<string | string[] | null>('path') ?? [],
       nativeSessionCompaction: {
         mode: bridgeCfg.get<'off' | 'auto'>('nativeSessionCompaction.mode', 'off'),
@@ -455,7 +457,10 @@ export function activate(context: vscode.ExtensionContext) {
     const planStore = new PlanStore(planRoot);
     const planPm = new PlanPmService({ store: planStore, planDirectory: id => path.join(planRoot, id), executeAuxiliary: options => runner.executeAuxiliary(options) });
     let planScheduler: PlanScheduler;
-    const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan));
+    // No CLI has yet proved that every standalone MCP connection, including a
+    // replacement worker, is bound to the PM before its first tool request.
+    // Keep recovery enabled but fail closed for new PM turns until admission exists.
+    const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan), () => false);
     planScheduler = new PlanScheduler({ store: planStore,
       dispatch: (params, ref, source) => operations.dispatchPlan(operationContext, params, ref, source),
       settleReplacement: (source, expected, proof) => operations.settlePlanReplacement(source, expected, proof),
@@ -469,6 +474,7 @@ export function activate(context: vscode.ExtensionContext) {
       retargetTask: (id, guard, reason) => operations.retarget(operationContext, id, { targetAgent: guard.targetAgent }, reason, undefined, guard),
       delivered: verifyPlanDelivery,
       maxActiveTasksCap: () => vscode.workspace.getConfiguration('agentMeshBridge').get<number>('plan.maxActiveTasksCap', 6),
+      validateNodeRoute: createPlanNodeRouteValidator(storageDir, detector),
       onEvents: plan => pmEvents.trigger(plan.planId),
     });
     const scan = () => { void planScheduler.scan().catch(error => console.error('[PlanScheduler] scan failed', error)); try { pmEvents.scan(); } catch (error) { console.error('[PlanPmEventPump] scan failed', error); } };
@@ -1483,6 +1489,7 @@ export function activate(context: vscode.ExtensionContext) {
         !e.affectsConfiguration('agentMeshBridge.taskDataRoot') &&
         !e.affectsConfiguration('agentMeshBridge.requireModelApproval') &&
         !e.affectsConfiguration('agentMeshBridge.nativeSessionCompaction') &&
+        !e.affectsConfiguration('agentMeshBridge.plan.maxActiveTasksCap') &&
         !e.affectsConfiguration('agentMeshBridge.concurrency')
       ) {
         return;

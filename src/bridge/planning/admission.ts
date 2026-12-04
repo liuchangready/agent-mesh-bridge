@@ -12,6 +12,14 @@ export type PlanAdmissionResult =
   | { allowed: true }
   | { allowed: false; reason: 'PLAN_NOT_RUNNING' | 'UNKNOWN_NODE' | 'ALREADY_PENDING' | 'NOT_READY' | 'NO_SLOT' | 'EXCLUSIVE_GROUP' };
 
+export function planSchedulingView(plan: PlanRecord, facts: PlanAdmissionFacts) {
+  const active = plan.nodes.filter(n => n.state === 'dispatching' || n.state === 'active' || !!plan.replaceIntents?.some(i => i.intentId === n.pendingIntentId && i.state === 'executing') || facts.acceptedNodeIds.has(n.id));
+  const counted = active.filter(n => plan.policy.countWaitingAsActive || n.state !== 'active' || !n.threadId || !['paused', 'wait_decision'].includes(facts.taskStatus.get(n.threadId) || ''));
+  return { slots: Math.max(0, Math.min(plan.policy.maxActiveTasks, facts.maxActiveTasksCap) - counted.length),
+    dispatchable: plan.nodes.filter(n => checkPlanDispatchAdmission(plan, n.id, facts).allowed).map(n => n.id),
+    waiting: plan.nodes.filter(n => n.threadId && ['paused', 'wait_decision'].includes(facts.taskStatus.get(n.threadId) || '')).map(n => n.id) };
+}
+
 /** Pure admission check. The caller must repeat it inside the revision-checked
  * plan mutation; this result alone never authorizes a dispatch side effect. */
 export function checkPlanDispatchAdmission(plan: PlanRecord, nodeId: string, facts: PlanAdmissionFacts): PlanAdmissionResult {

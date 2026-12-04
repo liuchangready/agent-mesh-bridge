@@ -99,6 +99,18 @@ export function resolveTaskTemplate(root: string, id: string): TaskTemplate {
   if (!found) throw new Error(`TASK_TEMPLATE_INVALID_OR_NOT_FOUND: ${id}`);
   return found;
 }
+/** Resolve an already-initialized workspace template without creating files. */
+export function resolveExistingTaskTemplate(root: string, id: string): TaskTemplate {
+  const base = physicalDirectory(root);
+  const dir = path.join(base, '.agent_bridge', 'task-templates');
+  checkDirectory(dir);
+  const found: TaskTemplate[] = [];
+  for (const name of fs.readdirSync(dir).filter(n => n.toLowerCase().endsWith('.md')).sort()) {
+    try { const template = parse(path.join(dir, name), name); if (template.id === id) found.push(template); } catch { /* Invalid entries are not valid templates. */ }
+  }
+  if (found.length !== 1) throw new Error(`TASK_TEMPLATE_INVALID_OR_NOT_FOUND: ${id}`);
+  return found[0];
+}
 export function createTaskTemplate(root: string, id: string, label: string, summary: string): string {
   if (!ID.test(id) || id.length > 80 || !label.trim() || label.length > 120 || !summary.trim() || summary.length > 500 || /[\r\n]/.test(label + summary)) throw new Error('Invalid template metadata');
   const listing = listTaskTemplates(root);

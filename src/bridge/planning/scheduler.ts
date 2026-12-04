@@ -2,9 +2,11 @@ import { randomUUID } from 'crypto';
 import { createHash } from 'crypto';
 import { DelegationThread, DispatchTaskParams, PlanRef, PlanRetargetReceipt, PlanRetryGuard, planRetryRetargetIsCurrent, samePlanRetryRetarget } from '../types';
 import { PlanDispatchReconciliation } from '../plan-dispatch-journal';
-import { checkPlanDispatchAdmission } from './admission';
+import { checkPlanDispatchAdmission, planSchedulingView } from './admission';
 import { PlanRevisionConflict, PlanStore } from './store';
-import { PlanControlIntent, PlanDispatchIntent, PlanLocalAction, PlanLocalActionInput, PlanRecord, PlanReplaceIntent, PlanRetryIntent, derivePlanState } from './types';
+import { PlanControlIntent, PlanDispatchIntent, PlanLocalAction, PlanLocalActionInput, PlanRecord, PlanReplaceIntent, PlanRetryIntent, PmTaskBinding, derivePlanState } from './types';
+import { decodePmRequest, validatePmAmend } from './mcp';
+import { PlanNodeRouteValidator } from './node-route';
 
 /** The task-side reconciliation has verified the reservation against `saved`.
  * Compare only its immutable binding with the subsequent fresh task query. */
@@ -20,6 +22,15 @@ function matchesReservedTask(ref: PlanRef, threadId: string, saved: DelegationTh
     saved.worktree.path === saved.workspace.executionPath && fresh.worktree.path === fresh.workspace.executionPath &&
     !!saved.worktree.commonDir && saved.worktree.commonDir === fresh.worktree.commonDir &&
     !!target?.ref && target.ref === freshTarget?.ref && !!target.repositoryPath && target.repositoryPath === freshTarget.repositoryPath;
+}
+function assertPmTaskBinding(plan: PlanRecord, nodeId: string, binding: PmTaskBinding): void {
+  const node = plan.nodes.find(n => n.id === nodeId);
+  const attempt = node?.attempts.slice().reverse().find(a => a.threadId === binding.threadId);
+  if (!node || node.state !== binding.state || node.threadId !== binding.threadId || !attempt || attempt.attemptNo !== binding.attemptNo || attempt.intentId !== binding.intentId) throw new Error('PM_CONTROL_STALE_BINDING');
+  if (binding.state === 'failed') {
+    const failure = node.observedFailures?.slice().reverse().find(f => f.threadId === binding.threadId);
+    if (!failure || failure.failureRevision !== binding.failureRevision) throw new Error('PM_CONTROL_STALE_BINDING');
+  }
 }
 
 function sameLocalAction(a: PlanLocalActionInput, b: PlanLocalActionInput): boolean {
@@ -53,6 +64,20 @@ export interface PlanSchedulerDependencies {
   delivered(task: Extract<PlanDispatchReconciliation, { state: 'created' }>['task'], plan: PlanRecord): boolean;
   maxActiveTasksCap(): number;
   onEvents?(plan: PlanRecord): void;
+  validateNodeRoute?: PlanNodeRouteValidator;
+}
+
+/** Read task status only after the reservation and the fresh row agree. */
+export function verifiedPlanTaskStatuses(plan: PlanRecord, deps: Pick<PlanSchedulerDependencies, 'reconcile' | 'getTask'>): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const node of plan.nodes) {
+    const attempt = node.attempts.find(a => a.intentId === node.pendingIntentId) || (node.threadId ? node.attempts.slice().reverse().find(a => a.threadId === node.threadId) : node.attempts.at(-1));
+    if (!attempt || !node.threadId) continue;
+    try { const ref = { planId: plan.planId, nodeId: node.id, attemptNo: attempt.attemptNo, intentId: attempt.intentId }; const evidence = deps.reconcile(ref);
+      if (evidence.state === 'created' && evidence.threadId === node.threadId) { const fresh = deps.getTask(node.threadId); if (fresh && matchesReservedTask(ref, evidence.threadId, evidence.task, fresh)) result.set(node.threadId, fresh.status); }
+    } catch { /* Unknown status remains occupied. */ }
+  }
+  return result;
 }
 
 /** Internal host API. Public protocol authentication is a separate work package. */
@@ -68,12 +93,13 @@ export class PlanScheduler {
     return { plan, scheduling: this.schedulingView(plan) };
   }
 
-  async acceptRetry(planId: string, nodeId: string, threadId: string, expectedFailureRevision: number, by: 'pm' | 'user', intentId: string, targetAgent?: import('./types').PlanAgent, retargetReason?: string): Promise<PlanRetryIntent> {
+  async acceptRetry(planId: string, nodeId: string, threadId: string, expectedFailureRevision: number, by: 'pm' | 'user', intentId: string, targetAgent?: import('./types').PlanAgent, retargetReason?: string, binding?: PmTaskBinding): Promise<PlanRetryIntent> {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(intentId) || !Number.isSafeInteger(expectedFailureRevision) || expectedFailureRevision < 1 || !['pm', 'user'].includes(by) || !threadId || !nodeId) throw new Error('Invalid retry intent');
     const result = await this.deps.store.withSchedulerLock(planId, async () => {
       for (;;) {
         const plan = await this.deps.store.sync(planId); const prior = plan.retryIntents?.find(i => i.intentId === intentId);
         if (prior) { if (prior.nodeId !== nodeId || prior.threadId !== threadId || prior.by !== by || prior.guard.failureRevision !== expectedFailureRevision || prior.targetAgent !== targetAgent || prior.retargetReason !== retargetReason) throw new Error('Intent identity conflict'); return prior; }
+        if (binding) assertPmTaskBinding(plan, nodeId, binding);
         if (plan.dispatchIntents?.some(i => i.intentId === intentId) || plan.replaceIntents?.some(i => i.intentId === intentId) || plan.controlIntents?.some(i => i.intentId === intentId) || plan.localActions?.some(i => i.intentId === intentId)) throw new Error('Intent identity conflict');
         if (plan.status !== 'running' || !this.deps.retryTask) throw new Error('Plan retry is unavailable');
         const node = plan.nodes.find(n => n.id === nodeId); if (!node || node.state !== 'failed' || node.threadId !== threadId || node.pendingIntentId) throw new Error('Node is not eligible for retry');
@@ -87,9 +113,9 @@ export class PlanScheduler {
       }
     }); this.trigger(planId); return result;
   }
-  async acceptRetarget(planId: string, nodeId: string, threadId: string, failureRevision: number, targetAgent: import('./types').PlanAgent, reason: string, by: 'pm' | 'user', intentId: string): Promise<PlanRetryIntent> {
+  async acceptRetarget(planId: string, nodeId: string, threadId: string, failureRevision: number, targetAgent: import('./types').PlanAgent, reason: string, by: 'pm' | 'user', intentId: string, binding?: PmTaskBinding): Promise<PlanRetryIntent> {
     if (!['codex', 'claude_code', 'antigravity', 'deepseek_harness'].includes(targetAgent) || typeof reason !== 'string' || !reason.trim() || Buffer.byteLength(reason, 'utf8') > 8192) throw new Error('Invalid plan retarget intent');
-    return this.acceptRetry(planId, nodeId, threadId, failureRevision, by, intentId, targetAgent, reason);
+    return this.acceptRetry(planId, nodeId, threadId, failureRevision, by, intentId, targetAgent, reason, binding);
   }
   private supportedRetry(task: DelegationThread): boolean {
     const stage = task.failure?.stage; const phase = task.execution?.phase;
@@ -97,7 +123,7 @@ export class PlanScheduler {
     return (stage === 'execution' && phase === 'develop') || ((stage === 'review' || stage === 'bootstrap') && phase === 'review') || (stage === 'merge' && phase === 'merge' && task.failure?.code === 'VALIDATION_FAILED');
   }
 
-  async acceptReplace(planId: string, nodeId: string, by: 'pm' | 'user', reason: string, briefAddendum: string, intentId: string, expected: number | { threadId: string; attemptNo: number; intentId: string }): Promise<PlanReplaceIntent> {
+  async acceptReplace(planId: string, nodeId: string, by: 'pm' | 'user', reason: string, briefAddendum: string, intentId: string, expected: number | { threadId: string; attemptNo: number; intentId: string }, binding?: PmTaskBinding): Promise<PlanReplaceIntent> {
     const validExpected = typeof expected === 'number' ? Number.isSafeInteger(expected) && expected > 0 : !!expected && typeof expected.threadId === 'string' && !!expected.threadId && Number.isSafeInteger(expected.attemptNo) && expected.attemptNo > 0 && typeof expected.intentId === 'string' && !!expected.intentId;
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(intentId) || !validExpected || !['pm', 'user'].includes(by) || typeof reason !== 'string' || !reason.trim() || typeof briefAddendum !== 'string' || !briefAddendum.trim() || Buffer.byteLength(reason, 'utf8') > 8192 || Buffer.byteLength(briefAddendum, 'utf8') > 8192) throw new Error('Invalid replacement intent');
     const intent = await this.deps.store.withSchedulerLock(planId, async () => {
@@ -105,6 +131,7 @@ export class PlanScheduler {
         const plan = await this.deps.store.sync(planId);
         const existing = plan.replaceIntents?.find(i => i.intentId === intentId);
         if (existing) { const same = typeof expected === 'number' ? existing.failureRevision === expected && !existing.detachedAttempt : existing.failureRevision === undefined && existing.oldThreadId === expected.threadId && existing.detachedAttempt?.attemptNo === expected.attemptNo && existing.detachedAttempt.intentId === expected.intentId; if (existing.nodeId !== nodeId || existing.by !== by || existing.reason !== reason || existing.briefAddendum !== briefAddendum || !same) throw new Error('Intent identity conflict'); return existing; }
+        if (binding) assertPmTaskBinding(plan, nodeId, binding);
         if (plan.dispatchIntents?.some(i => i.intentId === intentId) || plan.controlIntents?.some(i => i.intentId === intentId) || plan.localActions?.some(i => i.intentId === intentId) || plan.retryIntents?.some(i => i.intentId === intentId)) throw new Error('Intent identity conflict');
         if (plan.status !== 'running') throw new Error('Plan is not running');
         const node = plan.nodes.find(n => n.id === nodeId);
@@ -171,7 +198,7 @@ export class PlanScheduler {
   }
 
   /** Execute a plan-local action atomically, serialized against dispatch. */
-  async localAction(planId: string, intentId: string, by: 'pm' | 'user', input: PlanLocalActionInput): Promise<PlanLocalAction> {
+  async localAction(planId: string, intentId: string, by: 'pm' | 'user', input: PlanLocalActionInput, binding?: PmTaskBinding): Promise<PlanLocalAction> {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(intentId) || !['pm', 'user'].includes(by) || !input || !['skip', 'escalate', 'revoke'].includes(input.type)) throw new Error('Invalid local action');
     const text = input.type === 'skip' ? input.reason : input.type === 'escalate' ? input.message : input.targetIntentId;
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text, 'utf8') > 8192 || (input.type === 'skip' && (typeof input.nodeId !== 'string' || !input.nodeId))) throw new Error('Invalid local action parameters');
@@ -180,12 +207,14 @@ export class PlanScheduler {
       for (;;) {
         const plan = await this.deps.store.sync(planId);
         const previous = plan.localActions?.find(i => i.intentId === intentId);
-        if (previous) { if (previous.by !== by || !sameLocalAction(previous.input, input)) throw new Error('Intent identity conflict'); return previous; }
+        if (previous) { if (previous.by !== by || !sameLocalAction(previous.input, input) || (binding && JSON.stringify(previous.binding) !== JSON.stringify(binding))) throw new Error('Intent identity conflict'); return previous; }
+        if (binding && input.type === 'skip') assertPmTaskBinding(plan, input.nodeId, binding);
         if (plan.dispatchIntents?.some(i => i.intentId === intentId) || plan.controlIntents?.some(i => i.intentId === intentId) || plan.replaceIntents?.some(i => i.intentId === intentId) || plan.retryIntents?.some(i => i.intentId === intentId)) throw new Error('Intent identity conflict');
         if (['cancelled', 'completed', 'failed'].includes(plan.status)) throw new Error('Plan is terminal');
         if (input.type === 'skip') {
           const node = plan.nodes.find(n => n.id === input.nodeId);
           if (!node || !['failed', 'detached'].includes(node.state) || node.pendingIntentId) throw new Error('Node cannot be skipped');
+          if (binding?.state === 'detached' && this.deps.isTaskDeleted?.(binding.threadId) !== true) throw new Error('Detached task deletion is not confirmed');
           if (node.state === 'failed') {
             const attempt = node.attempts.slice().reverse().find(a => a.threadId === node.threadId);
             const ref = attempt && { planId, nodeId: node.id, attemptNo: attempt.attemptNo, intentId: attempt.intentId };
@@ -193,10 +222,11 @@ export class PlanScheduler {
             let evidence: PlanDispatchReconciliation | undefined;
             try { if (ref) evidence = this.deps.reconcile(ref); } catch { /* Unknown evidence fails closed. */ }
             if (!ref || !task || attempt?.threadId !== node.threadId || evidence?.state !== 'created' || evidence.threadId !== node.threadId || !matchesReservedTask(ref, evidence.threadId, evidence.task, task) || task.status !== 'failed' || !task.failure || task.execution?.run || task.execution?.next || task.execution?.queue || !node.observedFailures?.some(f => f.threadId === task.threadId && f.failureRevision === task.failureRevision)) throw new Error('Stable task failure is not confirmed');
+            if (binding && task.failureRevision !== binding.failureRevision) throw new Error('PM_CONTROL_STALE_BINDING');
           }
         }
         if (input.type === 'revoke' && !plan.dispatchIntents?.some(i => i.intentId === input.targetIntentId && i.state === 'accepted') && !plan.replaceIntents?.some(i => i.intentId === input.targetIntentId && i.state === 'accepted') && !plan.retryIntents?.some(i => i.intentId === input.targetIntentId && i.state === 'accepted')) throw new Error('Intent is not pending');
-        const action: PlanLocalAction = { intentId, by, input: structuredClone(input), state: 'executed', acceptedAt: new Date().toISOString() };
+        const action: PlanLocalAction = { intentId, by, input: structuredClone(input), state: 'executed', acceptedAt: new Date().toISOString(), ...(binding ? { binding: structuredClone(binding) } : {}) };
         try {
           const updated = await this.deps.store.update(planId, plan.revision, p => {
             (p.localActions ??= []).push(action);
@@ -228,15 +258,7 @@ export class PlanScheduler {
     }
   }
   private statuses(plan: PlanRecord): Map<string, string> {
-    const result = new Map<string, string>();
-    for (const node of plan.nodes) {
-      const attempt = node.attempts.find(a => a.intentId === node.pendingIntentId) || (node.threadId ? node.attempts.slice().reverse().find(a => a.threadId === node.threadId) : node.attempts.at(-1));
-      if (!attempt || !node.threadId) continue;
-      try { const ref = { planId: plan.planId, nodeId: node.id, attemptNo: attempt.attemptNo, intentId: attempt.intentId }; const evidence = this.deps.reconcile(ref);
-        if (evidence.state === 'created' && evidence.threadId === node.threadId) { const fresh = this.deps.getTask(node.threadId); if (fresh && matchesReservedTask(ref, evidence.threadId, evidence.task, fresh)) result.set(node.threadId, fresh.status); }
-      } catch { /* Unknown status remains occupied. */ }
-    }
-    return result;
+    return verifiedPlanTaskStatuses(plan, this.deps);
   }
   hasEligibleNode(plan: PlanRecord): boolean {
     const accepted = new Set((plan.dispatchIntents || []).filter(i => i.state === 'accepted').map(i => i.nodeId));
@@ -245,10 +267,8 @@ export class PlanScheduler {
   }
   schedulingView(plan: PlanRecord): { slots: number; dispatchable: string[]; waiting: string[] } {
     const statuses = this.statuses(plan); const accepted = new Set((plan.dispatchIntents || []).filter(i => i.state === 'accepted').map(i => i.nodeId));
-    const active = plan.nodes.filter(n => n.state === 'dispatching' || n.state === 'active' || !!plan.replaceIntents?.some(i => i.intentId === n.pendingIntentId && i.state === 'executing') || accepted.has(n.id));
-    const counted = active.filter(n => plan.policy.countWaitingAsActive || n.state !== 'active' || !n.threadId || !['paused', 'wait_decision'].includes(statuses.get(n.threadId) || ''));
     const facts = { taskStatus: statuses, acceptedNodeIds: accepted, maxActiveTasksCap: this.deps.maxActiveTasksCap() };
-    return { slots: Math.max(0, Math.min(plan.policy.maxActiveTasks, facts.maxActiveTasksCap) - counted.length), dispatchable: plan.nodes.filter(n => checkPlanDispatchAdmission(plan, n.id, facts).allowed).map(n => n.id), waiting: plan.nodes.filter(n => n.threadId && ['paused', 'wait_decision'].includes(statuses.get(n.threadId) || '')).map(n => n.id) };
+    return planSchedulingView(plan, facts);
   }
   readyWakeKey(plan: PlanRecord): string | undefined {
     if (!this.hasEligibleNode(plan)) return undefined;
@@ -265,6 +285,76 @@ export class PlanScheduler {
   dispose(): void { this.disposed = true; }
 
   async reconcile(id: string): Promise<void> {
+    for (const request of this.deps.store.listPmTaskControls(id)) {
+      const plan = this.deps.store.get(id); if (!plan) return;
+      if (plan.pmControlReceipts?.[request.intentId]) continue;
+      const { action, binding, intentId } = request;
+      const local = plan.localActions?.find(i => i.intentId === intentId);
+      const retry = plan.retryIntents?.find(i => i.intentId === intentId);
+      const replacement = plan.replaceIntents?.find(i => i.intentId === intentId);
+      if (local || retry || replacement) {
+        const matches = local ? action.type === 'skip' && local.by === 'pm' && local.input.type === 'skip' && local.input.nodeId === action.nodeId && local.input.reason === action.reason && JSON.stringify(local.binding) === JSON.stringify(binding) :
+          retry ? (action.type === 'retry' || action.type === 'retarget') && retry.by === 'pm' && retry.nodeId === action.nodeId && retry.threadId === binding.threadId && retry.guard.failureRevision === binding.failureRevision && retry.guard.planRef.attemptNo === binding.attemptNo && retry.guard.planRef.intentId === binding.intentId && (action.type === 'retry' ? !retry.targetAgent : retry.targetAgent === action.targetAgent && retry.retargetReason === action.reason) :
+          action.type === 'replace' && replacement!.by === 'pm' && replacement!.nodeId === action.nodeId && replacement!.oldThreadId === binding.threadId && replacement!.reason === action.reason && replacement!.briefAddendum === action.briefAddendum && (binding.state === 'failed' ? replacement!.failureRevision === binding.failureRevision && !replacement!.detachedAttempt : replacement!.detachedAttempt?.attemptNo === binding.attemptNo && replacement!.detachedAttempt?.intentId === binding.intentId);
+        if (!matches) throw new Error('PM control intent identity conflict');
+        continue;
+      }
+      let rejection: string | undefined;
+      if (['cancelled', 'completed', 'failed'].includes(plan.status)) rejection = 'PLAN_TERMINAL';
+      if (!rejection) try {
+        const { type, ...args } = action;
+        decodePmRequest(`plan_${type}`, { planId: id, turnToken: 'host-validation', ...args });
+        if (type === 'skip' && action.type === 'skip') await this.localAction(id, intentId, 'pm', { type, nodeId: action.nodeId, reason: action.reason }, binding);
+        else if (type === 'retry' && action.type === 'retry') await this.acceptRetry(id, action.nodeId, binding.threadId, binding.failureRevision!, 'pm', intentId, undefined, undefined, binding);
+        else if (type === 'retarget' && action.type === 'retarget') await this.acceptRetarget(id, action.nodeId, binding.threadId, binding.failureRevision!, action.targetAgent, action.reason, 'pm', intentId, binding);
+        else if (type === 'replace' && action.type === 'replace') await this.acceptReplace(id, action.nodeId, 'pm', action.reason, action.briefAddendum, intentId, binding.state === 'failed' ? binding.failureRevision! : { threadId: binding.threadId, attemptNo: binding.attemptNo, intentId: binding.intentId }, binding);
+        else throw new Error('Invalid PM control request');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        const fresh = this.deps.store.get(id);
+        if (fresh?.localActions?.some(i => i.intentId === intentId) || fresh?.retryIntents?.some(i => i.intentId === intentId) || fresh?.replaceIntents?.some(i => i.intentId === intentId)) continue;
+        if (fresh && ['cancelled', 'completed', 'failed'].includes(fresh.status)) rejection = 'PLAN_TERMINAL';
+        else if (/PM_CONTROL_STALE_BINDING|not eligible|budget exhausted|not confirmed|unavailable|cannot be skipped|Invalid PM|Invalid plan|Plan is not running|Plan is terminal/i.test(message)) rejection = message;
+        else throw error;
+      }
+      if (rejection) {
+        for (;;) {
+          const fresh = this.deps.store.get(id); if (!fresh || fresh.pmControlReceipts?.[intentId]) break;
+          if (fresh.localActions?.some(i => i.intentId === intentId) || fresh.retryIntents?.some(i => i.intentId === intentId) || fresh.replaceIntents?.some(i => i.intentId === intentId)) break;
+          try { await this.deps.store.update(id, fresh.revision, p => { (p.pmControlReceipts ??= {})[intentId] = { state: 'rejected', reason: rejection! }; (p.events ??= []).push({ seq: p.nextEventSeq++, type: 'intent_failed', intentId, nodeId: action.nodeId, message: rejection, at: new Date().toISOString() }); }); break; }
+          catch (error) { if (!(error instanceof PlanRevisionConflict)) throw error; }
+        }
+      }
+    }
+    // WP13 localAction acquires the scheduler lock itself; never call it from
+    // inside the lock held by the reconciliation loop below.
+    for (const intent of this.deps.store.listPmEscalations(id)) {
+      const plan = this.deps.store.get(id); if (!plan) return;
+      if (plan.pmControlReceipts?.[intent.intentId]) continue;
+      const prior = plan.localActions?.find(action => action.intentId === intent.intentId);
+      if (prior) {
+        if (prior.by !== 'pm' || prior.input.type !== 'escalate' || prior.input.message !== intent.message) throw new Error('PM control intent identity conflict');
+        continue;
+      }
+      if (['cancelled', 'completed', 'failed'].includes(plan.status)) {
+        try {
+          await this.deps.store.update(id, plan.revision, p => {
+            if (!['cancelled', 'completed', 'failed'].includes(p.status)) throw new Error('Plan terminal state changed');
+            if (p.localActions?.some(a => a.intentId === intent.intentId)) return;
+            if (p.pmControlReceipts?.[intent.intentId]) return;
+            (p.pmControlReceipts ??= {})[intent.intentId] = { state: 'rejected', reason: 'PLAN_TERMINAL' };
+            (p.events ??= []).push({ seq: p.nextEventSeq++, type: 'intent_failed', intentId: intent.intentId, message: 'PLAN_TERMINAL', at: new Date().toISOString() });
+          });
+        } catch (e) { if (e instanceof PlanRevisionConflict) continue; throw e; }
+        continue;
+      }
+      try { await this.localAction(id, intent.intentId, 'pm', { type: 'escalate', message: intent.message }); }
+      catch (error) {
+        const fresh = this.deps.store.get(id);
+        if (fresh && ['cancelled', 'completed', 'failed'].includes(fresh.status)) return this.reconcile(id);
+        throw error;
+      }
+    }
     await this.deps.store.withSchedulerLock(id, async () => {
       await this.deps.store.sync(id);
       reconcileLoop: for (;;) {
@@ -472,6 +562,20 @@ export class PlanScheduler {
           continue reconcileLoop;
         }
         if (plan.status !== 'running') return;
+        const amendment = this.deps.store.listAmendIntents(id).find(item => !plan.amendReceipts?.[item.intentId]);
+        if (amendment) {
+          try {
+            const decoded = decodePmRequest('plan_amend', { planId: id, turnToken: 'host-validation', ops: amendment.ops });
+            const nodes = validatePmAmend(plan, decoded.ops, this.deps.store.historicalNodeIds(plan), this.deps.validateNodeRoute);
+            const retained = new Set(nodes.map(n => n.id)); const retired = plan.nodes.filter(n => !retained.has(n.id)).map(n => n.id);
+            await this.change(plan, p => { p.retiredNodeIds = [...new Set([...(p.retiredNodeIds || []), ...retired])]; p.nodes = derivePlanState({ ...p, nodes }).nodes; (p.amendReceipts ??= {})[amendment.intentId] = { state: 'executed' }; (p.events ??= []).push({ seq: p.nextEventSeq++, type: 'plan_amended', intentId: amendment.intentId, at: new Date().toISOString() }); });
+          } catch (error) {
+            if (error instanceof PlanRevisionConflict) continue;
+            const reason = error instanceof Error ? error.message : 'Invalid amendment';
+            await this.change(plan, p => { (p.amendReceipts ??= {})[amendment.intentId] = { state: 'rejected', error: reason }; this.event(p, 'intent_failed', '', amendment.intentId, reason); });
+          }
+          continue;
+        }
         const intent = plan.dispatchIntents?.find(i => i.state === 'accepted'); if (!intent) return;
         const other = new Set((plan.dispatchIntents || []).filter(i => i.state === 'accepted' && i.intentId !== intent.intentId).map(i => i.nodeId));
         const admission = checkPlanDispatchAdmission(plan, intent.nodeId, { taskStatus: this.statuses(plan), acceptedNodeIds: other, maxActiveTasksCap: this.deps.maxActiveTasksCap() });

@@ -9,6 +9,13 @@ const fs = require('fs');
 const os = require('os');
 const { isMainThread, parentPort, workerData } = require('node:worker_threads');
 
+const restrictedIndex = process.argv.indexOf('--plan-pm');
+const fixedPmPlanId = restrictedIndex < 0 ? undefined : process.argv[restrictedIndex + 1];
+if (restrictedIndex >= 0 && (!fixedPmPlanId || !/^plan_\d{8}_\d{6}_[a-f0-9]{8}$/.test(fixedPmPlanId))) {
+  console.error('[agent-bridge-mcp] Restricted profile requires a valid plan identifier.');
+  process.exit(2);
+}
+
 const profileIndex = process.argv.indexOf('--profile');
 if (profileIndex !== -1) {
   const profile = process.argv[profileIndex + 1];
@@ -75,7 +82,7 @@ function createBridgeHost(options = {}) {
     { ...(options.executionControllerOptions || {}), ownsRuns: false, admissionEnabled: startupAdmission.ready },
   );
   const dispatcher = new AsyncDispatcher(taskStore, resolver, { admitted: startupAdmission.ready });
-  const server = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner, startupAdmission, true);
+  const server = new MCPServer(dispatcher, reworkController, taskStore, detector, resolver, runner, startupAdmission, true, options.fixedPmPlanId);
   return { taskStore, detector, resolver, runner, callbackManager, registry, dispatcher, reworkController, executionController, server, startupAdmission };
 }
 
@@ -83,7 +90,7 @@ function start() {
   const storageDir = path.join(os.homedir(), '.agent-mesh-bridge');
   if (isMainThread) {
     const { startMcpTransport } = require(path.join(outBridgeDir, 'standalone-mcp-transport'));
-    void startMcpTransport(path.resolve(__dirname, '..'), storageDir).catch(err => {
+    void startMcpTransport(path.resolve(__dirname, '..'), storageDir, fixedPmPlanId).catch(err => {
       console.error('[agent-bridge-mcp] Fatal server startup error:', err);
       process.exit(1);
     });
@@ -97,7 +104,7 @@ function start() {
   if (!startupAdmission.ready && !workerData.replacement) {
     console.error('[agent-bridge-mcp] V2 dispatch and recovery are blocked by cutover preflight:', startupAdmission.blockers);
   }
-  const { server } = createBridgeHost({ v2StartupAdmission: startupAdmission });
+  const { server } = createBridgeHost({ v2StartupAdmission: startupAdmission, fixedPmPlanId: workerData.fixedPmPlanId });
   if (workerData.clientState) server.restoreClientState(workerData.clientState);
   const handle = (request, send) => server.handleStdioMessage(request, message => {
     if (request?.method === 'initialize' && message.result?.serverInfo) {
