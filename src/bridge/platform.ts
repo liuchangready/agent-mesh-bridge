@@ -18,6 +18,19 @@ import { requestWindowsProcessHelper, windowsPowerShell, windowsProcessTable } f
 /** True when the bridge runs on Windows. */
 export const IS_WINDOWS = process.platform === 'win32';
 
+/** Stop one captured Windows process through a single identity-checked handle. */
+export function stopWindowsProcessIdentityResult(pid: number, birthId: string): 'stopped' | 'exited' | 'unknown' {
+  if (!IS_WINDOWS || !Number.isSafeInteger(pid) || pid <= 0 || !/^\d+$/.test(birthId)) return 'unknown';
+  const result = child_process.spawnSync(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+    ['--stop-process', String(pid), birthId], { windowsHide: true, stdio: 'ignore', timeout: 10_000 });
+  if (result.error) return 'unknown';
+  return result.status === 0 ? 'stopped' : result.status === 2 ? 'exited' : 'unknown';
+}
+
+export function stopWindowsProcessIdentity(pid: number, birthId: string): boolean {
+  return stopWindowsProcessIdentityResult(pid, birthId) !== 'unknown';
+}
+
 /** List separator used by `PATH` on this platform. */
 export const PATH_DELIMITER = IS_WINDOWS ? ';' : ':';
 
@@ -184,8 +197,8 @@ function bundledArchDirs(): string[] {
 /**
  * Terminate a process and everything it spawned.
  *
- * Windows has no process groups, so `taskkill /T` walks the tree. The bridge
- * spawns agents without `detached`, so POSIX must not signal a process group —
+ * Windows uses a bound Job when available, otherwise exact process identities.
+ * The bridge spawns agents without `detached`, so POSIX must not signal a process group —
  * that would reach the extension host. Instead the tree is collected from
  * `/proc` and killed bottom-up.
  */
@@ -205,12 +218,12 @@ export function killProcessTree(
 
   // Never call taskkill /T with a numeric PID: if the original root exited and
   // Windows reused the PID, taskkill would walk the replacement process tree.
-  const rootBirthId = identityWasCaptured ? expectedBirthId : (expectedBirthId || getProcessBirthId(rootPid));
+  const rootBirthId = (identityWasCaptured || IS_WINDOWS) ? expectedBirthId : (expectedBirthId || getProcessBirthId(rootPid));
   if (!rootBirthId) {
     // A launch-time identity that could not be captured is not permission to
     // rediscover a process by PID. Untracked legacy callers may use their live
     // ChildProcess handle for root-only cleanup, but never expand the subtree.
-    if (!identityWasCaptured && child.exitCode === null && child.signalCode === null) {
+    if (!IS_WINDOWS && !identityWasCaptured && child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch {}
     }
     return;
@@ -219,11 +232,17 @@ export function killProcessTree(
 
   let descendants: ProcessIdentity[] = [];
   try {
-    descendants = collectDescendants(rootPid).map((pid) => ({ pid, birthId: getProcessBirthId(pid) }));
+    descendants = IS_WINDOWS
+      ? collectWindowsDescendantIdentities(rootPid, rootBirthId)
+      : collectDescendants(rootPid).map((pid) => ({ pid, birthId: getProcessBirthId(pid) }));
   } catch {
     return;
   }
   for (const identity of descendants) {
+    if (IS_WINDOWS) {
+      if (identity.birthId) stopWindowsProcessIdentity(identity.pid, identity.birthId);
+      continue;
+    }
     if (!identity.birthId || probeProcessIdentity(identity.pid, identity.birthId) !== 'alive') continue;
     if (probeProcessIdentity(identity.pid, identity.birthId) !== 'alive') continue;
     try { process.kill(identity.pid, 'SIGKILL'); } catch {}
@@ -231,7 +250,9 @@ export function killProcessTree(
 
   // Re-verify the original root immediately before using its child handle. If
   // it exited or its PID was reused, do not signal the replacement process.
-  if (probeProcessIdentity(rootPid, rootBirthId) === 'alive') {
+  if (IS_WINDOWS) {
+    stopWindowsProcessIdentity(rootPid, rootBirthId);
+  } else if (probeProcessIdentity(rootPid, rootBirthId) === 'alive') {
     try { child.kill('SIGKILL'); } catch {}
   }
 }
@@ -250,22 +271,15 @@ export function setKillPidTreeProvider(provider: KillPidTreeProvider | undefined
 
 export function killPidTree(pid: number): void {
   if (!pid) return;
+  // Historical records contain no immutable process identity. Never expand or
+  // terminate such a Windows PID; callers must retain unresolved resources.
+  if (IS_WINDOWS) return;
   if (customKillPidTreeProvider) {
     customKillPidTreeProvider(pid);
     return;
   }
 
-  if (IS_WINDOWS) {
-    try {
-      child_process.execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      return;
-    } catch {
-      // Fall through to the direct kill below.
-    }
-  } else {
+  {
     for (const descendant of collectDescendants(pid)) {
       try {
         process.kill(descendant, 'SIGKILL');
@@ -339,6 +353,110 @@ function windowsDescendants(rootPid: number, rows: unknown): number[] {
     // ParentProcessId can outlive its original owner and refer to a recycled PID.
     return childStart >= parentStart;
   });
+}
+
+/** Bind each parent edge and each birth identity to the same native snapshot.
+ * A missing creation time is not repaired with a later PID lookup. */
+export function windowsDescendantIdentitiesFromSnapshot(rootPid: number, rootBirthId: string, rows: unknown, allowExitedRoot = false): ProcessIdentity[] {
+  if (!Array.isArray(rows) || !rows.length || !/^\d+$/.test(rootBirthId)) throw new Error('Windows process snapshot is unavailable.');
+  const byPid = new Map<number, any>();
+  const byParent = new Map<number, any[]>();
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.ProcessId) || !Number.isSafeInteger(row?.ParentProcessId) || byPid.has(row.ProcessId)) throw new Error('Invalid Windows process snapshot.');
+    byPid.set(row.ProcessId, row);
+    const children = byParent.get(row.ParentProcessId) || [];
+    children.push(row); byParent.set(row.ParentProcessId, children);
+  }
+  let root = byPid.get(rootPid);
+  const normalize = (value: unknown) => typeof value === 'string' && /^\d{1,19}$/.test(value) ? value.padStart(19, '0') : undefined;
+  if (!root && allowExitedRoot) root = { ProcessId: rootPid, Created: rootBirthId };
+  if (!root || normalize(root.Created) !== normalize(rootBirthId)) throw new Error('Windows root identity changed during snapshot.');
+  const output: ProcessIdentity[] = [];
+  const seen = new Set<number>([rootPid]);
+  const queue = [root];
+  while (queue.length) {
+    const parent = queue.shift()!;
+    const parentBirth = normalize(parent.Created);
+    for (const child of byParent.get(parent.ProcessId) || []) {
+      if (seen.has(child.ProcessId)) throw new Error('Invalid Windows process ancestry cycle.');
+      seen.add(child.ProcessId);
+      const childBirth = normalize(child.Created);
+      if (!parentBirth || !childBirth) throw new Error('Windows process snapshot lacks a creation identity.');
+      if (childBirth < parentBirth) continue;
+      output.push({ pid: child.ProcessId, birthId: BigInt(childBirth).toString() });
+      queue.push(child);
+    }
+  }
+  return output;
+}
+
+function collectWindowsDescendantIdentities(rootPid: number, birthId: string): ProcessIdentity[] {
+  const output = child_process.execFileSync(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+    ['--process-snapshot'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000, windowsHide: true });
+  const identities = windowsDescendantIdentitiesFromSnapshot(rootPid, birthId, JSON.parse(output));
+  for (const identity of [{ pid: rootPid, birthId }, ...identities]) {
+    if (!identity.birthId || probeProcessIdentity(identity.pid, identity.birthId) !== 'alive') throw new Error('Windows snapshot identity changed before validation.');
+  }
+  return identities;
+}
+
+let windowsDescendantSnapshotProvider: ((rootPid: number, birthId: string) => Promise<ProcessIdentity[]>) | undefined;
+
+export function setWindowsDescendantSnapshotProvider(provider: ((rootPid: number, birthId: string) => Promise<ProcessIdentity[]>) | undefined): void {
+  windowsDescendantSnapshotProvider = provider;
+}
+
+export async function sampleWindowsDescendantIdentities(rootPid: number, birthId: string): Promise<ProcessIdentity[]> {
+  if (windowsDescendantSnapshotProvider) return windowsDescendantSnapshotProvider(rootPid, birthId);
+  const output = await new Promise<string>((resolve, reject) => child_process.execFile(
+    path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'), ['--process-snapshot'],
+    { encoding: 'utf8', windowsHide: true, timeout: 8000, maxBuffer: 32 * 1024 * 1024 },
+    (error, stdout) => error ? reject(error) : resolve(stdout)));
+  const identities = windowsDescendantIdentitiesFromSnapshot(rootPid, birthId, JSON.parse(output));
+  for (const identity of [{ pid: rootPid, birthId }, ...identities]) {
+    if (!identity.birthId || await probeProcessIdentityAsync(identity.pid, identity.birthId) !== 'alive') throw new Error('Windows snapshot identity changed before validation.');
+  }
+  return identities;
+}
+
+/** Repository observation keeps identities from the same native snapshot.
+ * The guardian, not a later PID lookup, must confirm each candidate.  Unlike
+ * the stop path, an exit after the snapshot does not invalidate other rows. */
+const repositorySnapshotWitnesses = new WeakMap<ProcessIdentity[], child_process.ChildProcess>();
+export function releaseWindowsRepositorySnapshot(identities: ProcessIdentity[]): void {
+  const witness = repositorySnapshotWitnesses.get(identities);
+  repositorySnapshotWitnesses.delete(identities);
+  try { witness?.stdin?.end(); } catch {}
+}
+
+export async function sampleWindowsRepositoryDescendantIdentities(rootPid: number, birthId: string, allowExitedRoot = false): Promise<ProcessIdentity[]> {
+  if (windowsDescendantSnapshotProvider) return windowsDescendantSnapshotProvider(rootPid, birthId);
+  const witness = child_process.spawn(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+    ['--repository-snapshot', String(rootPid), birthId, allowExitedRoot ? '1' : '0'],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let output = ''; let errors = '';
+  try {
+    const line = await new Promise<string>((resolve, reject) => {
+      let finished = false;
+      const timeout = setTimeout(() => finish(new Error('Windows repository snapshot timed out.')), 8_000);
+      const finish = (error?: Error, value?: string) => {
+        if (finished) return; finished = true; clearTimeout(timeout);
+        if (error) reject(error); else resolve(value!);
+      };
+      witness.stderr?.on('data', chunk => { errors = (errors + String(chunk)).slice(-4_000); });
+      witness.stdout?.on('data', chunk => {
+        output += String(chunk);
+        if (output.length > 32 * 1024 * 1024) return finish(new Error('Windows repository snapshot is too large.'));
+        const end = output.indexOf('\n'); if (end >= 0) finish(undefined, output.slice(0, end));
+      });
+      witness.once('error', error => finish(error));
+      witness.once('exit', code => finish(new Error(`Windows repository snapshot exited before handle transfer (${code}): ${errors}`)));
+    });
+    const identities = windowsDescendantIdentitiesFromSnapshot(rootPid, birthId, JSON.parse(line), allowExitedRoot);
+    repositorySnapshotWitnesses.set(identities, witness);
+    return identities;
+  } catch (error) { try { witness.stdin?.end(); } catch {} throw error; }
 }
 
 export async function collectDescendantsAsync(rootPid: number, expectedRootBirthId?: string): Promise<number[]> {

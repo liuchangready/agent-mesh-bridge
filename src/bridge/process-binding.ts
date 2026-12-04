@@ -22,6 +22,8 @@ import {
   isProcessStrictDescendant,
   probeProcessIdentity,
   probeProcessIdentityAsync,
+  stopWindowsProcessIdentity,
+  sampleWindowsDescendantIdentities,
 } from './platform';
 
 export interface RunIdentity {
@@ -583,6 +585,9 @@ export async function sampleChildDescendants(rootPid: number, expectedRootBirthI
   if (rootStatus === 'exited') return { descendants: [] };
   if (rootStatus === 'alive') {
     try {
+      if (process.platform === 'win32' && rootBirthId) {
+        return { descendants: await sampleWindowsDescendantIdentities(rootPid, rootBirthId), enumerationUnconfirmed: false };
+      }
       const pids = await collectDescendantsAsync(rootPid);
       const birthIds = await getProcessBirthIds([rootPid, ...pids]);
       if (birthIds.get(rootPid) === rootBirthId) {
@@ -685,7 +690,8 @@ export async function stopVerifiedChildTree(
       continue;
     }
     if (status === 'alive' && await probeProcessIdentityAsync(item.pid, item.birthId) === 'alive') {
-      try { process.kill(item.pid, 'SIGKILL'); } catch {}
+      if (process.platform === 'win32') stopWindowsProcessIdentity(item.pid, item.birthId);
+      else try { process.kill(item.pid, 'SIGKILL'); } catch {}
     }
   }
 
@@ -696,7 +702,8 @@ export async function stopVerifiedChildTree(
     const beforeRootStop = await probeProcessIdentityAsync(childPid, trustedBirthId);
     if (beforeRootStop === 'alive') {
       try {
-        if (hasValidChildHandle) childProcess!.kill('SIGKILL');
+        if (process.platform === 'win32') stopWindowsProcessIdentity(childPid, trustedBirthId);
+        else if (hasValidChildHandle) childProcess!.kill('SIGKILL');
         else process.kill(childPid, 'SIGKILL');
       } catch {}
     } else if (beforeRootStop === 'unknown') {

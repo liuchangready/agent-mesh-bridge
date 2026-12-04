@@ -231,7 +231,7 @@ export async function spawnWindowsMergeJob(
     { pid: lease.hostPid, birthId: lease.hostBirthId });
   if (reserved.status !== 'reserved') throw new Error(`Native merge host refused process-creation reservation: ${reserved.error || reserved.status}`);
   const mode = `shared-job:${lease.jobName}${options.shell ? ':cmd' : ''}`;
-  const child = spawn(executable, [prefix, String(process.pid), ownerBirthId, mode, command, ...args], {
+  const child = spawn(executable, [prefix, String(process.pid), ownerBirthId, mode, `host:${lease.hostPid}:${lease.hostBirthId}`, command, ...args], {
     ...options, detached: true, shell: false, windowsVerbatimArguments: false,
   });
   jobs.set(child, { id, prefix, sharedJobName: lease.jobName });

@@ -5,7 +5,7 @@ import * as path from 'path';
 import { spawn } from 'child_process';
 import { spawnSync } from 'child_process';
 import { WindowsTaskLock, windowsMeshMutexName, windowsPowerShell } from './windows-process-helper';
-import { collectDescendantsAsync, getProcessBirthId, getProcessBirthIds, probeProcessIdentity, probeProcessIdentityAsync } from './platform';
+import { collectDescendantsAsync, getProcessBirthId, getProcessBirthIds, probeProcessIdentity, probeProcessIdentityAsync, releaseWindowsRepositorySnapshot, sampleWindowsRepositoryDescendantIdentities } from './platform';
 import { requestWindowsMergeHost } from './windows-merge-host';
 import { bindWindowsMergeJob, finishWindowsMergeJob, openWindowsMergeJob, spawnWindowsMergeJob } from './windows-job';
 import { gitExecutable, spawnGitSync, verifyExactLocalBranchRef } from './git-worktree';
@@ -14,6 +14,21 @@ import { readNativeMergeRecord } from './shutdown-preflight';
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const CHILD_ACK_TIMEOUT_MS = 10_000;
 const WINDOWS_HELPER_START_TIMEOUT_MS = 30_000;
+class GuardianCommitNotificationError extends Error {
+  constructor(message: string, readonly identity?: string) { super(message); }
+}
+class GuardianPendingRegistrationError extends Error {}
+class ScopedRepositoryScanError extends Error {
+  constructor(readonly pid: number, readonly birthId: string, cause: unknown) {
+    super(`Repository process scan failed for ${pid}/${birthId}: ${String((cause as Error)?.message || cause)}`);
+  }
+}
+class UnresolvedScopedRepositoryScanGap extends Error {}
+class RepositoryScanProbeUnavailable extends Error {
+  constructor(readonly pid: number, readonly birthId: string, state: string) {
+    super(`Cannot verify repository scan source ${pid}/${birthId}: ${state}.`);
+  }
+}
 export interface NativeMergeRunIdentity {
   threadId: string;
   runId: string;
@@ -26,6 +41,140 @@ const lockPathKey = (value: string): string => {
   const resolved = path.resolve(value);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
+
+function repositoryGuardianPrefix(lockPath: string, token: string, pid: number, birthId: string): string {
+  const key = crypto.createHash('sha256').update(lockPathKey(lockPath)).update('\0').update(token)
+    .update('\0').update(String(pid)).update('\0').update(birthId).digest('hex').slice(0, 32);
+  return path.join(path.dirname(lockPath), `guardian-${key}`);
+}
+
+function repositoryExitWitness(owner: any, lockPath: string, kind: 'helper' | 'guardian', pid: number, birthId: string, tree?: any): { prefix: string; marker: string } {
+  const binding = Buffer.from(JSON.stringify({ lockPath: lockPathKey(lockPath), domain: owner.lockDomain, token: owner.token,
+    channel: lockPathKey(owner.channelPath), run: owner.runIdentity ?? null, context: owner.ownerContext ?? null,
+    ownerPid: owner.ownerPid, ownerBirthId: owner.ownerBirthId, helperPid: owner.helperPid, helperBirthId: owner.helperBirthId,
+    kind, pid, birthId, tree: tree ? { pid: tree.pid, birthId: tree.birthId, jobName: tree.jobName, guardianBinding: tree.guardianBinding } : null })).toString('base64');
+  const hash = crypto.createHash('sha256').update(binding).digest('hex').slice(0, 32);
+  return { prefix: path.join(path.dirname(lockPath), `exit-witness-${hash}`), marker: `${pid}:${birthId}|${binding}` };
+}
+
+function repositoryWitnessConfirmed(owner: any, lockPath: string, kind: 'helper' | 'guardian', pid: number, birthId: string, tree?: any): boolean {
+  if (owner.processExitWitnessProtocol !== 'native-handle-v1') return false;
+  const witness = repositoryExitWitness(owner, lockPath, kind, pid, birthId, tree);
+  return readOptionalText(witness.prefix + '.bound') === witness.marker && readOptionalText(witness.prefix + '.exited') === witness.marker;
+}
+
+async function startRepositoryExitWitness(owner: any, lockPath: string, kind: 'helper' | 'guardian', pid: number, birthId: string, tree?: any): Promise<void> {
+  const witness = repositoryExitWitness(owner, lockPath, kind, pid, birthId, tree);
+  const binding = witness.marker.slice(witness.marker.indexOf('|') + 1);
+  const child = spawn(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+    ['--witness-process-bound', String(pid), birthId, witness.prefix, binding], { stdio: 'ignore', detached: true, windowsHide: true });
+  let spawnFailed = false;
+  child.on('error', () => { spawnFailed = true; });
+  child.unref();
+  const deadline = Date.now() + CHILD_ACK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (readOptionalText(witness.prefix + '.bound') === witness.marker) return;
+    if (spawnFailed || child.exitCode !== null || child.signalCode !== null) break;
+    await sleep(20);
+  }
+  throw new Error(`Exact ${kind} exit witness could not bind the original process.`);
+}
+
+function repositoryGuardianBinding(owner: any, lockPath: string, tree: any): string {
+  const context = owner?.ownerContext;
+  const run = owner?.runIdentity;
+  if (!owner?.token || !owner?.channelPath || owner?.lockDomain?.kind !== 'repository' || !owner.lockDomain.commonDir ||
+      !Number.isSafeInteger(owner.ownerPid) || !owner.ownerBirthId || !Number.isSafeInteger(owner.helperPid) || !owner.helperBirthId ||
+      !context?.threadId || !context?.runId || !context?.operationId || !Number.isSafeInteger(context?.generation) || context.generation < 1 ||
+      (run && (run.threadId !== context.threadId || run.runId !== context.runId || run.operationId !== context.operationId || run.generation !== context.generation))) {
+    throw new Error('Repository guardian requires an exact run, lock domain, owner and helper binding.');
+  }
+  const prefix = repositoryGuardianPrefix(lockPath, owner.token, tree.pid, tree.birthId);
+  return Buffer.from(JSON.stringify({ lockPath: lockPathKey(lockPath), token: owner.token,
+    channelPath: lockPathKey(owner.channelPath), lockDomain: owner.lockDomain,
+    ownerPid: String(owner.ownerPid), ownerBirthId: owner.ownerBirthId,
+    helperPid: String(owner.helperPid), helperBirthId: owner.helperBirthId,
+    runIdentity: owner.runIdentity ?? null, ownerContext: owner.ownerContext ?? null,
+    rootPid: String(tree.pid), rootBirthId: tree.birthId, jobName: tree.jobName, prefix })).toString('base64');
+}
+
+function repositoryGuardianSeal(owner: any, lockPath: string, tree: any): string {
+  if (tree.kind !== 'windows-job' || tree.state !== 'bound' || !Number.isSafeInteger(tree.pid) || !tree.birthId || !tree.jobName ||
+      !Number.isSafeInteger(tree.guardianPid) || !tree.guardianBirthId || !Array.isArray(owner.protectedChildren) ||
+      tree.guardianBinding !== repositoryGuardianBinding(owner, lockPath, tree)) throw new Error('Repository guardian binding is incomplete.');
+  const root = owner.protectedChildren.filter((child: any) => child.pid === tree.pid && child.birthId === tree.birthId && child.state === 'registered');
+  const guardian = owner.protectedChildren.filter((child: any) => child.pid === tree.guardianPid && child.birthId === tree.guardianBirthId && child.state === 'registered');
+  if (root.length !== 1 || guardian.length !== 1) throw new Error('Repository guardian root or guardian registration is incomplete.');
+  const children = owner.protectedChildren.filter((child: any) => child.witnessedBy?.rootPid === tree.pid && child.witnessedBy?.rootBirthId === tree.birthId)
+    .map((child: any) => {
+      const witness = child.witnessedBy;
+      if (child.state !== 'registered' || !Number.isSafeInteger(child.pid) || child.pid <= 0 || !/^\d+$/.test(child.birthId || '') ||
+          witness.guardianPid !== tree.guardianPid || witness.guardianBirthId !== tree.guardianBirthId || witness.jobName !== tree.jobName) {
+        throw new Error('Repository guardian child registration is mismatched.');
+      }
+      return `${child.pid}.${child.birthId}`;
+    }).sort();
+  if (new Set(children).size !== children.length) throw new Error('Repository guardian child registration contains duplicates.');
+  return JSON.stringify({ binding: tree.guardianBinding, guardianPid: String(tree.guardianPid), guardianBirthId: tree.guardianBirthId, children, finalScan: 'complete' });
+}
+
+function repositoryGuardianDrain(owner: any, lockPath: string, tree: any): string {
+  const seal = JSON.parse(repositoryGuardianSeal(owner, lockPath, tree));
+  return `${seal.binding}|${seal.guardianPid}|${seal.guardianBirthId}|${seal.children.join(',')}`;
+}
+
+function repositorySealDecision(owner: any, lockPath: string): { version: 1; seals: string[] } {
+  if (!Array.isArray(owner.protectedTrees) || !owner.protectedTrees.length || !Array.isArray(owner.protectedChildren) ||
+      !Array.isArray(owner.pendingProtectedChildren) || owner.pendingProtectedChildren.length || owner.protectedTreeScanError ||
+      owner.protectedTreeScanFailureScope || owner.protectedTreeScanGaps?.length || owner.protectedTreeUnscopedScanError ||
+      owner.protectedTreeProbeFailure || (owner.protectedTreeProbeFailures !== undefined && (!Array.isArray(owner.protectedTreeProbeFailures) || owner.protectedTreeProbeFailures.length)) || owner.guardianCommitError) throw new Error('Repository final seal decision is incomplete.');
+  const seals = owner.protectedTrees.map((tree: any) => repositoryGuardianSeal(owner, lockPath, tree));
+  if (new Set(seals).size !== seals.length) throw new Error('Repository final seal decision has duplicate trees.');
+  const covered = new Set<string>();
+  for (const tree of owner.protectedTrees) {
+    covered.add(`${tree.pid}:${tree.birthId}`); covered.add(`${tree.guardianPid}:${tree.guardianBirthId}`);
+    for (const child of owner.protectedChildren) if (child.witnessedBy?.rootPid === tree.pid && child.witnessedBy?.rootBirthId === tree.birthId) covered.add(`${child.pid}:${child.birthId}`);
+  }
+  if (!owner.protectedChildren.every((child: any) => child.state === 'registered' && covered.has(`${child.pid}:${child.birthId}`))) throw new Error('Repository seal decision omits a protected identity.');
+  return { version: 1, seals };
+}
+
+function repositoryCommittedGuardianSeal(owner: any, lockPath: string, tree: any): string {
+  const seal = JSON.parse(repositoryGuardianSeal(owner, lockPath, tree));
+  if (owner.guardianSealDecision !== undefined) {
+    const decision = repositorySealDecision(owner, lockPath);
+    if (JSON.stringify(owner.guardianSealDecision) !== JSON.stringify(decision)) throw new Error('Repository seal decision changed.');
+    seal.decisionHash = crypto.createHash('sha256').update(JSON.stringify(decision)).digest('hex');
+  }
+  return JSON.stringify(seal);
+}
+
+function verifyRepositoryGuardianTreeProof(owner: any, lockPath: string, tree: any, requireExit = true): boolean {
+  try {
+    const proof = JSON.parse(fs.readFileSync(repositoryGuardianPrefix(lockPath, owner.token, tree.pid, tree.birthId) + '.proof', 'utf8'));
+    return proof?.version === 1 && proof?.binding === tree.guardianBinding && proof?.seal === repositoryCommittedGuardianSeal(owner, lockPath, tree) &&
+      proof?.drained === repositoryGuardianDrain(owner, lockPath, tree) && proof?.result === 'exited' && proof?.activeProcesses === 0 &&
+      typeof proof?.completedAt === 'string' && !Number.isNaN(Date.parse(proof.completedAt)) &&
+      (!requireExit || (owner.processExitWitnessProtocol !== undefined
+        ? repositoryWitnessConfirmed(owner, lockPath, 'guardian', tree.guardianPid, tree.guardianBirthId, tree)
+        : probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) === 'exited'));
+  } catch { return false; }
+}
+
+function verifyRepositoryGuardianProofs(owner: any, lockPath: string): boolean {
+  try {
+    if (owner.guardianExitProofProtocol !== 'guardian-exit-v1' || process.platform !== 'win32' || !Array.isArray(owner.protectedTrees) ||
+        !owner.protectedTrees.length || !Array.isArray(owner.protectedChildren)) return false;
+    const covered = new Set<string>();
+    if (owner.guardianSealDecision !== undefined && JSON.stringify(owner.guardianSealDecision) !== JSON.stringify(repositorySealDecision(owner, lockPath))) return false;
+    for (const tree of owner.protectedTrees) {
+      if (!verifyRepositoryGuardianTreeProof(owner, lockPath, tree)) return false;
+      covered.add(`${tree.pid}:${tree.birthId}`); covered.add(`${tree.guardianPid}:${tree.guardianBirthId}`);
+      for (const child of owner.protectedChildren) if (child.witnessedBy?.rootPid === tree.pid && child.witnessedBy?.rootBirthId === tree.birthId) covered.add(`${child.pid}:${child.birthId}`);
+    }
+    return owner.protectedChildren.every((child: any) => child?.state === 'registered' && covered.has(`${child.pid}:${child.birthId}`));
+  } catch { return false; }
+}
 
 /** Resolve a lock identity only from Git's view of the checked-out repository.
  * realpath folds linked worktrees and path aliases onto the common Git dir. */
@@ -105,18 +254,34 @@ export function verifyScopedRepositoryOwnerExitReceipt(owner: any, lockPath: str
       !Number.isSafeInteger(owner.ownerPid) || typeof owner.ownerBirthId !== 'string' || !owner.ownerBirthId ||
       !Number.isSafeInteger(owner.helperPid) || typeof owner.helperBirthId !== 'string' || !owner.helperBirthId ||
       !context || typeof context.threadId !== 'string' || !context.threadId || !runBound ||
-      !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.protectedTrees) || owner.protectedTreeScanError) {
+      !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.protectedTrees)) {
     return { confirmed: false, reason: 'repository owner receipt is incomplete, mismatched, or not released' };
   }
+  const hasGuardianProof = owner.guardianExitProofProtocol !== undefined;
+  if (owner.pendingProtectedChildren !== undefined && (!Array.isArray(owner.pendingProtectedChildren) || owner.pendingProtectedChildren.length > 0)) {
+    return { confirmed: false, reason: 'repository owner has unconfirmed protected process identities' };
+  }
+  if (owner.guardianCommitError) return { confirmed: false, reason: 'repository guardian commit notification is unresolved' };
+  if (owner.protectedTreeScanFailureScope !== undefined) return { confirmed: false, reason: 'repository scoped scan gap remains unresolved' };
+  if (owner.protectedTreeScanGaps !== undefined && (!Array.isArray(owner.protectedTreeScanGaps) || owner.protectedTreeScanGaps.length > 0)) return { confirmed: false, reason: 'repository scan gaps remain unresolved' };
+  if (owner.protectedTreeUnscopedScanError !== undefined) return { confirmed: false, reason: 'repository unscoped scan error remains unresolved' };
+  if (owner.protectedTreeProbeFailure !== undefined) return { confirmed: false, reason: 'repository scan source identity is unresolved' };
+  if (owner.protectedTreeProbeFailures !== undefined && (!Array.isArray(owner.protectedTreeProbeFailures) || owner.protectedTreeProbeFailures.length)) return { confirmed: false, reason: 'repository scan source identities are unresolved' };
+  if (owner.protectedTreeScanError) return { confirmed: false, reason: 'repository process scan remains unresolved' };
+  if (hasGuardianProof && !verifyRepositoryGuardianProofs(owner, lockPath)) return { confirmed: false, reason: 'required repository guardian exit proof is unavailable or mismatched' };
   const ownerState = probeProcessIdentity(owner.ownerPid, owner.ownerBirthId);
   if (ownerState !== 'exited' && owner.releaseRequested !== true) return { confirmed: false, reason: `repository owner is ${ownerState} without a durable release request` };
-  const helperState = probeProcessIdentity(owner.helperPid, owner.helperBirthId);
-  if (helperState !== 'exited') return { confirmed: false, reason: `repository helper is ${helperState}` };
-  for (const child of owner.protectedChildren) {
+  if (owner.processExitWitnessProtocol !== undefined) {
+    if (!repositoryWitnessConfirmed(owner, lockPath, 'helper', owner.helperPid, owner.helperBirthId)) return { confirmed: false, reason: 'repository helper exact exit witness is unavailable' };
+  } else {
+    const helperState = probeProcessIdentity(owner.helperPid, owner.helperBirthId);
+    if (helperState !== 'exited') return { confirmed: false, reason: `repository helper is ${helperState}` };
+  }
+  for (const child of hasGuardianProof ? [] : owner.protectedChildren) {
     if (!Number.isSafeInteger(child?.pid) || typeof child?.birthId !== 'string' || !child.birthId || child.state !== 'registered' ||
         probeProcessIdentity(child.pid, child.birthId) !== 'exited') return { confirmed: false, reason: 'a protected child is live, unknown, or lacks an exact exit identity' };
   }
-  for (const tree of owner.protectedTrees) {
+  for (const tree of hasGuardianProof ? [] : owner.protectedTrees) {
     if (!protectedTreeIsEmpty(tree)) return { confirmed: false, reason: 'a protected process tree is live or cannot be verified empty' };
     if (tree.kind === 'windows-job' && (!tree.guardianPid || !tree.guardianBirthId ||
         probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'exited')) return { confirmed: false, reason: 'repository tree guardian exit is not confirmed' };
@@ -214,6 +379,12 @@ interface MeshLockLease {
   nativeJobBoundary?: { mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity };
   protectedTreeWatcher?: NodeJS.Timeout;
   protectedTreeScanActive?: boolean;
+  repositoryClosing?: boolean;
+  repositoryRegistrationsInFlight?: number;
+  repositoryClosingRegistrationError?: string;
+  repositoryClosePublishError?: string;
+  repositoryReleaseState?: 'pending' | 'failed' | 'released';
+  repositoryReleaseStage?: string;
 }
 
 export interface MeshLockOwnerContext {
@@ -241,9 +412,23 @@ interface ScopedMeshLockOwnerRecord {
   runIdentity?: NativeMergeRunIdentity;
   acquiredAt: number;
   releaseRequested: boolean;
-  protectedChildren: Array<{ pid: number; birthId: string; state: 'registered' }>;
+  guardianExitProofProtocol?: 'guardian-exit-v1';
+  processExitWitnessProtocol?: 'native-handle-v1';
+  guardianSealDecision?: { version: 1; seals: string[] };
+  protectedChildren: Array<{ pid: number; birthId: string; state: 'registered'; witnessedBy?: {
+    guardianPid: number; guardianBirthId: string; jobName: string; rootPid: number; rootBirthId: string;
+  } }>;
+  pendingProtectedChildren?: Array<{ pid: number; birthId: string; sourcePid: number; sourceBirthId: string; jobName?: string;
+    candidateTrees: Array<{ pid: number; birthId: string; jobName: string }> }>;
+  guardianCommitError?: string;
+  guardianCommitErrorIdentity?: string;
+  protectedTreeScanFailureScope?: { pid: number; birthId: string };
+  protectedTreeScanGaps?: Array<{ pid: number; birthId: string; rootPid?: number; rootBirthId?: string; jobName?: string; guardianPid?: number; guardianBirthId?: string; error: string }>;
+  protectedTreeUnscopedScanError?: string;
+  protectedTreeProbeFailure?: { pid: number; birthId: string };
+  protectedTreeProbeFailures?: Array<{ pid: number; birthId: string; rootPid: number; rootBirthId: string; jobName: string; guardianPid: number; guardianBirthId: string }>;
   protectedTrees: Array<
-    | { kind: 'windows-job'; pid: number; birthId: string; guardianPid?: number; guardianBirthId?: string; jobName: string; state: 'enrolling' | 'bound' }
+    | { kind: 'windows-job'; pid: number; birthId: string; guardianPid?: number; guardianBirthId?: string; guardianBinding?: string; jobName: string; state: 'enrolling' | 'bound' }
     | { kind: 'posix-process-group'; pid: number; birthId: string; processGroupId: number; state: 'bound' }
     | { kind: 'windows-native-job'; mutexName: string; token: string; statePath: string; jobName: string; hostPid: number; hostBirthId: string; identity: NativeMergeRunIdentity; state: 'bound' }
   >;
@@ -258,8 +443,18 @@ interface ScopedMeshLockOwnerRecord {
     runIdentity?: NativeMergeRunIdentity;
     ownerContext?: MeshLockOwnerContext;
     protectedChildren: Array<{ pid: number; birthId: string; state: 'registered' }>;
+    pendingProtectedChildren?: ScopedMeshLockOwnerRecord['pendingProtectedChildren'];
+    guardianCommitError?: string;
+    protectedTreeScanFailureScope?: ScopedMeshLockOwnerRecord['protectedTreeScanFailureScope'];
+    protectedTreeScanGaps?: ScopedMeshLockOwnerRecord['protectedTreeScanGaps'];
+    protectedTreeUnscopedScanError?: string;
+    protectedTreeProbeFailure?: ScopedMeshLockOwnerRecord['protectedTreeProbeFailure'];
+    protectedTreeProbeFailures?: ScopedMeshLockOwnerRecord['protectedTreeProbeFailures'];
     protectedTrees: ScopedMeshLockOwnerRecord['protectedTrees'];
     releaseRequested: boolean;
+    guardianExitProofProtocol?: ScopedMeshLockOwnerRecord['guardianExitProofProtocol'];
+    processExitWitnessProtocol?: ScopedMeshLockOwnerRecord['processExitWitnessProtocol'];
+    guardianSealDecision?: ScopedMeshLockOwnerRecord['guardianSealDecision'];
     confirmedAt: string;
   };
 }
@@ -341,6 +536,8 @@ export class MeshFileLock {
   readonly lockPath: string;
   readonly lockDomain?: NativeMergeRunIdentity['lockDomain'];
   private activeLease?: MeshLockLease;
+  private closingRepositoryLease?: MeshLockLease;
+  private readonly repositoryReleaseLeases = new WeakMap<() => void, MeshLockLease>();
   private activeNativeLease?: NativeMeshLockLease;
   private activeNativeCleanupLease?: NativeCleanupLockLease;
   private activeWindowsTaskLock?: { lock: WindowsTaskLock; release: () => Promise<void> };
@@ -349,10 +546,21 @@ export class MeshFileLock {
     this.lockDomain = lockDomain;
   }
 
-  private writeOwnerRecord(ownerFile: string, record: ScopedMeshLockOwnerRecord): void {
+  private writeOwnerRecord(ownerFile: string, record: ScopedMeshLockOwnerRecord, durable = false): void {
     const temp = `${ownerFile}.${process.pid}.${record.token}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(record));
-    fs.renameSync(temp, ownerFile);
+    if (durable) {
+      const fd = fs.openSync(temp, 'w');
+      try { fs.writeFileSync(fd, JSON.stringify(record)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    } else fs.writeFileSync(temp, JSON.stringify(record));
+    const original = readOptionalText(ownerFile);
+    for (let attempt = 0; ; attempt++) {
+      try { fs.renameSync(temp, ownerFile); break; }
+      catch (error: any) {
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 19) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        if (readOptionalText(ownerFile) !== original) throw new Error('Repository owner changed during atomic publication retry.');
+      }
+    }
   }
 
   private retireOwnerRecord(lease: MeshLockLease): boolean {
@@ -394,27 +602,184 @@ export class MeshFileLock {
     if (lease.lockDomain?.kind !== 'repository' || lease.protectedTreeWatcher) return;
     const timer = setInterval(() => {
       if (lease.protectedTreeScanActive) return;
-      lease.protectedTreeScanActive = true;
-      void (async () => {
+      void this.scanProtectedTrees(lease);
+    }, 25);
+    timer.unref?.();
+    lease.protectedTreeWatcher = timer;
+  }
+
+  private async scanProtectedTrees(lease: MeshLockLease, finalScan = false): Promise<boolean> {
+    if (lease.protectedTreeScanActive) return false;
+    lease.protectedTreeScanActive = true;
         try {
           const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
-          if (owner?.token !== lease.token || owner?.channelPath !== lease.channelPath || owner?.lockDomain?.kind !== 'repository') return;
+          if (owner?.token !== lease.token || owner?.channelPath !== lease.channelPath || owner?.lockDomain?.kind !== 'repository' ||
+              !Array.isArray(owner.protectedTrees) || !Array.isArray(owner.protectedChildren)) throw new Error('Repository owner changed or its process records are incomplete during scanning.');
+          await this.replayGuardianCommitNotifications(lease);
+          if (owner.pendingProtectedChildren !== undefined && !Array.isArray(owner.pendingProtectedChildren)) throw new Error('Repository pending process identities are malformed.');
+          let pendingUnresolved = false;
+          if (owner.pendingProtectedChildren?.length) {
+            try { await this.registerPendingProtectedChildren(lease); }
+            catch (error) { if (error instanceof GuardianCommitNotificationError) throw error; pendingUnresolved = true; }
+          }
+          const refreshed = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+          if (refreshed?.token !== lease.token || refreshed?.channelPath !== lease.channelPath ||
+              (refreshed.pendingProtectedChildren !== undefined && !Array.isArray(refreshed.pendingProtectedChildren))) {
+            throw new Error('Repository owner changed during protected process registration.');
+          }
+          if (refreshed.protectedTreePendingError && refreshed.protectedTreeScanError === refreshed.protectedTreePendingError) {
+            delete refreshed.protectedTreeScanError;
+            delete refreshed.protectedTreePendingError;
+            this.writeOwnerRecord(lease.ownerFile, refreshed);
+          }
+          Object.assign(owner, refreshed);
           const known = new Map<string, { pid: number; birthId: string }>();
           const recoveryRoots = new Set<string>();
-          if (owner.protectedTreeScanError && process.platform === 'win32') {
-            for (const tree of owner.protectedTrees as ScopedMeshLockOwnerRecord['protectedTrees']) {
-              if (tree.kind !== 'windows-job') continue;
-              const root = tree.pid + ':' + tree.birthId;
-              recoveryRoots.add(root);
-              known.set(root, { pid: tree.pid, birthId: tree.birthId });
+          if ((owner.protectedTreeScanError || owner.protectedTreeProbeFailure !== undefined || owner.protectedTreeProbeFailures !== undefined || owner.protectedTreeScanGaps !== undefined ||
+              owner.protectedTreeUnscopedScanError !== undefined || owner.protectedTreeScanFailureScope !== undefined) && process.platform === 'win32') {
+            if (owner.protectedTreeScanGaps !== undefined && !Array.isArray(owner.protectedTreeScanGaps)) throw new Error('Repository scan gap list is malformed.');
+            for (const gap of owner.protectedTreeScanGaps || []) {
+              if (!Number.isSafeInteger(gap?.pid) || gap.pid <= 0 || typeof gap.birthId !== 'string' || !gap.birthId ||
+                  !Number.isSafeInteger(gap.rootPid) || !gap.rootBirthId || !gap.jobName || !gap.guardianPid || !gap.guardianBirthId ||
+                  !owner.protectedTrees.some((tree: any) => tree.kind === 'windows-job' && tree.state === 'bound' && tree.pid === gap.rootPid &&
+                    tree.birthId === gap.rootBirthId && tree.jobName === gap.jobName && tree.guardianPid === gap.guardianPid && tree.guardianBirthId === gap.guardianBirthId)) {
+                throw new Error('Repository scan gap is incomplete or mismatched.');
+              }
+              const key = gap.pid + ':' + gap.birthId;
+              recoveryRoots.add(key); known.set(key, { pid: gap.pid, birthId: gap.birthId });
+            }
+            const scope = owner.protectedTreeScanFailureScope;
+            if (scope !== undefined) {
+              if (!Number.isSafeInteger(scope?.pid) || scope.pid <= 0 || typeof scope.birthId !== 'string' || !scope.birthId) throw new Error('Repository scan failure scope is malformed.');
+              const matchesTree = owner.protectedTrees.some((tree: any) => tree.kind === 'windows-job' && tree.pid === scope.pid && tree.birthId === scope.birthId);
+              const matchesWitness = owner.protectedChildren.some((child: any) => child.pid === scope.pid && child.birthId === scope.birthId && child.witnessedBy &&
+                owner.protectedTrees.some((tree: any) => tree.kind === 'windows-job' && tree.state === 'bound' &&
+                  tree.pid === child.witnessedBy.rootPid && tree.birthId === child.witnessedBy.rootBirthId && tree.jobName === child.witnessedBy.jobName &&
+                  tree.guardianPid === child.witnessedBy.guardianPid && tree.guardianBirthId === child.witnessedBy.guardianBirthId));
+              if (!matchesTree && !matchesWitness) throw new Error('Repository scan failure scope is not bound to a protected tree.');
+              const key = scope.pid + ':' + scope.birthId;
+              recoveryRoots.add(key); known.set(key, { pid: scope.pid, birthId: scope.birthId });
+            }
+            const probeFailure = owner.protectedTreeProbeFailure;
+            if (owner.protectedTreeProbeFailures !== undefined && !Array.isArray(owner.protectedTreeProbeFailures)) throw new Error('Repository probe failures are malformed.');
+            for (const failure of owner.protectedTreeProbeFailures || []) {
+              if (!owner.protectedTrees.some((tree: any) => tree.kind === 'windows-job' && tree.state === 'bound' && tree.pid === failure.rootPid && tree.birthId === failure.rootBirthId && tree.jobName === failure.jobName && tree.guardianPid === failure.guardianPid && tree.guardianBirthId === failure.guardianBirthId) || failure.pid !== failure.rootPid || failure.birthId !== failure.rootBirthId) throw new Error('Repository probe failure binding is mismatched.');
+              const key = failure.pid + ':' + failure.birthId; recoveryRoots.add(key); known.set(key, failure);
+            }
+            if (probeFailure !== undefined) {
+              if (!Number.isSafeInteger(probeFailure?.pid) || probeFailure.pid <= 0 || typeof probeFailure.birthId !== 'string' || !probeFailure.birthId ||
+                  !owner.protectedTrees.some((tree: any) => tree.kind === 'windows-job' && tree.pid === probeFailure.pid && tree.birthId === probeFailure.birthId)) {
+                throw new Error('Repository scan probe failure is malformed or not bound to a protected root.');
+              }
+              const key = probeFailure.pid + ':' + probeFailure.birthId;
+              recoveryRoots.add(key); known.set(key, { pid: probeFailure.pid, birthId: probeFailure.birthId });
+            }
+            if ((!scope && !probeFailure && !(owner.protectedTreeProbeFailures || []).length && !(owner.protectedTreeScanGaps || []).length) || owner.protectedTreeUnscopedScanError !== undefined) {
+              for (const tree of owner.protectedTrees as ScopedMeshLockOwnerRecord['protectedTrees']) {
+                if (tree.kind !== 'windows-job') continue;
+                const root = tree.pid + ':' + tree.birthId;
+                recoveryRoots.add(root);
+                known.set(root, { pid: tree.pid, birthId: tree.birthId });
+              }
             }
           }
+          if (finalScan && owner.protectedTreeScanError && recoveryRoots.size === 0) throw new Error('Cannot clear a scan error without an exact recovery root.');
           for (const child of owner.protectedChildren as ScopedMeshLockOwnerRecord['protectedChildren']) {
             known.set(child.pid + ':' + child.birthId, child);
           }
           const discovered = new Map<string, { pid: number; birthId: string }>();
+          const successfulScans = new Set<string>();
+          const drained = new Set<string>();
+          if (finalScan && process.platform === 'win32') {
+            for (const tree of owner.protectedTrees) {
+              if (tree.kind !== 'windows-job' || !tree.guardianPid || !tree.guardianBirthId) continue;
+              try {
+                const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+                if (readOptionalText(prefix + '.drained') !== repositoryGuardianDrain(owner, this.lockPath, tree) ||
+                    probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'alive') continue;
+                drained.add(`${tree.pid}:${tree.birthId}`);
+                for (const child of owner.protectedChildren) if (child.witnessedBy?.rootPid === tree.pid && child.witnessedBy?.rootBirthId === tree.birthId) drained.add(`${child.pid}:${child.birthId}`);
+              } catch { /* Incomplete drain evidence cannot suppress a probe. */ }
+            }
+          }
           for (const [identity, { pid, birthId }] of known) {
-            if (!recoveryRoots.has(identity) && await probeProcessIdentityAsync(pid, birthId) !== 'alive') continue;
+            const state = await probeProcessIdentityAsync(pid, birthId);
+            const source = owner.protectedChildren.find((item: any) => item.pid === pid && item.birthId === birthId);
+            const tree = owner.protectedTrees.find((item: any) => item.kind === 'windows-job' && item.state === 'bound' &&
+              ((item.pid === pid && item.birthId === birthId) || (source?.witnessedBy?.rootPid === item.pid &&
+               source?.witnessedBy?.rootBirthId === item.birthId && source?.witnessedBy?.guardianPid === item.guardianPid &&
+               source?.witnessedBy?.guardianBirthId === item.guardianBirthId && source?.witnessedBy?.jobName === item.jobName)));
+            let anchored = false;
+            let witnessedExit = false;
+            if (process.platform === 'win32' && tree?.guardianPid && tree.guardianBirthId && probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) === 'alive') {
+              const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+              const marker = tree.pid === pid && tree.birthId === birthId ? prefix + '.bound' : prefix + `.accepted.${pid}.${birthId}`;
+              const expected = tree.pid === pid && tree.birthId === birthId ? `${pid}:${birthId}:${tree.jobName}` :
+                `${pid}:${birthId}:${tree.guardianPid}:${tree.guardianBirthId}:${tree.jobName}`;
+              anchored = readOptionalText(marker)?.trim() === expected;
+              if (anchored) {
+                const name = `${pid}.${birthId}`;
+                witnessedExit = readOptionalText(prefix + '.observed-exit.' + name) ===
+                  `${tree.guardianBinding}|${name}|${tree.guardianPid}|${tree.guardianBirthId}|${tree.jobName}`;
+              }
+            }
+            const hasExactGap = (owner.protectedTreeScanFailureScope?.pid === pid && owner.protectedTreeScanFailureScope?.birthId === birthId) ||
+              (owner.protectedTreeScanGaps || []).some((gap: any) => gap.pid === pid && gap.birthId === birthId);
+            const witnessedProbeRecovery = anchored && witnessedExit && !hasExactGap && ((owner.protectedTreeProbeFailure?.pid === pid && owner.protectedTreeProbeFailure?.birthId === birthId) || (owner.protectedTreeProbeFailures || []).some((entry: any) => entry.pid === pid && entry.birthId === birthId));
+            const drainedIdentity = finalScan && !hasExactGap && drained.has(identity);
+            if ((finalScan && !drainedIdentity && !witnessedProbeRecovery && state === 'unknown') || (recoveryRoots.has(identity) && state !== 'alive' && !witnessedProbeRecovery)) {
+              if ((owner.protectedTreeScanFailureScope?.pid === pid && owner.protectedTreeScanFailureScope?.birthId === birthId) ||
+                  (owner.protectedTreeScanGaps || []).some((gap: any) => gap.pid === pid && gap.birthId === birthId)) {
+                throw new UnresolvedScopedRepositoryScanGap(`Cannot resolve repository scan gap for ${pid}/${birthId}: the recorded process is ${state}.`);
+              }
+              throw new RepositoryScanProbeUnavailable(pid, birthId, state);
+            }
+            if (!recoveryRoots.has(identity) && state !== 'alive' && !drainedIdentity) continue;
+            if (!recoveryRoots.has(identity) && owner.protectedTrees.some((tree: any) => tree.kind === 'windows-job' &&
+                tree.guardianPid === pid && tree.guardianBirthId === birthId)) continue;
+            if (process.platform === 'win32' && (state === 'alive' || drainedIdentity || witnessedProbeRecovery)) {
+              let pendingFound = false;
+              let snapshot;
+              try {
+                snapshot = await sampleWindowsRepositoryDescendantIdentities(pid, birthId, anchored);
+                if (anchored && probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'alive') throw new Error('Repository guardian exited during the anchored process snapshot.');
+              }
+              catch (error) { if (snapshot) releaseWindowsRepositorySnapshot(snapshot); throw new ScopedRepositoryScanError(pid, birthId, error); }
+              try {
+              successfulScans.add(identity);
+              for (const descendant of snapshot) {
+                if (!Number.isSafeInteger(descendant.pid) || !descendant.birthId) throw new Error('Windows snapshot returned an incomplete process identity.');
+                const latest = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+                if (latest?.token !== lease.token || latest?.channelPath !== lease.channelPath || latest?.lockDomain?.kind !== 'repository' ||
+                    !Array.isArray(latest.protectedChildren) || !Array.isArray(latest.protectedTrees) ||
+                    (latest.pendingProtectedChildren !== undefined && !Array.isArray(latest.pendingProtectedChildren))) throw new Error('Repository owner changed before descendant registration.');
+                if (latest.protectedChildren.some((item: any) => item.pid === descendant.pid && item.birthId === descendant.birthId)) continue;
+                if (latest.pendingProtectedChildren === undefined && !finalScan) {
+                  // Records created before the witness protocol retain their
+                  // legacy conservative PID verification path.
+                  discovered.set(descendant.pid + ':' + descendant.birthId, { pid: descendant.pid, birthId: descendant.birthId });
+                  continue;
+                }
+                const tree = latest.protectedTrees.find((item: any) => item.kind === 'windows-job' && item.pid === pid && item.birthId === birthId);
+                const pending = latest.pendingProtectedChildren || [];
+                if (!pending.some((item: any) => item.pid === descendant.pid && item.birthId === descendant.birthId)) {
+                  pending.push({ pid: descendant.pid, birthId: descendant.birthId, sourcePid: pid, sourceBirthId: birthId,
+                    ...(tree?.jobName ? { jobName: tree.jobName } : {}),
+                    candidateTrees: latest.protectedTrees.filter((item: any) => item.kind === 'windows-job')
+                      .map((item: any) => ({ pid: item.pid, birthId: item.birthId, jobName: item.jobName })) });
+                }
+                latest.pendingProtectedChildren = pending;
+                this.writeOwnerRecord(lease.ownerFile, latest);
+                lease.ownerRecord = latest;
+                pendingFound = true;
+              }
+              if (pendingFound) {
+                try { await this.registerPendingProtectedChildren(lease); }
+                catch (error) { if (error instanceof GuardianCommitNotificationError) throw error; pendingUnresolved = true; }
+              }
+              } finally { releaseWindowsRepositorySnapshot(snapshot); }
+              continue;
+            }
             for (const descendant of await collectDescendantsAsync(pid, birthId)) {
               const ids = await getProcessBirthIds([descendant]);
               const childBirth = ids.get(descendant);
@@ -427,27 +792,244 @@ export class MeshFileLock {
             }
           }
           const latest = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
-          if (latest?.token !== lease.token || latest?.channelPath !== lease.channelPath || latest?.lockDomain?.kind !== 'repository') return;
-          const children = Array.isArray(latest.protectedChildren) ? latest.protectedChildren : [];
+          if (latest?.token !== lease.token || latest?.channelPath !== lease.channelPath || latest?.lockDomain?.kind !== 'repository' ||
+              !Array.isArray(latest.protectedChildren)) throw new Error('Repository owner changed or its process records are incomplete during scan commit.');
+          const children = latest.protectedChildren;
+          if (latest.pendingProtectedChildren?.length || pendingUnresolved && !Array.isArray(latest.pendingProtectedChildren)) {
+            throw new GuardianPendingRegistrationError('Repository owner has unconfirmed protected process identities.');
+          }
           for (const { pid, birthId } of discovered.values()) {
             if (!children.some((item: any) => item.pid === pid && item.birthId === birthId)) {
+              // No new-style guardian ACK exists yet. Do not close admission
+              // after discovering an identity that has not been registered.
+              if (finalScan) throw new Error(`Final repository scan found an unacknowledged child ${pid}/${birthId}.`);
               children.push({ pid, birthId, state: 'registered' });
             }
           }
           latest.protectedChildren = children;
+          if (latest.protectedTreeScanFailureScope || latest.protectedTreeScanGaps?.length || latest.protectedTreeUnscopedScanError !== undefined) throw new UnresolvedScopedRepositoryScanGap('A repository scan gap requires durable guardian coverage before it can be cleared.');
+          if (latest.protectedTreeProbeFailure) {
+            const probe = latest.protectedTreeProbeFailure;
+            if (!successfulScans.has(probe.pid + ':' + probe.birthId)) throw new RepositoryScanProbeUnavailable(probe.pid, probe.birthId, 'not successfully rescanned');
+            delete latest.protectedTreeProbeFailure;
+          }
+          if (latest.protectedTreeProbeFailures !== undefined) {
+            if (!Array.isArray(latest.protectedTreeProbeFailures) || latest.protectedTreeProbeFailures.some((entry: any) => !successfulScans.has(entry.pid + ':' + entry.birthId))) throw new Error('Repository probe failures remain unresolved.');
+            delete latest.protectedTreeProbeFailures;
+          }
           delete latest.protectedTreeScanError;
           this.writeOwnerRecord(lease.ownerFile, latest);
           lease.ownerRecord = latest;
+          return true;
         } catch (error) {
           try {
             const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
-            if (owner?.token === lease.token) { owner.protectedTreeScanError = String((error as Error)?.message || error); this.writeOwnerRecord(lease.ownerFile, owner); }
+            if (owner?.token === lease.token) {
+              if (error instanceof GuardianCommitNotificationError) {
+                if (!owner.guardianCommitError) {
+                  owner.guardianCommitError = error.message;
+                  owner.guardianCommitErrorIdentity = error.identity;
+                }
+              }
+              else {
+                const existingScope = owner.protectedTreeScanFailureScope;
+                if (error instanceof RepositoryScanProbeUnavailable) {
+                  const tree = owner.protectedTrees.find((item: any) => item.kind === 'windows-job' && item.state === 'bound' && item.pid === error.pid && item.birthId === error.birthId && item.guardianPid && item.guardianBirthId && item.jobName);
+                  if (!tree || (owner.protectedTreeProbeFailures !== undefined && !Array.isArray(owner.protectedTreeProbeFailures))) owner.protectedTreeUnscopedScanError ||= 'Repository probe failure cannot be bound to its guardian.';
+                  else {
+                    owner.protectedTreeProbeFailures ||= [];
+                    if (!owner.protectedTreeProbeFailures.some((item: any) => item.pid === error.pid && item.birthId === error.birthId)) owner.protectedTreeProbeFailures.push({ pid: error.pid, birthId: error.birthId, rootPid: tree.pid, rootBirthId: tree.birthId, jobName: tree.jobName, guardianPid: tree.guardianPid, guardianBirthId: tree.guardianBirthId });
+                  }
+                } else if (error instanceof ScopedRepositoryScanError) {
+                  if (owner.protectedTreeScanGaps !== undefined && !Array.isArray(owner.protectedTreeScanGaps)) {
+                    owner.protectedTreeUnscopedScanError ||= 'Repository scan gap list is malformed.';
+                  } else {
+                    const gaps = owner.protectedTreeScanGaps || [];
+                    const remember = (pid: number, birthId: string, message: string) => {
+                      if (gaps.some((gap: any) => gap.pid === pid && gap.birthId === birthId)) return;
+                      let tree = (owner.protectedTrees || []).find((item: any) => item.kind === 'windows-job' && item.state === 'bound' && item.pid === pid && item.birthId === birthId);
+                      if (!tree) {
+                        const source = (owner.protectedChildren || []).find((item: any) => item.pid === pid && item.birthId === birthId && item.witnessedBy);
+                        const witness = source?.witnessedBy;
+                        if (witness) tree = (owner.protectedTrees || []).find((item: any) => item.kind === 'windows-job' && item.state === 'bound' &&
+                          item.pid === witness.rootPid && item.birthId === witness.rootBirthId && item.jobName === witness.jobName &&
+                          item.guardianPid === witness.guardianPid && item.guardianBirthId === witness.guardianBirthId);
+                      }
+                      gaps.push({ pid, birthId, ...(tree ? { rootPid: tree.pid, rootBirthId: tree.birthId, jobName: tree.jobName,
+                        guardianPid: tree.guardianPid, guardianBirthId: tree.guardianBirthId } : {}), error: message });
+                      if (!tree?.guardianPid || !tree?.guardianBirthId) owner.protectedTreeUnscopedScanError ||= 'A scan failure could not be bound to an exact repository guardian.';
+                    };
+                    if (existingScope?.pid && existingScope?.birthId) remember(existingScope.pid, existingScope.birthId, String(owner.protectedTreeScanError || 'Previously recorded scan failure.'));
+                    else if (owner.protectedTreeScanError && !gaps.length) owner.protectedTreeUnscopedScanError ||= String(owner.protectedTreeScanError);
+                    remember(error.pid, error.birthId, error.message);
+                    owner.protectedTreeScanGaps = gaps;
+                    if (!existingScope && !owner.protectedTreeScanError) owner.protectedTreeScanFailureScope = { pid: error.pid, birthId: error.birthId };
+                  }
+                } else if (!(error instanceof UnresolvedScopedRepositoryScanGap) && !(error instanceof GuardianPendingRegistrationError)) {
+                  owner.protectedTreeUnscopedScanError ||= String((error as Error)?.message || error);
+                }
+                const message = String((error as Error)?.message || error);
+                if (error instanceof GuardianPendingRegistrationError) {
+                  if (!owner.protectedTreeScanError || owner.protectedTreeScanError === owner.protectedTreePendingError) {
+                    owner.protectedTreePendingError = message;
+                    owner.protectedTreeScanError = message;
+                  }
+                } else owner.protectedTreeScanError = message;
+              }
+              this.writeOwnerRecord(lease.ownerFile, owner);
+            }
           } catch {}
+          return false;
         } finally { lease.protectedTreeScanActive = false; }
-      })();
-    }, 25);
-    timer.unref?.();
-    lease.protectedTreeWatcher = timer;
+  }
+
+  private async registerPendingProtectedChildren(lease: MeshLockLease): Promise<void> {
+    // Publish every exact, unambiguous binding before waiting on any one
+    // candidate. A missing PID must not prevent another live process from
+    // reaching its guardian while its identity can still be held.
+    const initial = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+    if (initial.token !== lease.token || initial.channelPath !== lease.channelPath || initial.lockDomain?.kind !== 'repository' ||
+        !Array.isArray(initial.pendingProtectedChildren) || !Array.isArray(initial.protectedChildren) || !Array.isArray(initial.protectedTrees)) {
+      throw new Error('Repository pending registration owner is incomplete or changed.');
+    }
+    for (const candidate of initial.pendingProtectedChildren) {
+      const trees = initial.protectedTrees.filter((tree): tree is Extract<ScopedMeshLockOwnerRecord['protectedTrees'][number], { kind: 'windows-job' }> =>
+        tree.kind === 'windows-job' && tree.state === 'bound' && !!tree.guardianPid && !!tree.guardianBirthId &&
+        Array.isArray(candidate.candidateTrees) && candidate.candidateTrees.some(item => item.jobName === tree.jobName && item.pid === tree.pid && item.birthId === tree.birthId) &&
+        (!candidate.jobName || tree.jobName === candidate.jobName) &&
+        ((candidate.sourcePid === tree.pid && candidate.sourceBirthId === tree.birthId) || initial.protectedChildren.some(item =>
+          item.pid === candidate.sourcePid && item.birthId === candidate.sourceBirthId && item.witnessedBy?.jobName === tree.jobName &&
+          item.witnessedBy?.rootPid === tree.pid && item.witnessedBy?.rootBirthId === tree.birthId &&
+          item.witnessedBy?.guardianPid === tree.guardianPid && item.witnessedBy?.guardianBirthId === tree.guardianBirthId)));
+      if (trees.length !== 1 || !Number.isSafeInteger(candidate.pid) || candidate.pid <= 0 || !/^\d+$/.test(candidate.birthId)) continue;
+      const tree = trees[0];
+      if (probeProcessIdentity(tree.guardianPid!, tree.guardianBirthId!) !== 'alive') continue;
+      const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+      const name = candidate.pid + '.' + candidate.birthId;
+      const request = prefix + '.register.' + name;
+      if (!fs.existsSync(request) && !fs.existsSync(prefix + '.accepted.' + name)) {
+        const temp = prefix + '.registration-new.' + crypto.randomUUID();
+        fs.writeFileSync(temp, 'register', { flag: 'wx' });
+        fs.renameSync(temp, request);
+      }
+    }
+    const attempted = new Set<string>();
+    while (true) {
+      const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+      if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || owner.lockDomain?.kind !== 'repository' ||
+          !Array.isArray(owner.protectedTrees) || !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.pendingProtectedChildren)) {
+        throw new Error('Repository pending registration owner is incomplete or changed.');
+      }
+      const candidate = owner.pendingProtectedChildren.find(item => !attempted.has(JSON.stringify(item)));
+      if (!candidate) {
+        if (owner.pendingProtectedChildren.length) throw new Error('Repository owner has unconfirmed protected process identities.');
+        return;
+      }
+      attempted.add(JSON.stringify(candidate));
+      const candidates = owner.protectedTrees.filter((tree): tree is Extract<ScopedMeshLockOwnerRecord['protectedTrees'][number], { kind: 'windows-job' }> =>
+        tree.kind === 'windows-job' && tree.state === 'bound' && !!tree.guardianPid && !!tree.guardianBirthId &&
+        Array.isArray(candidate.candidateTrees) && candidate.candidateTrees.some(item => item.jobName === tree.jobName && item.pid === tree.pid && item.birthId === tree.birthId) &&
+        (!candidate.jobName || tree.jobName === candidate.jobName) &&
+        ((candidate.sourcePid === tree.pid && candidate.sourceBirthId === tree.birthId) || owner.protectedChildren.some(item =>
+          item.pid === candidate.sourcePid && item.birthId === candidate.sourceBirthId && item.witnessedBy?.jobName === tree.jobName &&
+          item.witnessedBy?.rootPid === tree.pid && item.witnessedBy?.rootBirthId === tree.birthId &&
+          item.witnessedBy?.guardianPid === tree.guardianPid && item.witnessedBy?.guardianBirthId === tree.guardianBirthId)));
+      if (candidates.length !== 1) continue;
+      const tree = candidates[0];
+      const guardianState = tree.guardianPid && tree.guardianBirthId ? probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) : 'unknown';
+      if (!Number.isSafeInteger(candidate.pid) || candidate.pid <= 0 || !/^\d+$/.test(candidate.birthId) ||
+          !tree.guardianPid || !tree.guardianBirthId || guardianState !== 'alive') {
+        continue;
+      }
+      const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+      const name = candidate.pid + '.' + candidate.birthId;
+      const request = prefix + '.register.' + name;
+      const accepted = prefix + '.accepted.' + name;
+      if (!fs.existsSync(request) && !fs.existsSync(accepted)) {
+        const temp = prefix + '.registration-new.' + crypto.randomUUID();
+        fs.writeFileSync(temp, 'register', { flag: 'wx' });
+        fs.renameSync(temp, request);
+      }
+      const expected = `${candidate.pid}:${candidate.birthId}:${tree.guardianPid}:${tree.guardianBirthId}:${tree.jobName}`;
+      const deadline = Date.now() + CHILD_ACK_TIMEOUT_MS;
+      while (Date.now() < deadline && !fs.existsSync(accepted)) {
+        const unconfirmed = readOptionalText(prefix + '.unconfirmed.' + name);
+        if (unconfirmed?.startsWith(`${tree.guardianBinding}|${name}|${tree.jobName}|${tree.guardianPid}|${tree.guardianBirthId}|`)) break;
+        if (probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'alive') break;
+        await sleep(25);
+      }
+      if (readOptionalText(accepted)?.trim() !== expected || probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'alive') {
+        // Even an invalid or mismatched unconfirmed marker leaves this exact
+        // identity pending; it is never an ACK or exit proof.
+        continue;
+      }
+      const latest = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+      if (latest.token !== lease.token || latest.channelPath !== lease.channelPath || !Array.isArray(latest.pendingProtectedChildren) ||
+          !Array.isArray(latest.protectedChildren) || !Array.isArray(latest.protectedTrees) ||
+          !latest.pendingProtectedChildren.some(item => JSON.stringify(item) === JSON.stringify(candidate)) ||
+          !latest.protectedTrees.some(item => item.kind === 'windows-job' && item.pid === tree.pid && item.birthId === tree.birthId &&
+            item.jobName === tree.jobName && item.guardianPid === tree.guardianPid && item.guardianBirthId === tree.guardianBirthId && item.state === 'bound')) {
+        throw new Error('Repository owner or guardian changed before registration commit.');
+      }
+      if (!latest.protectedChildren.some(item => item.pid === candidate.pid && item.birthId === candidate.birthId)) {
+        latest.protectedChildren.push({ pid: candidate.pid, birthId: candidate.birthId, state: 'registered', witnessedBy: {
+          guardianPid: tree.guardianPid, guardianBirthId: tree.guardianBirthId, jobName: tree.jobName, rootPid: tree.pid, rootBirthId: tree.birthId,
+        } });
+      }
+      latest.pendingProtectedChildren.splice(latest.pendingProtectedChildren.findIndex(item => JSON.stringify(item) === JSON.stringify(candidate)), 1);
+      this.writeOwnerRecord(lease.ownerFile, latest);
+      lease.ownerRecord = latest;
+      this.publishGuardianCommit(prefix, name);
+    }
+  }
+
+  private publishGuardianCommit(prefix: string, name: string): void {
+    const committed = prefix + '.committed.' + name;
+    if (fs.existsSync(committed)) {
+      if (readOptionalText(committed)?.trim() !== 'committed') throw new GuardianCommitNotificationError(`Guardian commit marker for ${name} is invalid.`, name);
+      return;
+    }
+    const temp = prefix + '.commit-new.' + crypto.randomUUID();
+    try {
+      fs.writeFileSync(temp, 'committed', { flag: 'wx' });
+      fs.renameSync(temp, committed);
+    } catch (error) {
+      try { fs.unlinkSync(temp); } catch {}
+      throw new GuardianCommitNotificationError(`Guardian commit notification for ${name} failed: ${String((error as Error)?.message || error)}`, name);
+    }
+  }
+
+  private async replayGuardianCommitNotifications(lease: MeshLockLease): Promise<void> {
+    const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+    if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || owner.lockDomain?.kind !== 'repository' ||
+        !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.protectedTrees)) throw new GuardianCommitNotificationError('Repository owner changed before guardian commit replay.');
+    const verifiedBindings = new Set<string>();
+    for (const child of owner.protectedChildren) {
+      const binding = child.witnessedBy;
+      if (!binding) continue;
+      const trees = owner.protectedTrees.filter(tree => tree.kind === 'windows-job' && tree.state === 'bound' && tree.pid === binding.rootPid &&
+        tree.birthId === binding.rootBirthId && tree.jobName === binding.jobName && tree.guardianPid === binding.guardianPid && tree.guardianBirthId === binding.guardianBirthId);
+      if (trees.length !== 1 || !Number.isSafeInteger(child.pid) || !/^\d+$/.test(child.birthId)) throw new GuardianCommitNotificationError('Repository guardian commit binding is incomplete or mismatched.', child.pid + '.' + child.birthId);
+      const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, binding.rootPid, binding.rootBirthId);
+      const name = child.pid + '.' + child.birthId;
+      const accepted = `${child.pid}:${child.birthId}:${binding.guardianPid}:${binding.guardianBirthId}:${binding.jobName}`;
+      if (readOptionalText(prefix + '.accepted.' + name)?.trim() !== accepted) throw new GuardianCommitNotificationError(`Guardian acknowledgement for ${name} is missing or mismatched.`, name);
+      if (!fs.existsSync(prefix + '.committed.' + name) && probeProcessIdentity(binding.guardianPid, binding.guardianBirthId) !== 'alive') {
+        throw new GuardianCommitNotificationError(`Guardian for ${name} is not available for commit replay.`, name);
+      }
+      this.publishGuardianCommit(prefix, name);
+      verifiedBindings.add(name);
+    }
+    if (owner.guardianCommitError) {
+      if (!owner.guardianCommitErrorIdentity || !verifiedBindings.has(owner.guardianCommitErrorIdentity)) throw new GuardianCommitNotificationError('Guardian commit error has no remaining verifiable binding.');
+      const latest = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+      if (latest.token !== lease.token || latest.channelPath !== lease.channelPath || JSON.stringify(latest.protectedChildren) !== JSON.stringify(owner.protectedChildren) ||
+          JSON.stringify(latest.protectedTrees) !== JSON.stringify(owner.protectedTrees)) throw new GuardianCommitNotificationError('Repository owner changed during guardian commit replay.');
+      delete latest.guardianCommitError;
+      delete latest.guardianCommitErrorIdentity;
+      this.writeOwnerRecord(lease.ownerFile, latest);
+      lease.ownerRecord = latest;
+    }
   }
 
   private stopProtectedTreeWatcher(lease: MeshLockLease): void {
@@ -477,7 +1059,25 @@ export class MeshFileLock {
     if (current?.token !== lease.token || current?.channelPath !== lease.channelPath || current?.lockPath !== this.lockPath ||
         current?.lockDomain?.kind !== 'repository' || lockPathKey(current.lockDomain.commonDir || '') !== lockPathKey(lease.lockDomain.commonDir) ||
         current?.releaseRequested !== true || !Array.isArray(current?.protectedChildren) || !Array.isArray(current?.protectedTrees) || current?.protectedTreeScanError) return false;
-    if (!lease.helperPid || !lease.helperBirthId || await this.waitForIdentityExit(lease.helperPid, lease.helperBirthId, timeoutMs) !== 'exited') return false;
+    if (!lease.helperPid || !lease.helperBirthId) return false;
+    if (current.processExitWitnessProtocol === undefined && await this.waitForIdentityExit(lease.helperPid, lease.helperBirthId, timeoutMs) !== 'exited') return false;
+    if (current.processExitWitnessProtocol !== undefined && current.guardianExitProofProtocol === undefined) {
+      const deadline = Date.now() + timeoutMs;
+      while (!repositoryWitnessConfirmed(current, this.lockPath, 'helper', lease.helperPid, lease.helperBirthId)) {
+        if (Date.now() >= deadline) return false;
+        await sleep(25);
+      }
+    }
+    if (current.guardianExitProofProtocol !== undefined) {
+      const deadline = Date.now() + timeoutMs;
+      do {
+        if (verifyScopedRepositoryOwnerExitReceipt(current, this.lockPath, lease.lockDomain).confirmed) return true;
+        if (Date.now() >= deadline) return false;
+        await sleep(25);
+        try { current = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')); } catch { return false; }
+        if (current?.token !== lease.token || current?.channelPath !== lease.channelPath) return this.confirmRepositoryLeaseSubtreeExit(lease, Math.max(0, deadline - Date.now()));
+      } while (true);
+    }
     const ownerState = await probeProcessIdentityAsync(current.ownerPid, current.ownerBirthId);
     if (ownerState !== 'exited' && current.releaseRequested !== true) return false;
     for (const child of current.protectedChildren) {
@@ -503,7 +1103,38 @@ export class MeshFileLock {
     const exactChannel = typeof previous?.channelPath === 'string' &&
       lockPathKey(previous.channelPath).startsWith(`${lockPathKey(this.lockPath)}.`) &&
       typeof previous?.token === 'string' && lockPathKey(previous.channelPath) === lockPathKey(`${this.lockPath}.${previous.token}`);
+    if (previous?.guardianExitProofProtocol !== undefined) {
+      if (!previous?.helperPid || !previous?.helperBirthId || (previous.processExitWitnessProtocol === undefined && await this.waitForIdentityExit(previous.helperPid, previous.helperBirthId, timeoutMs) !== 'exited')) {
+        throw new Error('Prior repository helper exit is unconfirmed; the domain remains quarantined.');
+      }
+      const deadline = Date.now() + timeoutMs;
+      let proof = verifyScopedRepositoryOwnerExitReceipt(previous, this.lockPath, domain);
+      while (!proof.confirmed && previous.processExitWitnessProtocol !== undefined && Date.now() < deadline) {
+        await sleep(25);
+        proof = verifyScopedRepositoryOwnerExitReceipt(previous, this.lockPath, domain);
+      }
+      if (!proof.confirmed) throw new Error(`Prior repository exit receipt is not confirmed: ${proof.reason || 'unknown proof failure'}.`);
+      const current = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+      if (current?.token !== previous.token || current?.channelPath !== previous.channelPath) throw new Error('Prior repository owner changed during exit verification; the domain remains quarantined.');
+      return previous as ScopedMeshLockOwnerRecord;
+    }
+    if (previous?.protectedTreeScanFailureScope !== undefined) {
+      throw new Error('Prior repository scoped scan gap requires durable guardian coverage; the domain remains quarantined.');
+    }
+    if (previous?.protectedTreeScanGaps !== undefined && (!Array.isArray(previous.protectedTreeScanGaps) || previous.protectedTreeScanGaps.length > 0)) {
+      throw new Error('Prior repository scan gaps require durable guardian coverage; the domain remains quarantined.');
+    }
+    if (previous?.protectedTreeUnscopedScanError !== undefined) {
+      throw new Error('Prior repository unscoped scan error remains unresolved; the domain remains quarantined.');
+    }
+    if (previous?.protectedTreeProbeFailure !== undefined) {
+      throw new Error('Prior repository scan source identity remains unresolved; the domain remains quarantined.');
+    }
+    if (previous?.protectedTreeProbeFailures !== undefined && (!Array.isArray(previous.protectedTreeProbeFailures) || previous.protectedTreeProbeFailures.length)) throw new Error('Prior repository scan source identities remain unresolved; the domain remains quarantined.');
     if (previous?.protectedTreeScanError && Array.isArray(previous?.protectedTrees) && Array.isArray(previous?.protectedChildren)) {
+      if (previous.pendingProtectedChildren !== undefined && (!Array.isArray(previous.pendingProtectedChildren) || previous.pendingProtectedChildren.length > 0)) {
+        throw new Error('Prior repository owner has unconfirmed protected process identities; the domain remains quarantined.');
+      }
       // Rebuild a complete descendant snapshot from the durable root birth ID.
       // On Windows this can still discover children after the owner and root
       // have exited because process-table ancestry retains ParentProcessId.
@@ -534,6 +1165,10 @@ export class MeshFileLock {
       previous.runIdentity.runId === previous?.ownerContext?.runId && previous.runIdentity.operationId === previous?.ownerContext?.operationId &&
       previous.runIdentity.generation === previous?.ownerContext?.generation && previous.runIdentity.lockDomain?.kind === 'repository' &&
       lockPathKey(previous.runIdentity.lockDomain.commonDir || '') === lockPathKey(previous?.lockDomain?.commonDir || ''));
+    if (previous?.pendingProtectedChildren !== undefined && (!Array.isArray(previous.pendingProtectedChildren) || previous.pendingProtectedChildren.length > 0)) {
+      throw new Error('Prior repository owner has unconfirmed protected process identities; the domain remains quarantined.');
+    }
+    if (previous?.guardianCommitError) throw new Error('Prior repository guardian commit notification is unresolved; the domain remains quarantined.');
     if (previous?.version !== 1 || lockPathKey(previous?.lockPath || '') !== lockPathKey(this.lockPath) || previous?.lockDomain?.kind !== 'repository' ||
         !sameCommonDir || !exactChannel || !Number.isSafeInteger(previous?.ownerPid) || !previous?.ownerBirthId ||
         !Number.isSafeInteger(previous?.helperPid) || !previous?.helperBirthId ||
@@ -549,8 +1184,16 @@ export class MeshFileLock {
       ].filter(Boolean).join('; ');
       throw new Error(`Prior repository lock owner is missing an exact run, helper, domain, or protected-subtree receipt.${details ? ` ${details}` : ''}`);
     }
-    const helperState = await this.waitForIdentityExit(previous.helperPid, previous.helperBirthId, timeoutMs);
-    if (helperState !== 'exited') throw new Error(`Prior repository helper is ${helperState}; the domain remains quarantined.`);
+    if (previous.processExitWitnessProtocol !== undefined) {
+      const deadline = Date.now() + timeoutMs;
+      while (!repositoryWitnessConfirmed(previous, this.lockPath, 'helper', previous.helperPid, previous.helperBirthId)) {
+        if (Date.now() >= deadline) throw new Error('Prior repository helper exact exit witness is unavailable; the domain remains quarantined.');
+        await sleep(25);
+      }
+    } else {
+      const helperState = await this.waitForIdentityExit(previous.helperPid, previous.helperBirthId, timeoutMs);
+      if (helperState !== 'exited') throw new Error(`Prior repository helper is ${helperState}; the domain remains quarantined.`);
+    }
     for (const child of previous.protectedChildren) {
       if (!Number.isSafeInteger(child?.pid) || !child?.birthId || child?.state !== 'registered') {
         throw new Error('Prior repository lock has an incomplete protected-subtree identity; the domain remains quarantined.');
@@ -670,6 +1313,17 @@ export class MeshFileLock {
       runIdentity: lease.ownerRecord.runIdentity, ownerContext: lease.ownerRecord.ownerContext } : undefined;
   }
 
+  public confirmRepositoryHelperWitness(evidence: MeshLockHelperEvidence): boolean {
+    if (evidence.lockDomain?.kind !== 'repository' || !evidence.lockPath || !evidence.ownerToken || !evidence.pid || !evidence.birthId || lockPathKey(evidence.lockPath) !== lockPathKey(this.lockPath)) return false;
+    try {
+      const owner = JSON.parse(fs.readFileSync(`${this.lockPath}.owner.json`, 'utf8'));
+      return owner.token === evidence.ownerToken && owner.channelPath === evidence.channelPath && owner.helperPid === evidence.pid && owner.helperBirthId === evidence.birthId &&
+        owner.lockDomain?.kind === 'repository' && lockPathKey(owner.lockDomain.commonDir || '') === lockPathKey(evidence.lockDomain.commonDir) &&
+        JSON.stringify(owner.runIdentity) === JSON.stringify(evidence.runIdentity) && JSON.stringify(owner.ownerContext) === JSON.stringify(evidence.ownerContext) &&
+        repositoryWitnessConfirmed(owner, this.lockPath, 'helper', evidence.pid, evidence.birthId);
+    } catch { return false; }
+  }
+
   public confirmHelperExit(evidence: MeshLockHelperEvidence): boolean {
     if (evidence.lockDomain) {
       const domain = evidence.lockDomain;
@@ -699,8 +1353,7 @@ export class MeshFileLock {
       } catch { return false; }
     }
     if (!evidence.pid || !evidence.birthId) return false;
-    const state = probeProcessIdentity(evidence.pid, evidence.birthId);
-    if (state !== 'exited') return false;
+    if (evidence.lockDomain?.kind !== 'repository' && probeProcessIdentity(evidence.pid, evidence.birthId) !== 'exited') return false;
     const released = readOptionalText(`${evidence.channelPath}.released`)?.trim().split(':');
     if (released && (Number(released[0]) !== evidence.pid || released[1] !== evidence.birthId)) return false;
     if (evidence.lockDomain?.kind === 'repository') {
@@ -753,9 +1406,14 @@ export class MeshFileLock {
     }
     if (this.activeLease) {
       const lease = this.activeLease;
-      lease.releasePromise = this.waitForLeaseRelease(lease);
-      this.signalRelease(lease);
-      void lease.releasePromise.then(async (confirmed) => {
+      if (process.platform === 'win32' && lease.lockDomain?.kind === 'repository') {
+        this.beginRepositoryClose(lease);
+        this.startRepositoryReleaseAttempt(lease);
+      } else {
+        lease.releasePromise = this.waitForLeaseRelease(lease);
+        this.signalRelease(lease);
+      }
+      void lease.releasePromise!.then(async (confirmed) => {
         if (confirmed && await this.confirmRepositoryLeaseSubtreeExit(lease)) this.retireOwnerRecord(lease);
       });
       MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
@@ -769,6 +1427,17 @@ export class MeshFileLock {
     timeoutMs: number = CHILD_ACK_TIMEOUT_MS,
   ): Promise<boolean> {
     if (!release) return true;
+    const repositoryLease = this.repositoryReleaseLeases.get(release);
+    if (repositoryLease) {
+      if (this.activeLease === repositoryLease) {
+        try { release(); } catch { return false; }
+      } else if (repositoryLease.repositoryReleaseState === 'failed' && this.closingRepositoryLease === repositoryLease &&
+          (!this.activeLease || this.activeLease === repositoryLease) && !this.activeNativeLease && !this.activeNativeCleanupLease) {
+        if (repositoryLease.repositoryClosePublishError && !repositoryLease.repositoryClosingRegistrationError) this.beginRepositoryClose(repositoryLease);
+        this.startRepositoryReleaseAttempt(repositoryLease);
+      }
+      return this.confirmLeaseRelease(repositoryLease, timeoutMs);
+    }
     const native = this.activeNativeLease;
     if (native) {
       try { release(); } catch { return false; }
@@ -802,6 +1471,28 @@ export class MeshFileLock {
     const lease = this.activeLease;
     try { release(); } catch { return false; }
     if (!lease) return false;
+    return this.confirmLeaseRelease(lease, timeoutMs);
+  }
+
+  public repositoryReleaseDiagnostic(release: () => void): string {
+    const lease = this.repositoryReleaseLeases.get(release);
+    if (!lease) return 'no repository lease for release handle';
+    try {
+      const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+      const trees = (owner.protectedTrees || []).map((tree: any) => {
+        const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+        return { pid: tree.pid, birthId: tree.birthId, guardianPid: tree.guardianPid, guardianBirthId: tree.guardianBirthId,
+          drained: fs.existsSync(prefix + '.drained'), seal: fs.existsSync(prefix + '.seal'), proof: fs.existsSync(prefix + '.proof'),
+          exitWitness: tree.guardianPid && tree.guardianBirthId ? repositoryWitnessConfirmed(owner, this.lockPath, 'guardian', tree.guardianPid, tree.guardianBirthId, tree) : false };
+      });
+      return JSON.stringify({ token: lease.token, stage: lease.repositoryReleaseStage, state: lease.repositoryReleaseState,
+        scanError: owner.protectedTreeScanError, scanGaps: owner.protectedTreeScanGaps, probeFailure: owner.protectedTreeProbeFailure,
+        pending: owner.pendingProtectedChildren, commitError: owner.guardianCommitError,
+        helperExitWitness: lease.helperPid && lease.helperBirthId ? repositoryWitnessConfirmed(owner, this.lockPath, 'helper', lease.helperPid, lease.helperBirthId) : false, trees, owner });
+    } catch (error) { return JSON.stringify({ token: lease.token, stage: lease.repositoryReleaseStage, state: lease.repositoryReleaseState, error: String(error) }); }
+  }
+
+  private async confirmLeaseRelease(lease: MeshLockLease, timeoutMs: number): Promise<boolean> {
     const pending = lease.releasePromise;
     if (!pending) return false;
     let timer: NodeJS.Timeout | undefined;
@@ -810,8 +1501,10 @@ export class MeshFileLock {
     });
     const confirmed = await Promise.race([pending, timeout]);
     if (timer) clearTimeout(timer);
-    if (!confirmed) return false;
+    if (!confirmed) { if (lease.repositoryReleaseState === 'pending') lease.repositoryReleaseStage = `outer wait timed out during ${lease.repositoryReleaseStage || 'release'}`; return false; }
+    lease.repositoryReleaseStage = 'verify complete repository receipt';
     if (!await this.confirmRepositoryLeaseSubtreeExit(lease, timeoutMs)) return false;
+    lease.repositoryReleaseStage = 'retire owner';
     const retired = this.retireOwnerRecord(lease);
     if (retired) this.stopProtectedTreeWatcher(lease);
     return retired;
@@ -1124,14 +1817,29 @@ export class MeshFileLock {
         lockDomain: effectiveDomain, channelPath, ownerPid: process.pid, ownerBirthId: ownerBirthId || '', pid: process.pid, birthId: ownerBirthId || '',
         helperPid: helperPid || 0, helperBirthId: helperBirthId || '', ownerContext, runIdentity: nativeRunIdentity,
         acquiredAt: Date.now(), releaseRequested: false, protectedChildren: [], protectedTrees: [],
+        ...(process.platform === 'win32' && effectiveDomain?.kind === 'repository' ? { pendingProtectedChildren: [] } : {}),
         ...(previousRepositoryOwner ? { predecessorReceipt: { token: previousRepositoryOwner.token,
           channelPath: previousRepositoryOwner.channelPath, ownerPid: previousRepositoryOwner.ownerPid,
           ownerBirthId: previousRepositoryOwner.ownerBirthId, helperPid: previousRepositoryOwner.helperPid,
           helperBirthId: previousRepositoryOwner.helperBirthId, lockDomain: previousRepositoryOwner.lockDomain,
           runIdentity: previousRepositoryOwner.runIdentity, ownerContext: previousRepositoryOwner.ownerContext,
           protectedChildren: previousRepositoryOwner.protectedChildren, protectedTrees: previousRepositoryOwner.protectedTrees,
+          ...(previousRepositoryOwner.pendingProtectedChildren !== undefined ? { pendingProtectedChildren: previousRepositoryOwner.pendingProtectedChildren } : {}),
+          ...(previousRepositoryOwner.guardianCommitError ? { guardianCommitError: previousRepositoryOwner.guardianCommitError } : {}),
+          ...(previousRepositoryOwner.protectedTreeScanFailureScope !== undefined ? { protectedTreeScanFailureScope: previousRepositoryOwner.protectedTreeScanFailureScope } : {}),
+          ...(previousRepositoryOwner.protectedTreeScanGaps !== undefined ? { protectedTreeScanGaps: previousRepositoryOwner.protectedTreeScanGaps } : {}),
+          ...(previousRepositoryOwner.protectedTreeUnscopedScanError !== undefined ? { protectedTreeUnscopedScanError: previousRepositoryOwner.protectedTreeUnscopedScanError } : {}),
+          ...(previousRepositoryOwner.protectedTreeProbeFailure !== undefined ? { protectedTreeProbeFailure: previousRepositoryOwner.protectedTreeProbeFailure } : {}),
+          ...(previousRepositoryOwner.protectedTreeProbeFailures !== undefined ? { protectedTreeProbeFailures: previousRepositoryOwner.protectedTreeProbeFailures } : {}),
           releaseRequested: previousRepositoryOwner.releaseRequested,
+          ...(previousRepositoryOwner.guardianExitProofProtocol !== undefined ? { guardianExitProofProtocol: previousRepositoryOwner.guardianExitProofProtocol } : {}),
+          ...(previousRepositoryOwner.processExitWitnessProtocol !== undefined ? { processExitWitnessProtocol: previousRepositoryOwner.processExitWitnessProtocol } : {}),
+          ...(previousRepositoryOwner.guardianSealDecision !== undefined ? { guardianSealDecision: previousRepositoryOwner.guardianSealDecision } : {}),
           confirmedAt: new Date().toISOString() } } : {}) };
+      if (process.platform === 'win32' && effectiveDomain?.kind === 'repository') {
+        ownerRecord.processExitWitnessProtocol = 'native-handle-v1';
+        await startRepositoryExitWitness(ownerRecord, this.lockPath, 'helper', ownerRecord.helperPid, ownerRecord.helperBirthId);
+      }
       this.writeOwnerRecord(ownerFile, ownerRecord);
       try { fs.unlinkSync(temp); } catch {}
       const lease: MeshLockLease = { token, helper: child, helperPid, helperBirthId, channelPath,
@@ -1140,6 +1848,13 @@ export class MeshFileLock {
       MeshFileLock.locallyHeldPaths.add(lockPathKey(this.lockPath));
       const release = () => {
         if (this.activeLease !== lease) return;
+        if (process.platform === 'win32' && lease.lockDomain?.kind === 'repository') {
+          this.beginRepositoryClose(lease);
+          this.activeLease = undefined;
+          MeshFileLock.locallyHeldPaths.delete(lockPathKey(this.lockPath));
+          this.startRepositoryReleaseAttempt(lease);
+          return;
+        }
         try {
           const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
           if (owner.token === token) {
@@ -1153,6 +1868,7 @@ export class MeshFileLock {
         lease.releasePromise = this.waitForLeaseRelease(lease);
         this.signalRelease(lease);
       };
+      if (process.platform === 'win32' && lease.lockDomain?.kind === 'repository') this.repositoryReleaseLeases.set(release, lease);
       if (process.platform === 'win32' && !nativeWindowsV2TryLock) {
         const nativeStatePath = `${this.lockPath}.native-host.json`;
         try {
@@ -1181,7 +1897,25 @@ export class MeshFileLock {
 
   async attachChildPid(pid: number | undefined, cancelled?: () => boolean, expectedBirthId?: string): Promise<string | void> {
     const lease = this.activeLease;
-    if (!pid || !lease) return Promise.resolve();
+    if (!pid) return;
+    if (!lease) {
+      if (this.closingRepositoryLease) throw new Error('Repository lock is closing; child registration was not admitted.');
+      return;
+    }
+    if (lease.repositoryClosing) throw new Error('Repository lock is closing; child registration was not admitted.');
+    if (process.platform === 'win32' && lease.lockDomain?.kind === 'repository') {
+      lease.repositoryRegistrationsInFlight = (lease.repositoryRegistrationsInFlight || 0) + 1;
+      try { return await this.attachChildPidInLease(lease, pid, cancelled, expectedBirthId); }
+      catch (error) {
+        if (lease.repositoryClosing) lease.repositoryClosingRegistrationError = String((error as Error)?.message || error);
+        throw error;
+      }
+      finally { lease.repositoryRegistrationsInFlight = (lease.repositoryRegistrationsInFlight || 1) - 1; }
+    }
+    return this.attachChildPidInLease(lease, pid, cancelled, expectedBirthId);
+  }
+
+  private async attachChildPidInLease(lease: MeshLockLease, pid: number, cancelled?: () => boolean, expectedBirthId?: string): Promise<string | void> {
     if (cancelled?.()) return Promise.reject(new Error('Child registration cancelled because the merge task is no longer active.'));
     const registeredBirthId = lease.childBirthIds.get(pid);
     if (expectedBirthId && registeredBirthId === expectedBirthId && this.isPidAlive(lease.helperPid) &&
@@ -1206,18 +1940,23 @@ export class MeshFileLock {
         }
         current.protectedTrees = Array.isArray(current.protectedTrees) ? current.protectedTrees : [];
         if (process.platform === 'win32') {
+          // Publish the fail-closed protocol requirement before the guardian
+          // can acknowledge the root and before its Git start gate opens.
+          current.guardianExitProofProtocol = 'guardian-exit-v1';
           // Windows can recycle a PID before this repository lease finishes.
           const treeKey = crypto.createHash('sha256').update(pid + ':' + childBirthId).digest('base64url').slice(0, 16);
           const jobName = 'Local\\AgentMeshRepoTree-' + lease.token.replace(/-/g, '') + '-' + treeKey;
-          const treePrefix = lease.channelPath + '.tree.' + treeKey;
+          const treePrefix = repositoryGuardianPrefix(this.lockPath, lease.token, pid, childBirthId);
           const tree: ScopedMeshLockOwnerRecord['protectedTrees'][number] = { kind: 'windows-job', pid, birthId: childBirthId, jobName, state: 'enrolling' };
+          tree.guardianBinding = repositoryGuardianBinding(current, this.lockPath, tree);
           current.protectedTrees.push(tree);
           this.writeOwnerRecord(lease.ownerFile, current);
           lease.ownerRecord = current;
           const guardian = spawn(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
-            ['--protect-tree', jobName, String(pid), childBirthId, treePrefix], { stdio: ['ignore', 'ignore', 'pipe'], detached: true, windowsHide: true });
+            ['--protect-tree-v2', jobName, String(pid), childBirthId, treePrefix, tree.guardianBinding], { stdio: ['ignore', 'ignore', 'pipe'], detached: true, windowsHide: true });
           let guardianError = '';
           guardian.stderr?.on('data', (chunk: Buffer) => { guardianError += chunk.toString(); });
+          guardian.once('close', code => { if (code && guardianError.trim()) console.warn(`[MeshFileLock] Repository guardian exited (${code}): ${guardianError.trim()}`); });
           guardian.unref?.();
           if (!guardian.pid) throw new Error('Repository process-tree guardian did not start.');
           const guardianBirthId = getProcessBirthId(guardian.pid);
@@ -1231,11 +1970,14 @@ export class MeshFileLock {
             await sleep(20);
           }
           if (!bound) throw new Error(`Windows repository Job did not durably confirm process-tree enrollment. ${guardianError.trim()}`);
+          if (current.processExitWitnessProtocol === 'native-handle-v1') {
+            await startRepositoryExitWitness(current, this.lockPath, 'guardian', guardian.pid, guardianBirthId!, tree);
+          }
           const latest = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
           const enrolled = latest.protectedTrees.find(entry => entry.kind === 'windows-job' &&
             entry.pid === pid && entry.birthId === childBirthId && entry.jobName === jobName);
           if (latest.token !== lease.token || latest.channelPath !== lease.channelPath || enrolled?.kind !== 'windows-job' ||
-              enrolled.state !== 'enrolling' || latest.releaseRequested) {
+              enrolled.state !== 'enrolling' || (latest.releaseRequested && !lease.repositoryClosing)) {
             throw new Error('Repository owner record changed during process-tree enrollment.');
           }
           enrolled.guardianPid = guardian.pid;
@@ -1354,6 +2096,169 @@ export class MeshFileLock {
     }
   }
 
+  private beginRepositoryClose(lease: MeshLockLease): void {
+    lease.repositoryClosing = true;
+    this.closingRepositoryLease = lease;
+    try {
+      const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+      if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || owner.lockDomain?.kind !== 'repository') throw new Error('Repository owner changed before release.');
+      owner.releaseRequested = true;
+      this.writeOwnerRecord(lease.ownerFile, owner, owner.guardianSealDecision !== undefined);
+      lease.ownerRecord = owner;
+      lease.repositoryClosePublishError = undefined;
+    } catch (error: any) {
+      if (process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) lease.repositoryClosePublishError = String(error.message || error);
+      else lease.repositoryClosingRegistrationError = String(error?.message || error);
+    }
+  }
+
+  /** Drain admitted work before telling the Windows repository helper to release.
+   * This is only a registration boundary; it does not create an exit proof. */
+  private startRepositoryReleaseAttempt(lease: MeshLockLease): void {
+    if (lease.repositoryReleaseState === 'pending') return;
+    lease.repositoryReleaseState = 'pending';
+    lease.repositoryReleaseStage = 'load owner and close registrations';
+    lease.releasePromise = this.releaseRepositoryLeaseAfterRegistrations(lease).then(
+      confirmed => { lease.repositoryReleaseState = confirmed ? 'released' : 'failed'; return confirmed; },
+      () => { lease.repositoryReleaseState = 'failed'; return false; },
+    );
+  }
+
+  private async releaseRepositoryLeaseAfterRegistrations(lease: MeshLockLease): Promise<boolean> {
+    let frozen: ScopedMeshLockOwnerRecord;
+    try {
+      frozen = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+      if (frozen.token !== lease.token || frozen.channelPath !== lease.channelPath) return false;
+      if (frozen.guardianSealDecision !== undefined) {
+        this.stopProtectedTreeWatcher(lease);
+        if (lease.protectedTreeScanActive || (lease.repositoryRegistrationsInFlight || 0) > 0 || lease.childAcks.size > 0 ||
+            JSON.stringify(frozen.guardianSealDecision) !== JSON.stringify(repositorySealDecision(frozen, this.lockPath))) return false;
+        lease.ownerRecord = frozen;
+        return this.completeRepositoryGuardianRelease(lease);
+      }
+    } catch { return false; }
+    lease.repositoryReleaseStage = 'drain registrations and scan';
+    if (lease.ownerRecord.guardianExitProofProtocol !== undefined) this.startProtectedTreeWatcher(lease);
+    const deadline = Date.now() + CHILD_ACK_TIMEOUT_MS;
+    while ((lease.protectedTreeScanActive || (lease.repositoryRegistrationsInFlight || 0) > 0 || lease.childAcks.size > 0) && Date.now() < deadline) {
+      await sleep(25);
+    }
+    if (lease.protectedTreeScanActive || (lease.repositoryRegistrationsInFlight || 0) > 0 || lease.childAcks.size > 0 || lease.repositoryClosingRegistrationError || lease.repositoryClosePublishError) return false;
+    let finalScanComplete = false;
+    while (!finalScanComplete && Date.now() < deadline) {
+      if (lease.ownerRecord.guardianExitProofProtocol !== undefined) {
+      lease.repositoryReleaseStage = 'wait for guardian drain';
+      let drained = false;
+      while (Date.now() < deadline) {
+        try {
+          const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+          if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || !Array.isArray(owner.protectedTrees)) return false;
+          drained = owner.protectedTrees.length > 0 && owner.protectedTrees.every(tree => {
+            if (tree.kind !== 'windows-job' || !tree.guardianPid || !tree.guardianBirthId ||
+                probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'alive') return false;
+            const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+            return readOptionalText(prefix + '.drained') === repositoryGuardianDrain(owner, this.lockPath, tree);
+          });
+        } catch { drained = false; }
+        if (drained) break;
+        await sleep(25);
+      }
+      if (!drained) return false;
+      }
+      lease.repositoryReleaseStage = 'final scan and registration';
+      this.stopProtectedTreeWatcher(lease);
+      while (lease.protectedTreeScanActive && Date.now() < deadline) await sleep(25);
+      if (lease.protectedTreeScanActive || !await this.scanProtectedTrees(lease, true)) return false;
+      try {
+        const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+        if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || !Array.isArray(owner.protectedTrees)) return false;
+        finalScanComplete = owner.guardianExitProofProtocol === undefined || owner.protectedTrees.every(tree => {
+          if (tree.kind !== 'windows-job' || !tree.guardianPid || !tree.guardianBirthId ||
+              probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'alive') return false;
+          return readOptionalText(repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId) + '.drained') ===
+            repositoryGuardianDrain(owner, this.lockPath, tree);
+        });
+      } catch { return false; }
+      if (!finalScanComplete) this.startProtectedTreeWatcher(lease);
+    }
+    if (!finalScanComplete) return false;
+    lease.repositoryReleaseStage = 'persist seal decision';
+    try {
+      const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord & { protectedTreeScanError?: string };
+      if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || owner.lockDomain?.kind !== 'repository' ||
+          owner.protectedTreeScanError || owner.guardianCommitError || !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.protectedTrees) ||
+          owner.protectedTrees.some(tree => tree.state !== 'bound')) return false;
+      owner.releaseRequested = true;
+      if (owner.guardianExitProofProtocol !== undefined) owner.guardianSealDecision = repositorySealDecision(owner, this.lockPath);
+      this.writeOwnerRecord(lease.ownerFile, owner, owner.guardianSealDecision !== undefined);
+      lease.ownerRecord = owner;
+    } catch { return false; }
+    return this.completeRepositoryGuardianRelease(lease);
+  }
+
+  private async completeRepositoryGuardianRelease(lease: MeshLockLease): Promise<boolean> {
+    lease.repositoryReleaseStage = 'publish seals and verify guardian proofs';
+    if (lease.ownerRecord.guardianExitProofProtocol !== undefined && !await this.sealRepositoryGuardians(lease)) return false;
+    lease.repositoryReleaseStage = 'wait for helper release';
+    const released = this.waitForLeaseRelease(lease);
+    this.signalRelease(lease);
+    const confirmed = await released;
+    if (confirmed && this.closingRepositoryLease === lease) this.closingRepositoryLease = undefined;
+    return confirmed;
+  }
+
+  private async sealRepositoryGuardians(lease: MeshLockLease): Promise<boolean> {
+    try {
+      const owner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')) as ScopedMeshLockOwnerRecord;
+      if (owner.token !== lease.token || owner.channelPath !== lease.channelPath || owner.guardianExitProofProtocol !== 'guardian-exit-v1' ||
+          !owner.releaseRequested || !Array.isArray(owner.protectedTrees) || !owner.protectedTrees.length ||
+          !Array.isArray(owner.protectedChildren) || !Array.isArray(owner.pendingProtectedChildren) || owner.pendingProtectedChildren.length ||
+          owner.guardianSealDecision === undefined || JSON.stringify(owner.guardianSealDecision) !== JSON.stringify(repositorySealDecision(owner, this.lockPath))) return false;
+      if (!owner.protectedTrees.every(tree => tree.kind === 'windows-job')) return false;
+      const trees = owner.protectedTrees as Array<Extract<ScopedMeshLockOwnerRecord['protectedTrees'][number], { kind: 'windows-job' }>>;
+      const seals = trees.map(tree => ({ tree, text: repositoryCommittedGuardianSeal(owner, this.lockPath, tree) }));
+      const covered = new Set<string>();
+      for (const { tree } of seals) {
+        if (tree.kind !== 'windows-job' || !tree.guardianPid || !tree.guardianBirthId) return false;
+        covered.add(`${tree.pid}:${tree.birthId}`); covered.add(`${tree.guardianPid}:${tree.guardianBirthId}`);
+        for (const child of owner.protectedChildren) if (child.witnessedBy?.rootPid === tree.pid && child.witnessedBy.rootBirthId === tree.birthId) covered.add(`${child.pid}:${child.birthId}`);
+      }
+      if (!owner.protectedChildren.every(child => child.state === 'registered' && covered.has(`${child.pid}:${child.birthId}`))) return false;
+      for (const { tree, text } of seals) {
+        const prefix = repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId);
+        if (fs.existsSync(prefix + '.proof')) {
+          if (!verifyRepositoryGuardianTreeProof(owner, this.lockPath, tree, false)) return false;
+          const exitDeadline = Date.now() + CHILD_ACK_TIMEOUT_MS;
+          while (probeProcessIdentity(tree.guardianPid!, tree.guardianBirthId!) === 'alive' && Date.now() < exitDeadline) await sleep(25);
+          if (!verifyRepositoryGuardianTreeProof(owner, this.lockPath, tree)) return false;
+          continue;
+        }
+        if (probeProcessIdentity(tree.guardianPid!, tree.guardianBirthId!) !== 'alive') return false;
+        if (readOptionalText(prefix + '.drained') !== repositoryGuardianDrain(owner, this.lockPath, tree)) return false;
+        const sealPath = prefix + '.seal';
+        if (fs.existsSync(sealPath)) {
+          if (fs.readFileSync(sealPath, 'utf8') !== text) return false;
+        } else {
+          const temp = prefix + '.seal-new.' + crypto.randomUUID();
+          let fd: number | undefined;
+          try {
+            fd = fs.openSync(temp, 'wx', 0o600); fs.writeFileSync(fd, text); fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
+            fs.renameSync(temp, sealPath);
+          } catch (error) { if (fd !== undefined) try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(temp); } catch {} throw error; }
+        }
+      }
+      const deadline = Date.now() + CHILD_ACK_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        if (seals.every(({ tree, text }) => verifyRepositoryGuardianTreeProof(owner, this.lockPath, tree) ||
+          readOptionalText(repositoryGuardianPrefix(this.lockPath, lease.token, tree.pid, tree.birthId) + '.sealed') === text)) return true;
+        for (const { tree } of seals) if (tree.kind === 'windows-job' && tree.guardianPid && tree.guardianBirthId &&
+          probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) === 'exited' && !verifyRepositoryGuardianTreeProof(owner, this.lockPath, tree)) return false;
+        await sleep(25);
+      }
+      return false;
+    } catch { return false; }
+  }
+
   private signalRelease(lease: MeshLockLease): void {
     if (process.platform === 'win32') {
       try { fs.writeFileSync(`${lease.channelPath}.release`, 'release'); } catch {}
@@ -1398,6 +2303,10 @@ export class MeshFileLock {
       };
       const check = () => {
         if (fs.existsSync(releasedPath)) finish(true);
+        else if (lease.lockDomain?.kind === 'repository' && lease.ownerRecord.guardianExitProofProtocol !== undefined &&
+                 lease.helperPid && lease.helperBirthId && (lease.ownerRecord.processExitWitnessProtocol !== undefined
+                   ? repositoryWitnessConfirmed(lease.ownerRecord, this.lockPath, 'helper', lease.helperPid, lease.helperBirthId)
+                   : probeProcessIdentity(lease.helperPid, lease.helperBirthId) === 'exited')) finish(true);
       };
       const poll = setInterval(check, 25);
       poll.unref?.();
