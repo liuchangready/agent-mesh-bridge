@@ -9,7 +9,7 @@ import { PlanRevisionConflict, PlanStore } from './store';
 import { windowsJobProcessScope } from '../process-scope';
 import { inspectWindowsProcessScopeEvidence, waitWindowsProcessScopeBound } from '../windows-job';
 import { openPosixGate, posixPmExited, reservePosixPmScope, waitPosixPmBound } from './posix-pm-scope';
-import { getProcessBirthId } from '../platform';
+import { getProcessBirthId, probeProcessIdentityAsync } from '../platform';
 import { sealUncreatedPmScope } from './pm-launch-fence';
 
 export interface PlanPmDependencies {
@@ -23,12 +23,13 @@ export interface PlanPmDependencies {
   timeoutMs?: number;
   failureThreshold?: number;
 }
-export interface PlanPmWake { kind: 'event' | 'chat'; prompt: string; eventThrough: number }
+export interface PlanPmWake { kind: 'event' | 'chat'; prompt: string; eventThrough: number; chatMessageId?: string }
 interface QueuedWake { wake: PlanPmWake; waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }> }
 
 /** Host-owned service. Scheduling, intent validation, and MCP routing are separate layers. */
 export class PlanPmService {
   private readonly active = new Map<string, Promise<void>>();
+  private readonly resetting = new Set<string>();
   private readonly queues = new Map<string, { chats: QueuedWake[]; event?: QueuedWake }>();
   constructor(private readonly deps: PlanPmDependencies) {}
   private now(): number { return this.deps.now?.() ?? Date.now(); }
@@ -77,6 +78,75 @@ export class PlanPmService {
     await this.settle(id, turn.id, undefined, 'Host restarted during PM turn');
     return true;
   }
+  /** Atomically bind a newly created, durable PM intent to its authenticated turn.
+   * WP15 supplies the validation and actual intent insertion in this callback. */
+  async withCurrentTurnIntent(id: string, token: string, insert: (plan: PlanRecord) => string): Promise<void> {
+    await this.withCurrentTurn(id, token, (plan, turn) => {
+      const all = () => [...(plan.dispatchIntents || []), ...(plan.retryIntents || []), ...(plan.replaceIntents || []), ...(plan.localActions || [])];
+      const before = new Set(all().map(i => i.intentId));
+      const intentId = insert(plan);
+      const receipts = all().filter(i => i.intentId === intentId);
+      if (typeof intentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(intentId) || before.has(intentId) || receipts.length !== 1 || receipts[0].by !== 'pm') throw new Error('New durable PM intent receipt required');
+      (turn.intentIds ??= []).push(intentId);
+    });
+  }
+  /** Reject reset until the shared queue is empty and no unproved turn remains. */
+  async resetSession(id: string): Promise<void> {
+    if (this.resetting.has(id) || this.active.has(id) || this.queues.has(id)) throw new Error('PM queue is active');
+    this.resetting.add(id);
+    try { await this.deps.store.withPmLock(id, async () => {
+      if (this.active.has(id) || this.queues.has(id)) throw new Error('PM queue is active');
+      const current = await this.deps.store.sync(id);
+      if (current.pm.turn) throw new Error('PM turn exit is not confirmed');
+      await this.change(id, plan => { if (plan.pm.turn) throw new Error('PM turn exit is not confirmed'); delete plan.pm.sessionId; plan.pm.sessionCaptured = false; });
+    }); } finally { this.resetting.delete(id); }
+  }
+  /** Persist the user's input and enqueue it on the same single-flight queue. */
+  async chat(id: string, text: string): Promise<{ answer: string; intentIds?: string[] }> {
+    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text, 'utf8') > 64000) throw new Error('Invalid PM chat message');
+    if (this.resetting.has(id)) throw new Error('PM session reset is active');
+    const messageId = randomUUID();
+    const birthId = getProcessBirthId(process.pid); if (!birthId) throw new Error('PM chat host identity unavailable');
+    await this.change(id, plan => { if (plan.status !== 'running') throw new Error('Plan is not running'); (plan.pmMessages ??= []).push({ id: messageId, text: text.trim(), at: new Date(this.now()).toISOString(), state: 'queued', owner: { pid: process.pid, birthId } }); });
+    const enqueue = async () => {
+      if (this.resetting.has(id)) throw new Error('PM session reset is active');
+      const plan = this.deps.store.get(id); if (!plan) throw new Error('Plan not found');
+      await this.wake(id, { kind: 'chat', prompt: '', eventThrough: plan.eventCursor, chatMessageId: messageId });
+    };
+    try {
+      if (this.active.has(id)) await enqueue();
+      else await this.deps.store.withPmLock(id, async () => { try { await enqueue(); } finally { await this.drain(id); } });
+      const message = this.deps.store.get(id)?.pmMessages?.find(m => m.id === messageId);
+      if (message?.state !== 'completed' || !message.answer) throw new Error('PM chat did not produce an accepted answer');
+      return { answer: message.answer, intentIds: message.intentIds };
+    } catch (error) {
+      await this.change(id, plan => { const message = plan.pmMessages?.find(m => m.id === messageId); if (message && message.state === 'queued') { message.state = 'failed'; message.error = String(error); } });
+      throw error;
+    }
+  }
+  /** Caller holds the plan's PM host lock. Never replay an orphaned input: a
+   * proven unstarted message is left visible for an explicit user retry. */
+  async reconcileQueuedChatsLocked(id: string): Promise<PlanRecord> {
+    const snapshot = await this.deps.store.sync(id);
+    if (snapshot.pm.turn) return snapshot;
+    const candidates = (snapshot.pmMessages || []).filter(m => m.state === 'queued' && !m.turnId && m.turnNumber === undefined && m.answer === undefined && m.intentIds === undefined && m.error === undefined && Number.isSafeInteger(m.owner?.pid) && m.owner!.pid > 0 && typeof m.owner?.birthId === 'string' && !!m.owner.birthId);
+    const exited = new Map<string, { pid: number; birthId: string }>();
+    for (const message of candidates) {
+      const owner = message.owner!;
+      if (await probeProcessIdentityAsync(owner.pid, owner.birthId) === 'exited') exited.set(message.id, owner);
+    }
+    if (!exited.size) return snapshot;
+    for (;;) {
+      const current = this.deps.store.get(id); if (!current) throw new Error('Plan not found');
+      if (current.pm.turn) return current;
+      const matches = (m: import('./types').PlanPmMessage) => { const owner = exited.get(m.id); return !!owner && m.state === 'queued' && m.owner?.pid === owner.pid && m.owner.birthId === owner.birthId && !m.turnId && m.turnNumber === undefined && m.answer === undefined && m.intentIds === undefined && m.error === undefined; };
+      if (!(current.pmMessages || []).some(matches)) return current;
+      try { return await this.deps.store.update(id, current.revision, p => {
+        if (p.pm.turn) throw new Error('PM turn appeared while reconciling chat');
+        for (const message of p.pmMessages || []) if (matches(message)) { message.state = 'interrupted'; message.error = 'The accepting host exited before a PM turn was recorded. The message was not run; you may send it again.'; }
+      }); } catch (e) { if (!(e instanceof PlanRevisionConflict)) throw e; }
+    }
+  }
   /** Host timer calls this on startup and at the returned retry deadlines.
    * Rebuilds the event snapshot from durable state rather than retaining stale prompts. */
   async runDueRetries(buildWake: (plan: PlanRecord) => Promise<PlanPmWake>): Promise<void> {
@@ -94,7 +164,10 @@ export class PlanPmService {
       .map(p => Date.parse(p.pm.retryAt!)).filter(Number.isFinite);
     return deadlines.length ? Math.min(...deadlines) : undefined;
   }
+  /** Host lock owners retain their lock until all already queued work settles. */
+  async drain(id: string): Promise<void> { await this.active.get(id); }
   wake(id: string, wake: PlanPmWake): Promise<void> {
+    if (this.resetting.has(id)) return Promise.reject(new Error('PM session reset is active'));
     const current = this.deps.store.get(id);
     if (!this.active.has(id) && current?.pm.retryAt && Date.parse(current.pm.retryAt) > this.now()) {
       return wake.kind === 'chat' ? Promise.reject(new Error('PM retry backoff active')) : Promise.resolve();
@@ -153,10 +226,18 @@ export class PlanPmService {
       if (p.pm.retryAt && Date.parse(p.pm.retryAt) > now) throw new Error('PM retry backoff active');
       const eventThrough = wake.kind === 'chat' ? Math.max(wake.eventThrough, p.eventCursor) : wake.eventThrough;
       if (!Number.isSafeInteger(eventThrough) || eventThrough < p.eventCursor || eventThrough >= p.nextEventSeq) throw new Error('Invalid event boundary');
-      turn = { id: executionId, n: (p.pm.nextTurn ?? 0) + 1, kind: wake.kind, token, tokenValid: true, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + timeout).toISOString(), eventThrough, launchPhase: 'preparing' };
+      turn = { id: executionId, n: (p.pm.nextTurn ?? 0) + 1, kind: wake.kind, token, tokenValid: true, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + timeout).toISOString(), eventThrough, launchPhase: 'preparing', ...(wake.chatMessageId ? { chatMessageId: wake.chatMessageId } : {}) };
+      if (wake.chatMessageId) { const message = p.pmMessages?.find(m => m.id === wake.chatMessageId); if (!message || message.state !== 'queued' || wake.kind !== 'chat') throw new Error('Invalid queued PM message'); message.state = 'running'; message.turnId = executionId; message.turnNumber = turn.n; }
       p.pm.turn = turn; p.pm.nextTurn = turn.n;
       if (!p.pm.sessionId) p.pm.sessionId = randomUUID();
     });
+    let prompt = wake.prompt;
+    if (wake.chatMessageId) {
+      const message = plan.pmMessages?.find(m => m.id === wake.chatMessageId);
+      const snapshot = JSON.stringify({ planId: id, revision: plan.revision, status: plan.status, nodes: plan.nodes.map(n => ({ id: n.id, state: n.state, dependsOn: n.dependsOn, threadId: n.threadId })) });
+      if (!message || Buffer.byteLength(snapshot, 'utf8') > 24 * 1024) { await this.settle(id, executionId, undefined, 'PM chat snapshot unavailable or too large'); return; }
+      prompt = 'Respond to the user using this plan snapshot.\nPlan: ' + snapshot + '\nUser message: ' + message.text;
+    }
     let dir: string;
     try {
       dir = this.deps.planDirectory(id); if (!path.isAbsolute(dir)) throw new Error('Plan directory must be absolute');
@@ -180,7 +261,7 @@ export class PlanPmService {
     let capture = Promise.resolve(); let captureError: unknown; let result: AuxiliaryRunResult | undefined; let error: string | undefined;
     try {
       result = await this.deps.executeAuxiliary({ ownerKind: 'plan_pm', ownerId: id, executionId, agent: plan.pm.agent,
-        prompt: `${wake.prompt}\n\nplanId: ${id}\nturnToken: ${token}`, cwd: dir, logPath: path.join(dir, 'pm', `turn_${turn.n}.log`),
+        prompt: `${prompt}\n\nplanId: ${id}\nturnToken: ${token}`, cwd: dir, logPath: path.join(dir, 'pm', `turn_${turn.n}.log`),
         receiverSessionId: plan.pm.sessionId!, isRework: plan.pm.sessionCaptured, model: plan.pm.model, timeoutMs: timeout,
         extraEnv: { MESH_PLAN_PM: '1', MESH_PLAN_ID: id }, redactStrings: [token],
         processScope: turn.scope,
@@ -213,12 +294,17 @@ export class PlanPmService {
     await this.change(id, p => {
       const t = p.pm.turn; if (!t || t.id !== executionId) return;
       if (p.status === 'cancelled') {
+        const message = t.chatMessageId && p.pmMessages?.find(m => m.id === t.chatMessageId && m.turnId === t.id); if (message) { message.state = 'failed'; message.error = 'Plan cancelled'; }
         p.pm.tokenUsage = accumulateTokenUsage(p.pm.tokenUsage, result?.result.tokenUsage);
         delete p.pm.retryAt; delete p.pm.turn; return;
       }
       const success = !error && result?.result.assessment?.success === true && p.pm.sessionCaptured;
-      const ok = success && (t.kind === 'chat' || t.ack !== undefined);
-      const outcome = ok ? 'ok' : success ? 'no_action' : 'failed';
+      const answer = t.chatMessageId && typeof result?.result.extractedOutput === 'string' ? result.result.extractedOutput.split(t.token).join('[redacted]').trim() : undefined;
+      const validAnswer = !t.chatMessageId || (result?.result.exitCode === 0 && result.result.assessment?.stream?.hasActualOutput === true && !!answer && Buffer.byteLength(answer, 'utf8') <= 256 * 1024);
+      const ok = success && validAnswer && (t.kind === 'chat' || t.ack !== undefined);
+      const message = t.chatMessageId ? p.pmMessages?.find(m => m.id === t.chatMessageId && m.turnId === t.id) : undefined;
+      if (message) { message.state = ok ? 'completed' : 'failed'; if (ok) { message.answer = answer; message.intentIds = [...new Set([...(t.intentIds || []), ...this.deps.store.pmTurnReceiptIdsLocked(p, t)])].sort(); } else message.error = error || 'PM turn did not return an accepted answer'; }
+      const outcome = ok ? 'ok' : success && validAnswer ? 'no_action' : 'failed';
       if (ok && t.kind === 'event') p.eventCursor = Math.max(p.eventCursor, t.eventThrough);
       p.pm.tokenUsage = accumulateTokenUsage(p.pm.tokenUsage, result?.result.tokenUsage);
       p.pm.consecutiveFailures = ok ? 0 : p.pm.consecutiveFailures + 1;

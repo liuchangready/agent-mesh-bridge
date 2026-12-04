@@ -39,6 +39,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
       }
       for (const threadId of changedIds) {
         const task = this.queries.getTask(threadId);
+        if (task?.planRef) { this.refresh(); return; }
         if (task) this._onDidChangeTreeData.fire(this.taskItemFor(task));
       }
     });
@@ -92,7 +93,20 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem> {
       group.tooltip = threads[0].workspace.rootPath;
       group.iconPath = new vscode.ThemeIcon('folder');
       group.contextValue = 'workspace_group';
-      group.subItems = threads.map((thread) => this.createTaskTreeItem(thread));
+      const ordinary = threads.filter(thread => !thread.planRef);
+      const plans = new Map<string, DelegationThread[]>();
+      for (const thread of threads) if (thread.planRef) {
+        const items = plans.get(thread.planRef.planId) || []; items.push(thread); plans.set(thread.planRef.planId, items);
+      }
+      group.subItems = ordinary.map(thread => this.createTaskTreeItem(thread));
+      for (const [id, entries] of plans) {
+        const item = new TaskTreeItem(`Plan: ${id}`, vscode.TreeItemCollapsibleState.Expanded);
+        item.id = `plan:${this.mode}:${threads[0].workspace.id}:${id}`;
+        item.contextValue = 'plan_group'; item.iconPath = new vscode.ThemeIcon('project');
+        item.command = { command: 'agent-mesh-bridge.openPlan', title: 'Open plan', arguments: [id] };
+        item.subItems = entries.map(thread => this.createTaskTreeItem(thread));
+        group.subItems.push(item);
+      }
       return group;
     }));
   }

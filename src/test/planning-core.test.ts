@@ -143,3 +143,22 @@ test('import rejects escaped directories, file links and oversized input', (t) =
     assert.throws(() => importPlan(input, options), (error: unknown) => error instanceof PlanImportError && error.code === 'SIZE_LIMIT');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('plan import separates default concurrency from its upper bound while preserving legacy options', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-watermark-'));
+  try {
+    const input = path.join(dir, '.mesh', 'plans', 'watermark.plan.yaml');
+    fs.mkdirSync(path.dirname(input), { recursive: true });
+    const yaml = 'schema: mesh-plan/v1\nid: watermark\ntitle: Watermark\npm:\n  agent: claude_code\ntasks:\n  - id: first\n    title: First\n    prompt: Work\n';
+    const options: PlanImportOptions = { workspaceRoot: dir, workspaceId: 'workspace', resolveTarget: () => 'refs/heads/master', validateAgent: () => true, validateTemplate: () => true, validateRouting: () => true, defaultAgent: 'codex', maxActiveTasks: 6, defaultMaxActiveTasks: 2, maxRetriesPerNode: 2, countWaitingAsActive: true };
+    fs.writeFileSync(input, yaml);
+    assert.equal(importPlan(input, options).policy.maxActiveTasks, 2);
+    assert.equal(importPlan(input, { ...options, defaultMaxActiveTasks: undefined }).policy.maxActiveTasks, 6);
+    fs.writeFileSync(input, yaml.replace('tasks:\n', 'policy:\n  maxActiveTasks: 5\ntasks:\n'));
+    assert.equal(importPlan(input, options).policy.maxActiveTasks, 5);
+    fs.writeFileSync(input, yaml.replace('tasks:\n', 'policy:\n  maxActiveTasks: 7\ntasks:\n'));
+    assert.throws(() => importPlan(input, options), /Expected integer between 1 and 6/);
+    fs.writeFileSync(input, yaml);
+    assert.throws(() => importPlan(input, { ...options, defaultMaxActiveTasks: 7 }), /Expected integer between 1 and 6/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

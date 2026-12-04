@@ -3,7 +3,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PlanPmService, PlanRecord, PlanStore } from '../bridge/planning';
+import { PlanPmEventPump, PlanPmService, PlanRecord, PlanStore } from '../bridge/planning';
 import { AutonomousRunner, AuxiliaryRunOptions, AuxiliaryRunResult } from '../bridge/autonomous-runner';
 import { AgentDetector } from '../bridge/agent-detector';
 import { inspectWindowsProcessScopeEvidence } from '../bridge/windows-job';
@@ -360,4 +360,134 @@ test('dead owner with a creation claim but no launcher evidence stays isolated',
     const service = new PlanPmService({ store, planDirectory: () => dir, executeAuxiliary: async () => { throw new Error('unexpected'); } });
     assert.equal(await service.recover(id), false); assert.ok(store.get(id)!.pm.turn); assert.equal(fs.existsSync(scope.prefix + '.gate'), false);
   } finally { if (owner.exitCode === null) owner.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('protected PM chat persists accepted answer and turn-bound receipts, then resets only its session', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-panel-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const plan = record();
+    plan.nodes = [{ id: 'one', title: 'one', prompt: 'work', dependsOn: [], agent: 'codex', reviewer: 'claude_code', origin: 'file', state: 'ready', attempts: [], retriesUsed: 0 }];
+    await store.create(plan); let service!: PlanPmService; let release!: () => void; let started!: () => void; let token = ''; const sessions: string[] = []; const reworks: boolean[] = [];
+    const gate = new Promise<void>(resolve => { release = resolve; }); const ready = new Promise<void>(resolve => { started = resolve; }); let runs = 0;
+    service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => true,
+      executeAuxiliary: async o => {
+        sessions.push(o.receiverSessionId); reworks.push(o.isRework); runs++; await o.onChildPid(123, undefined, 'birth'); o.onNativeSessionId!(o.receiverSessionId);
+        token = o.prompt.match(/turnToken: (\w+)/)![1];
+        if (runs === 1) {
+          await service.withCurrentTurnIntent(id, token, p => { (p.dispatchIntents ??= []).push({ intentId: 'receipt-1', nodeId: 'one', by: 'pm', acceptedAt: 'now', state: 'accepted' }); return 'receipt-1'; });
+          await assert.rejects(service.withCurrentTurnIntent(id, token, () => 'receipt-1'), /New durable PM intent receipt required/);
+          started(); await gate;
+        }
+        return { ...success(o), result: { ...success(o).result, exitCode: 0, assessment: { success: true, stream: { hasActualOutput: true } } as any, extractedOutput: `actual answer ${token}` } };
+      } });
+    const chat = service.chat(id, 'hello'); await ready;
+    await assert.rejects(service.resetSession(id), /queue is active/);
+    const during = store.get(id)!; assert.equal(during.pmMessages![0].state, 'running'); assert.ok(during.pmMessages![0].turnId);
+    release(); const reply = await chat; assert.equal(reply.answer, 'actual answer [redacted]'); assert.deepEqual(reply.intentIds, ['receipt-1']);
+    await assert.rejects(service.withCurrentTurnIntent(id, token, () => 'receipt-1'), /Invalid or expired/);
+    const persisted = new PlanStore(path.join(dir, 'ledger')).get(id)!; assert.equal(persisted.pmMessages![0].answer, reply.answer); assert.deepEqual(persisted.pmMessages![0].intentIds, ['receipt-1']);
+    const beforeNodes = JSON.stringify(persisted.nodes); const beforeIntents = JSON.stringify(persisted.dispatchIntents);
+    await service.resetSession(id); const reset = store.get(id)!; assert.equal(reset.pm.sessionId, undefined); assert.equal(reset.pm.sessionCaptured, false); assert.equal(JSON.stringify(reset.nodes), beforeNodes); assert.equal(JSON.stringify(reset.dispatchIntents), beforeIntents);
+    await service.chat(id, 'again'); assert.notEqual(sessions[0], sessions[1]); assert.deepEqual(reworks, [false, false]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unconfirmed PM subtree blocks reset and cannot publish a chat answer', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-unconfirmed-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    const service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => false,
+      executeAuxiliary: async o => { await o.onChildPid(123, undefined, 'birth'); o.onNativeSessionId!('session-123'); return { ...success(o), result: { ...success(o).result, exitCode: 0, assessment: { success: true, stream: { hasActualOutput: true } } as any, extractedOutput: 'unconfirmed' } }; } });
+    await assert.rejects(service.chat(id, 'hello'), /exit is not confirmed/);
+    const current = store.get(id)!; assert.ok(current.pm.turn); assert.equal(current.pmMessages![0].state, 'running'); assert.equal(current.pmMessages![0].answer, undefined);
+    await assert.rejects(service.resetSession(id), /exit is not confirmed/);
+    assert.equal(store.get(id)!.pmMessages![0].answer, undefined);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PM chat queue retains the cross-host lock until all queued turns finish', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-lock-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    let releaseFirst!: () => void; let releaseSecond!: () => void; let firstStarted!: () => void; let secondStarted!: () => void;
+    const firstGate = new Promise<void>(r => { releaseFirst = r; }); const secondGate = new Promise<void>(r => { releaseSecond = r; });
+    const firstReady = new Promise<void>(r => { firstStarted = r; }); const secondReady = new Promise<void>(r => { secondStarted = r; }); let count = 0;
+    const service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => true,
+      executeAuxiliary: async o => { count++; const turn = count; await o.onChildPid(123, undefined, 'birth'); o.onNativeSessionId!(o.receiverSessionId); if (turn === 1) { firstStarted(); await firstGate; } else { secondStarted(); await secondGate; } return { ...success(o), result: { ...success(o).result, exitCode: 0, assessment: { success: true, stream: { hasActualOutput: true } } as any, extractedOutput: `answer ${turn}` } }; } });
+    const first = service.chat(id, 'first'); await firstReady; const second = service.chat(id, 'second');
+    while (store.get(id)!.pmMessages!.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+    let otherEntered = false; const other = new PlanStore(path.join(dir, 'ledger')).withPmLock(id, async () => { otherEntered = true; });
+    releaseFirst(); await secondReady; assert.equal(otherEntered, false); await assert.rejects(service.resetSession(id), /queue is active/);
+    releaseSecond(); const results = await Promise.all([first, second]); await other; assert.deepEqual(results.map(x => x.answer), ['answer 1', 'answer 2']); assert.equal(otherEntered, true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PM chat refuses metadata-only or failed output and records failure', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-empty-'));
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); await store.create(record());
+    const service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => true,
+      executeAuxiliary: async o => { o.onNativeSessionId!(o.receiverSessionId); return { ...success(o), result: { ...success(o).result, exitCode: 0, assessment: { success: true, stream: { hasActualOutput: false } } as any, extractedOutput: 'metadata' } }; } });
+    await assert.rejects(service.chat(id, 'hello'), /chat turn failed/); const current = store.get(id)!;
+    assert.equal(current.pmMessages![0].state, 'failed'); assert.equal(current.pmMessages![0].answer, undefined); assert.equal(current.pm.lastTurn!.result, 'failed');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('isolated cross-process PM intent receipt binds only to the live authenticated turn', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-intent-ipc-'));
+  try {
+    const ledger = path.join(dir, 'ledger'); const store = new PlanStore(ledger); await store.create(record());
+    let service!: PlanPmService; let token = '';
+    const invoke = (credential: string): Promise<number | null> => new Promise((resolve, reject) => {
+      const code = `const {PlanStore,PlanPmService}=require(process.env.PM_MODULE); const store=new PlanStore(process.env.PM_LEDGER); const pm=new PlanPmService({store,planDirectory:()=>process.env.PM_LEDGER,executeAuxiliary:async()=>{throw Error('unexpected')}}); pm.withCurrentTurnIntent(process.env.PM_PLAN,process.env.PM_TOKEN,p=>{(p.dispatchIntents??=[]).push({intentId:'external-receipt',nodeId:'n',by:'pm',acceptedAt:'now',state:'accepted'});return 'external-receipt'}).then(()=>process.exit(0),()=>process.exit(2));`;
+      const child = spawn(process.execPath, ['-e', code], { env: { ...process.env, PM_MODULE: require.resolve('../bridge/planning'), PM_LEDGER: ledger, PM_PLAN: id, PM_TOKEN: credential }, stdio: 'ignore', windowsHide: true });
+      child.once('error', reject); child.once('exit', resolve);
+    });
+    service = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => true,
+      executeAuxiliary: async o => { o.onNativeSessionId!(o.receiverSessionId); token = o.prompt.match(/turnToken: (\w+)/)![1]; assert.equal(await invoke(token), 0); return { ...success(o), result: { ...success(o).result, exitCode: 0, assessment: { success: true, stream: { hasActualOutput: true } } as any, extractedOutput: 'answer' } }; } });
+    const result = await service.chat(id, 'request'); assert.deepEqual(result.intentIds, ['external-receipt']);
+    assert.equal(await invoke(token), 2); const durable = new PlanStore(ledger).get(id)!;
+    assert.equal(durable.dispatchIntents!.length, 1); assert.deepEqual(durable.pmMessages![0].intentIds, ['external-receipt']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PM event pump marks a crashed pre-turn chat interrupted without replaying it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-orphan-')); let child: ReturnType<typeof spawn> | undefined;
+  try {
+    const ledger = path.join(dir, 'ledger'); const store = new PlanStore(ledger); await store.create(record());
+    await store.withPmLock(id, async () => {
+      const code = `const {PlanStore,PlanPmService}=require(process.env.PM_MODULE);const s=new PlanStore(process.env.PM_LEDGER);const p=new PlanPmService({store:s,planDirectory:()=>process.env.PM_LEDGER,executeAuxiliary:async()=>{throw Error('unexpected launch')}});p.chat(process.env.PM_PLAN,'preserve this message').then(()=>process.exit(3),()=>process.exit(4));`;
+      child = spawn(process.execPath, ['-e', code], { env: { ...process.env, PM_MODULE: require.resolve('../bridge/planning'), PM_LEDGER: ledger, PM_PLAN: id }, stdio: 'ignore', windowsHide: true });
+      const deadline = Date.now() + 12000;
+      while (!store.get(id)?.pmMessages?.length && Date.now() < deadline && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 20));
+      const message = store.get(id)?.pmMessages?.[0]; assert.ok(message); assert.equal(message.state, 'queued'); assert.equal(message.owner?.pid, child.pid); assert.ok(message.owner?.birthId); assert.equal(store.get(id)?.pm.turn, undefined);
+      const exited = new Promise<void>((resolve, reject) => { child!.once('exit', () => resolve()); child!.once('error', reject); });
+      assert.equal(child.kill(), true); await exited;
+    });
+    let launches = 0; const restarted = new PlanStore(ledger);
+    const pm = new PlanPmService({ store: restarted, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => false, executeAuxiliary: async () => { launches++; throw new Error('unexpected launch'); } });
+    const pump = new PlanPmEventPump(restarted, pm); await pump.run(id); pump.dispose();
+    const message = new PlanStore(ledger).get(id)!.pmMessages![0]; assert.equal(message.state, 'interrupted'); assert.equal(message.text, 'preserve this message'); assert.match(message.error!, /send it again/); assert.equal(message.turnId, undefined); assert.equal(launches, 0);
+  } finally { if (child && child.exitCode === null && child.signalCode === null) child.kill(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('PM recovery retains live, unknown, and turn-bound queued messages', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-chat-evidence-'));
+  const liveHost = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const store = new PlanStore(path.join(dir, 'ledger')); const plan = record();
+    let birthId: string | undefined; for (let n = 0; n < 40 && !birthId; n++) { birthId = getProcessBirthId(liveHost.pid!); if (!birthId) await new Promise(resolve => setTimeout(resolve, 25)); } assert.ok(birthId);
+    plan.pmMessages = [
+      { id: 'live', text: 'live host', at: 'now', state: 'queued', owner: { pid: liveHost.pid!, birthId } },
+      { id: 'legacy', text: 'unknown owner', at: 'now', state: 'queued' },
+      { id: 'bound', text: 'turn evidence', at: 'now', state: 'queued', owner: { pid: 2147483647, birthId: '1' }, turnId: 'existing-turn' },
+      { id: 'receipt', text: 'intent evidence', at: 'now', state: 'queued', owner: { pid: 2147483647, birthId: '1' }, intentIds: ['existing-intent'] },
+    ]; await store.create(plan); let launches = 0;
+    const pm = new PlanPmService({ store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => false, executeAuxiliary: async () => { launches++; throw new Error('unexpected launch'); } });
+    const pump = new PlanPmEventPump(store, pm); await pump.run(id);
+    let current = store.get(id)!; assert.deepEqual(current.pmMessages!.map(m => m.state), ['queued', 'queued', 'queued', 'queued']); assert.equal(launches, 0);
+    current.pm.turn = { id: 'existing-turn', n: 1, kind: 'chat', token: 'secret', tokenValid: true, startedAt: 'now', expiresAt: '2099-01-01T00:00:00Z', eventThrough: 0, chatMessageId: 'bound' };
+    await store.update(id, current.revision, p => { p.pm.turn = current.pm.turn; }); await pump.run(id); pump.dispose();
+    current = store.get(id)!; assert.equal(current.pm.turn?.id, 'existing-turn'); assert.equal(current.pmMessages!.find(m => m.id === 'bound')?.state, 'queued'); assert.equal(current.pmMessages!.find(m => m.id === 'receipt')?.state, 'queued'); assert.equal(launches, 0);
+  } finally { if (liveHost.exitCode === null && liveHost.signalCode === null) { const exited = new Promise<void>(resolve => liveHost.once('exit', () => resolve())); liveHost.kill(); await exited; } fs.rmSync(dir, { recursive: true, force: true }); }
 });

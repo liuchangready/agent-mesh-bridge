@@ -154,7 +154,7 @@ export class PlanScheduler {
 
   /** Plan-only controls serialize with dispatch admission. In-flight tasks remain untouched. */
   async control(planId: string, type: PlanControlIntent['type'], intentId: string, options?: { pauseInFlight?: boolean }): Promise<PlanControlIntent> {
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(intentId) || !['pause', 'resume', 'cancel'].includes(type)) throw new Error('Invalid control intent');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(intentId) || !['start', 'pause', 'resume', 'cancel'].includes(type)) throw new Error('Invalid control intent');
     if (options?.pauseInFlight && (type !== 'pause' || !this.deps.pauseTask)) throw new Error('Plan task pause is unavailable');
     const result = await this.deps.store.withSchedulerLock(planId, async () => {
       for (;;) {
@@ -162,6 +162,7 @@ export class PlanScheduler {
         const prior = plan.controlIntents?.find(i => i.intentId === intentId);
         if (prior) { if (prior.type !== type || !!prior.pauseInFlight !== !!options?.pauseInFlight) throw new Error('Intent identity conflict'); return prior; }
         if (plan.dispatchIntents?.some(i => i.intentId === intentId) || plan.localActions?.some(i => i.intentId === intentId) || plan.replaceIntents?.some(i => i.intentId === intentId) || plan.retryIntents?.some(i => i.intentId === intentId)) throw new Error('Intent identity conflict');
+        if (type === 'start' && (plan.status !== 'draft' || plan.pm.turn || plan.nodes.some(n => n.threadId || n.pendingIntentId || n.attempts.length || !['pending', 'ready', 'blocked'].includes(n.state)) || (plan.dispatchIntents?.length || 0) > 0 || (plan.retryIntents?.length || 0) > 0 || (plan.replaceIntents?.length || 0) > 0)) throw new Error('Plan is not a clean draft');
         if (type === 'pause' && plan.status !== 'running') throw new Error('Plan is not running');
         if (type === 'resume' && plan.status !== 'paused' && !(plan.status === 'needs_attention' && plan.attentionOrigin === 'reconciliation' && this.reconciliationResolved(plan))) throw new Error('Plan is not paused or reconciliation evidence remains unresolved');
         if (type === 'cancel' && ['cancelled', 'completed', 'failed'].includes(plan.status)) throw new Error('Plan is terminal');
@@ -179,9 +180,9 @@ export class PlanScheduler {
         try {
           const updated = await this.deps.store.update(planId, plan.revision, p => {
             (p.controlIntents ??= []).push(intent);
-            p.status = type === 'pause' ? 'paused' : type === 'resume' ? 'running' : 'cancelled';
+            p.status = type === 'pause' ? 'paused' : type === 'cancel' ? 'cancelled' : 'running';
             if (type === 'resume' || type === 'cancel') for (const control of p.controlIntents) for (const target of control.pauseTargets || []) if (target.state === 'pending') { target.state = 'revoked'; target.error = type === 'resume' ? 'Plan resumed' : 'Plan cancelled'; }
-            if (type === 'resume') { delete p.attentionOrigin; delete p.statusReason; (p.events ??= []).push({ seq: p.nextEventSeq++, type: 'plan_started', at: intent.acceptedAt }); const derived = derivePlanState(p); p.nodes = derived.nodes; p.status = derived.status; }
+            if (type === 'resume' || type === 'start') { delete p.attentionOrigin; delete p.statusReason; (p.events ??= []).push({ seq: p.nextEventSeq++, type: 'plan_started', at: intent.acceptedAt }); const derived = derivePlanState(p); p.nodes = derived.nodes; p.status = derived.status; }
             if (type === 'cancel') {
               if (p.pm.turn) p.pm.turn.tokenValid = false;
               for (const i of p.dispatchIntents || []) if (i.state === 'accepted') { i.state = 'rejected_at_execution'; i.error = 'Plan cancelled'; }

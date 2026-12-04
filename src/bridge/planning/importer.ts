@@ -13,7 +13,11 @@ export interface PlanImportOptions {
   /** Verify dedicated reviewer/worker routing, including same-agent model restrictions. */
   validateRouting: (agent: PlanAgent, reviewer: PlanAgent) => boolean;
   defaultAgent: PlanAgent; pmModel?: string;
-  maxActiveTasks: number; maxRetriesPerNode: number; countWaitingAsActive: boolean;
+  /** Upper bound; also the historical default when defaultMaxActiveTasks is omitted. */
+  maxActiveTasks: number;
+  /** Default for plans that omit policy.maxActiveTasks. */
+  defaultMaxActiveTasks?: number;
+  maxRetriesPerNode: number; countWaitingAsActive: boolean;
 }
 const agents = ['codex', 'claude_code', 'antigravity', 'deepseek_harness'];
 const idPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -69,7 +73,7 @@ export function importPlan(filePath: string, options: PlanImportOptions): PlanRe
   const defaultReviewer = agent(defaults.reviewer ?? pmAgent, 'defaults.reviewer', options);
   const template = optionalString(defaults.templateId, 'defaults.templateId'); if (template && !options.validateTemplate(template)) bad('defaults.templateId', 'Unknown template');
   const policy = raw.policy === undefined ? {} : object(raw.policy, 'policy', ['maxActiveTasks','maxRetriesPerNode']);
-  const maxActiveTasks = integer(policy.maxActiveTasks ?? options.maxActiveTasks, 'policy.maxActiveTasks', 1, options.maxActiveTasks);
+  const maxActiveTasks = integer(policy.maxActiveTasks ?? options.defaultMaxActiveTasks ?? options.maxActiveTasks, 'policy.maxActiveTasks', 1, options.maxActiveTasks);
   const maxRetriesPerNode = integer(policy.maxRetriesPerNode ?? options.maxRetriesPerNode, 'policy.maxRetriesPerNode', 0, options.maxRetriesPerNode);
   if (!Array.isArray(raw.tasks) || !raw.tasks.length || raw.tasks.length > 200) bad('tasks', 'Expected 1 to 200 tasks');
   const ids = new Set<string>();

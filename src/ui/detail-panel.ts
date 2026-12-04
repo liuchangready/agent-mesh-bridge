@@ -1,4 +1,4 @@
-import { TaskQueryService } from '../bridge/application/task-query';
+﻿import { TaskQueryService } from '../bridge/application/task-query';
 import { taskArtifactBase } from '../bridge/round-log';
 import { getTaskExecutionPath } from '../bridge/types';
 import * as fs from 'fs';
@@ -128,6 +128,11 @@ export class TaskDetailPanel {
           case 'copiedNotice':
             vscode.window.showInformationMessage('已复制最近 1,000 行日志到剪贴板。');
             break;
+          case 'openPlan': {
+            const task = this.queries.getFreshTask(this.currentThreadId);
+            if (task?.planRef) await vscode.commands.executeCommand('agent-mesh-bridge.openPlan', task.planRef.planId);
+            break;
+          }
           case 'refresh':
             this.update();
             break;
@@ -847,6 +852,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
       <span class="badge" style="background: ${badgeColor};">${escapeHtml(displayStatus.toUpperCase())}</span>
     </div>
 
+    ${thread.planRef ? `<p>Plan: ${escapeHtml(thread.planRef.planId)} - Node ${escapeHtml(thread.planRef.nodeId)} <button onclick="openPlan()">Open plan</button></p>` : ''}
     <div class="meta-grid">
       <div class="meta-item">
         <div class="meta-label">Thread ID</div>
@@ -1221,6 +1227,8 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
 
   <script>
     const vscode = acquireVsCodeApi();
+
+    function openPlan() { vscode.postMessage({ command: 'openPlan' }); }
 
     function retryFailedRound() {
       vscode.postMessage({ command: 'retryFailedRound' });
