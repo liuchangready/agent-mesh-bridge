@@ -153,10 +153,12 @@ export class MergeCoordinator {
       child.once('error', (failure) => { error = failure; });
       child.once('close', (code) => resolve({ code, error }));
     });
+    let recoveryBirthId: string | undefined;
     try {
       if (!child.pid) throw new Error('Repository recovery Git launcher did not receive a PID.');
       const native = this.lock.getNativeJobLease();
       const birthId = child.pid && (!native || process.platform !== 'win32') ? getProcessBirthId(child.pid) : undefined;
+      recoveryBirthId = birthId;
       if (registration) this.executions.attachChildPid(child.pid, registration);
       if (process.platform !== 'win32' || !native) await this.lock.attachChildPid(child.pid);
       if (this.activeChildPidCallback && child.pid) await this.activeChildPidCallback(child.pid, child, birthId);
@@ -167,7 +169,8 @@ export class MergeCoordinator {
       if (result.error || result.code !== 0) throw new Error(`Repository recovery Git command failed (${args.join(' ')}): ${String(Buffer.concat(stderr).toString().trim() || result.error?.message || `exit ${result.code}`)}`);
       return Buffer.concat(stdout).toString().trim();
     } catch (error) {
-      if (child.pid) killProcessTree(child, getProcessBirthId(child.pid), true);
+      child.stdin?.destroy();
+      if (child.pid) killProcessTree(child, recoveryBirthId, true);
       await completion;
       throw error;
     } finally { if (registration) this.executions.end(registration); }
@@ -248,12 +251,8 @@ export class MergeCoordinator {
           }
         } catch (error) {
           trackingError = error as Error;
-          // Attachment failed before it could supply an identity. Query only for
-          // stopping a live child, and only accept an identity from this launch.
-          if (child.pid && !childHasExited(child)) {
-            const birthId = getProcessBirthId(child.pid);
-            if (birthId) killProcessTree(child, birthId, true);
-          }
+          // A failed binding cannot authorize rediscovery by numeric PID.
+          // Closing the unopened start gate below lets the launcher exit.
         }
       }
       // The child is already spawned: a rejected identity binding must stop this

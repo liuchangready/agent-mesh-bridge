@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
-import { getProcessBirthId } from '../bridge/platform';
+import { getProcessBirthId, probeProcessIdentity, windowsDescendantIdentitiesFromSnapshot } from '../bridge/platform';
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -76,7 +76,8 @@ describe('TaskExecutionRegistry - observation without mutual exclusion', () => {
       assert.equal(JSON.parse(fs.readFileSync(target.recordPath, 'utf8')).childBirthId, childBirthId);
       registry.killOrphanChild('thread_other', true);
       assert.strictEqual(child.exitCode, null, 'cancelling an unrelated thread must not kill this child');
-      registry.killOrphanChild('thread_target', true);
+      const stopped = registry.killOrphanChild('thread_target', true);
+      if (process.platform === 'win32') assert.strictEqual(stopped, true);
       await exited;
       assert.notStrictEqual(child.exitCode, null);
     } finally {
@@ -86,6 +87,33 @@ describe('TaskExecutionRegistry - observation without mutual exclusion', () => {
       registry.dispose();
     }
   });
+
+  test('Windows orphan stop refuses missing and mismatched identity', { skip: process.platform !== 'win32' }, () => {
+    const registry = new TaskExecutionRegistry(tempDir());
+    const child = child_process.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    assert.ok(child.pid);
+    const birth = getProcessBirthId(child.pid!);
+    assert.ok(birth);
+    const registration = registry.begin('thread_orphan_identity', 1);
+    try {
+      registry.attachChildPid(child.pid, registration);
+      assert.strictEqual(registry.killOrphanChild(registration.threadId, true), false);
+      registry.attachChildPid(child.pid, registration, '1');
+      assert.strictEqual(registry.killOrphanChild(registration.threadId, true), false);
+      assert.strictEqual(probeProcessIdentity(child.pid!, birth), 'alive');
+    } finally { child.kill(); registry.end(registration); registry.dispose(); }
+  });
+});
+
+test('Windows ancestry identities come from the same snapshot as parent links', () => {
+  const rows = [{ ProcessId: 10, ParentProcessId: 1, Created: '100' },
+    { ProcessId: 11, ParentProcessId: 10, Created: '200' }];
+  assert.deepStrictEqual(windowsDescendantIdentitiesFromSnapshot(10, '100', rows), [{ pid: 11, birthId: '200' }]);
+  assert.throws(() => windowsDescendantIdentitiesFromSnapshot(10, '101', rows));
+  assert.throws(() => windowsDescendantIdentitiesFromSnapshot(10, '100', [rows[0], { ...rows[1], Created: null }]));
+  assert.throws(() => windowsDescendantIdentitiesFromSnapshot(10, '100', [rows[1]]));
+  assert.deepStrictEqual(windowsDescendantIdentitiesFromSnapshot(10, '100', [rows[1]], true), [{ pid: 11, birthId: '200' }]);
+  assert.throws(() => windowsDescendantIdentitiesFromSnapshot(10, '100', [{ ...rows[0], Created: '300' }, rows[1]], true));
 });
 
 test('temp execution-registry directories are removed', () => {
