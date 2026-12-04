@@ -882,10 +882,41 @@ export function getTaskExecutionPath(thread: DelegationThread): string {
 }
 
 export interface PlanRef { planId: string; nodeId: string; attemptNo: number; intentId: string }
+export interface PlanReplacementGuard { sourceThreadId: string; sourceRef: PlanRef; failureRevision: number; replacementRef: PlanRef }
+export interface PlanReplacementCreatedProof { threadId: string; source: PlanReplacementGuard }
+/** Immutable dispatch identity captured in the same durable record as deletion. */
+export interface PlanDeletedDispatchEvidence { threadId: string; planRef: PlanRef; workspaceId: string; workspaceRoot: string; executionPath: string; worktreePath: string; commonDir: string; deliveryRef: string; deliveryRepositoryPath: string }
+export interface PlanReplacementReceipt extends PlanReplacementGuard { state: 'reserved' | 'created' | 'no_side_effects'; at: string }
+/** Trusted host identity for an individually guarded plan pause. */
+export interface PlanPauseGuard { intentId: string; planRef: PlanRef; operationId: string; generation: number; runId?: string }
+export interface PlanPauseReceipt extends PlanPauseGuard { acceptedAt: string }
+export interface PlanRetryGuard { intentId: string; planRef: PlanRef; failureRevision: number; stage?: FailureStage; retarget?: { targetAgent: AgentId; targetModel?: string; receiverSessionId: string; reason: string; acceptedAt: string } }
+export interface PlanRetryReceipt extends PlanRetryGuard { generation: number; acceptedAt: string }
+export interface PlanRetargetGuard extends PlanRetryGuard { targetAgent: AgentId; reason: string }
+export interface PlanRetargetReceipt extends PlanRetargetGuard { acceptedAt: string; receiverSessionId: string; targetModel?: string }
+export function samePlanRetryRetarget(a: PlanRetryGuard['retarget'], b: PlanRetryGuard['retarget']): boolean {
+  if (!a || !b) return a === b;
+  return a.targetAgent === b.targetAgent && a.targetModel === b.targetModel && a.receiverSessionId === b.receiverSessionId && a.reason === b.reason && a.acceptedAt === b.acceptedAt;
+}
+
+/** A retry following a plan retarget must still use precisely that committed executor. */
+export function planRetryRetargetIsCurrent(task: DelegationThread, guard: PlanRetryGuard): boolean {
+  const receipt = task.planRetargetReceipts?.find(r => r.intentId === guard.intentId);
+  if (!guard.retarget) return !receipt;
+  const expected = guard.retarget;
+  return !!receipt && receipt.failureRevision === guard.failureRevision && (receipt.stage || 'execution') === (guard.stage || 'execution') &&
+    receipt.planRef.planId === guard.planRef.planId && receipt.planRef.nodeId === guard.planRef.nodeId && receipt.planRef.attemptNo === guard.planRef.attemptNo && receipt.planRef.intentId === guard.planRef.intentId &&
+    receipt.targetAgent === expected.targetAgent && receipt.targetModel === expected.targetModel && receipt.receiverSessionId === expected.receiverSessionId && receipt.reason === expected.reason && receipt.acceptedAt === expected.acceptedAt &&
+    task.targetAgent === expected.targetAgent && task.targetModel === expected.targetModel && task.receiverSessionId === expected.receiverSessionId;
+}
 
 export interface DelegationThread {
   /** Written only by the trusted plan dispatch path. */
   planRef?: PlanRef;
+  planReplacementReceipts?: PlanReplacementReceipt[];
+  planPauseReceipts?: PlanPauseReceipt[];
+  planRetryReceipts?: PlanRetryReceipt[];
+  planRetargetReceipts?: PlanRetargetReceipt[];
   failure?: TaskFailure;
   failureRevision?: number;
   execution?: ExecutionControl;

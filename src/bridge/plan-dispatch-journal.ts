@@ -1,4 +1,4 @@
-﻿import * as fs from 'fs';
+import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { DelegationThread, PlanRef } from './types';
@@ -8,6 +8,7 @@ import { TaskStore, THREADS_DIR_NAME } from './task-store';
  * reservation, a vanished row, and uncertain side effects must not cause replay. */
 export type PlanDispatchReconciliation =
   | { state: 'created'; threadId: string; task: DelegationThread }
+  | { state: 'deleted'; threadId: string; evidence: import('./types').PlanDeletedDispatchEvidence }
   | { state: 'no_side_effects' }
   | { state: 'in_progress'; threadId: string }
   | { state: 'unknown'; threadId?: string; reason: string };
@@ -118,23 +119,30 @@ export class PlanDispatchJournal {
       return { state: 'no_side_effects' };
     }
     if (matching.length > 1) return { state: 'unknown', threadId: reservation.threadId, reason: 'Multiple tasks match this attempt' };
+    let deleted: import('./types').PlanDeletedDispatchEvidence | undefined;
+    try { deleted = this.store.getDeletedPlanEvidence(reservation.threadId); } catch { return { state: 'unknown', threadId: reservation.threadId, reason: 'Deletion evidence cannot be completely inspected' }; }
     const task = matching[0];
+    const tombstoned = this.store.isTaskTombstoned(reservation.threadId);
     if (task) {
       if (task.threadId !== reservation.threadId || !sameRef(task.planRef, ref) || task.workspace.rootPath !== reservation.workspaceRoot ||
           task.worktree?.commonDir !== reservation.commonDir || task.worktree?.deliveryTarget?.ref !== reservation.deliveryRef ||
           task.worktree?.deliveryTarget?.repositoryPath !== reservation.deliveryRepositoryPath)
         return { state: 'unknown', threadId: reservation.threadId, reason: 'Task binding conflicts with reservation' };
-      return { state: 'created', threadId: task.threadId, task };
+      if (!deleted && !tombstoned) return { state: 'created', threadId: task.threadId, task };
     }
     if (active.has(file)) return { state: 'in_progress', threadId: reservation.threadId };
     try {
       if (fs.readdirSync(path.dirname(file)).some(name => name.startsWith(path.basename(file) + '.no-side-effects.') && name.endsWith('.tmp')))
         return { state: 'unknown', threadId: reservation.threadId, reason: 'No-side-effects proof publication was interrupted' };
       const receipt = JSON.parse(fs.readFileSync(file + '.no-side-effects', 'utf8'));
-      if (receipt.version === 1 && JSON.stringify(receipt.reservation) === JSON.stringify(reservation)) return { state: 'no_side_effects' };
+      if (receipt.version === 1 && JSON.stringify(receipt.reservation) === JSON.stringify(reservation)) return deleted || tombstoned || task ? { state: 'unknown', threadId: reservation.threadId, reason: 'Task or deletion evidence conflicts with no-side-effects receipt' } : { state: 'no_side_effects' };
       return { state: 'unknown', threadId: reservation.threadId, reason: 'No-side-effects evidence does not match reservation' };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { state: 'unknown', threadId: reservation.threadId, reason: 'No-side-effects evidence cannot be read' };
+    }
+    if (deleted) {
+      if (!sameRef(deleted.planRef, ref) || deleted.threadId !== reservation.threadId || deleted.workspaceRoot !== reservation.workspaceRoot || deleted.commonDir !== reservation.commonDir || deleted.deliveryRef !== reservation.deliveryRef || deleted.deliveryRepositoryPath !== reservation.deliveryRepositoryPath) return { state: 'unknown', threadId: reservation.threadId, reason: 'Deletion evidence conflicts with dispatch reservation' };
+      return { state: 'deleted', threadId: reservation.threadId, evidence: deleted };
     }
     return { state: 'unknown', threadId: reservation.threadId, reason: 'Reservation has no task; side effects or owner exit cannot be proved' };
   }

@@ -14,6 +14,10 @@ import {
   ExecutionRun,
   FailureStage,
   ProcessIdentity,
+  PlanPauseGuard,
+  PlanRetryGuard,
+  planRetryRetargetIsCurrent,
+  samePlanRetryRetarget,
   TaskDecisionRecord,
   TaskDecisionResumePoint,
   ThreadStatus,
@@ -2666,7 +2670,7 @@ export class ExecutionController {
    * Manual retry: creates a new generation, resets autoRetriesUsed and spentActiveMs.
    * Executor changes can wait for approval before the guarded retry transition.
    */
-  public async retryOperation(threadId: string, prepare?: () => Promise<void>): Promise<DelegationThread> {
+  public async retryOperation(threadId: string, prepare?: () => Promise<void>, planRetry?: PlanRetryGuard): Promise<DelegationThread> {
     if (!this.admissionEnabled) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -2674,13 +2678,23 @@ export class ExecutionController {
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
     requireV2ExecutionEligibility(thread, 'retry this task');
 
+    if (planRetry) {
+      const prior = thread.planRetryReceipts?.find(r => r.intentId === planRetry.intentId);
+      if (prior) {
+        if (prior.failureRevision !== planRetry.failureRevision || !samePlanRetryRetarget(prior.retarget, planRetry.retarget) || (prior.stage || 'execution') !== (planRetry.stage || 'execution') || prior.planRef.planId !== planRetry.planRef.planId || prior.planRef.nodeId !== planRetry.planRef.nodeId || prior.planRef.attemptNo !== planRetry.planRef.attemptNo || prior.planRef.intentId !== planRetry.planRef.intentId) throw new Error('PLAN_RETRY_IDENTITY_CONFLICT');
+        return thread;
+      }
+      const stage = planRetry.stage || 'execution';
+      if (prepare || thread.failure?.stage !== stage || (stage === 'execution' && thread.execution.phase !== 'develop') || (['review', 'bootstrap'].includes(stage) && thread.execution.phase !== 'review') || (stage === 'merge' && (thread.execution.phase !== 'merge' || thread.failure.code !== 'VALIDATION_FAILED'))) throw new Error('PLAN_RETRY_STAGE_UNSUPPORTED');
+    }
+
     const captured = thread.execution;
     if (isConfirmedBootstrapHandoffFailure(thread)) {
       if (prepare) {
         await recoverConfirmedBootstrapHandoff(this.taskStore, threadId, undefined, true);
         await prepare();
       }
-      const recovered = await recoverConfirmedBootstrapHandoff(this.taskStore, threadId);
+      const recovered = await recoverConfirmedBootstrapHandoff(this.taskStore, threadId, undefined, false, planRetry);
       if (!this.ownsRuns) return recovered;
       await this.startExecution(threadId);
       return this.taskStore.getTask(threadId) || recovered;
@@ -2717,6 +2731,11 @@ export class ExecutionController {
         throw new Error(`Cannot retry task ${threadId}: execution identity changed`);
       }
       assertRetryable(t, e);
+      if (planRetry) {
+        const stage = planRetry.stage || 'execution';
+        if (!planRetryRetargetIsCurrent(t, planRetry)) throw new Error('PLAN_RETARGET_SUPERSEDED');
+        if (!planRetry.intentId || t.status !== 'failed' || t.failure?.stage !== stage || t.failureRevision !== planRetry.failureRevision || t.reviewBlocked || (t.decision && !t.decision.answer) || (stage === 'execution' && e.phase !== 'develop') || (['review', 'bootstrap'].includes(stage) && e.phase !== 'review') || (stage === 'merge' && (e.phase !== 'merge' || t.failure.code !== 'VALIDATION_FAILED')) || e.run || e.next || e.queue || t.planRef?.planId !== planRetry.planRef.planId || t.planRef.nodeId !== planRetry.planRef.nodeId || t.planRef.attemptNo !== planRetry.planRef.attemptNo || t.planRef.intentId !== planRetry.planRef.intentId || t.planRetryReceipts?.some(r => r.intentId === planRetry.intentId)) throw new Error('PLAN_RETRY_STALE_OR_INELIGIBLE');
+      }
       if (e.phase === 'develop') {
         const round = t.rounds.find(entry => entry.round === e.round && entry.type !== 'approval');
         if (!round) throw new Error('Cannot retry execution: current work round is missing.');
@@ -2748,12 +2767,13 @@ export class ExecutionController {
       }
       clearTaskFailure(t);
       e.generation += 1;
+      if (planRetry) (t.planRetryReceipts ??= []).push({ ...structuredClone(planRetry), generation: e.generation, acceptedAt: new Date().toISOString() });
       e.attempt = 0;
       e.autoRetriesUsed = 0;
       e.budget.spentActiveMs = 0;
       e.run = undefined;
       e.queue = undefined;
-      if (retryBootstrap || !this.ownsRuns) t.status = 'queued';
+      if (retryBootstrap || !this.ownsRuns || planRetry) t.status = 'queued';
     });
     const nextGen = updated.execution?.generation ?? captured.generation + 1;
     await this.startExecution(threadId, captured.phase, { allowStates: ['failed', 'queued'], generation: nextGen });
@@ -2859,11 +2879,13 @@ export class ExecutionController {
     by = 'user',
     cleanupToken?: string,
     expected?: { generation: number; operationId: string },
+    planPause?: PlanPauseGuard,
   ): Promise<DelegationThread> {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
 
+    if (planPause && thread.execution?.version !== 2) throw new Error('PLAN_PAUSE_CONTROLLER_UNAVAILABLE');
     if (thread.execution?.version === 2) {
       if (expected && (thread.execution.generation !== expected.generation || thread.execution.operationId !== expected.operationId)) {
         throw new Error(`Cannot pause task ${threadId}: execution generation or operation changed.`);
@@ -2872,6 +2894,17 @@ export class ExecutionController {
         ...run.mergeLockHelper,
       });
       const captured = thread.execution;
+      const recordPlanPause = (task: DelegationThread): void => {
+        if (!planPause) return;
+        const execution = task.execution;
+        if (!planPause.intentId || task.planRef?.planId !== planPause.planRef.planId || task.planRef?.nodeId !== planPause.planRef.nodeId || task.planRef?.attemptNo !== planPause.planRef.attemptNo || task.planRef?.intentId !== planPause.planRef.intentId ||
+            execution?.version !== 2 || execution.operationId !== planPause.operationId || execution.generation !== planPause.generation ||
+            execution.run?.id !== planPause.runId || !['queued', 'running', 'reviewing', 'merging'].includes(task.status) || task.cleanup) {
+          throw new Error('PLAN_PAUSE_STALE_OR_INELIGIBLE');
+        }
+        if (task.planPauseReceipts?.some(r => r.intentId === planPause.intentId)) throw new Error('PLAN_PAUSE_ALREADY_RECORDED');
+        (task.planPauseReceipts ??= []).push({ ...structuredClone(planPause), acceptedAt: new Date().toISOString() });
+      };
       const capturedRun = captured.run ? structuredClone(captured.run) : undefined;
       const cleanupMatches = (task: DelegationThread) => !task.cleanup || Boolean(
         cleanupToken && task.cleanup.token === cleanupToken && task.cleanup.action === 'delete' &&
@@ -2885,6 +2918,7 @@ export class ExecutionController {
               execution.operationId !== captured.operationId || execution.run || !cleanupMatches(task)) {
             throw new Error(`Cannot pause task ${threadId}: execution changed or cleanup is active.`);
           }
+          recordPlanPause(task);
           appendInterruption(task, { kind: 'paused', reason, at: new Date().toISOString(), by });
           task.status = 'paused';
           execution.queue = undefined;
@@ -2902,6 +2936,7 @@ export class ExecutionController {
             JSON.stringify(execution.next) !== JSON.stringify(capturedNext)) {
           throw new Error(`Cannot pause task ${threadId}: run identity changed or cleanup is active.`);
         }
+        recordPlanPause(task);
         for (const scope of execution.run.processScopes || []) {
           if (scope.backend !== 'windows-job' || scope.threadId !== threadId || scope.runId !== capturedRun.id ||
               scope.operationId !== captured.operationId || scope.generation !== captured.generation) continue;

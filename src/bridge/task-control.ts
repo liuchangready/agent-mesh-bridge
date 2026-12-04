@@ -222,11 +222,22 @@ export class TaskControlService {
    * Pause a queued/running task. The current round is marked
    * `paused` and keeps the original prompt so it can be resumed later.
    */
-  public async pauseTask(threadId: string, reason: string, by: string = 'user'): Promise<TaskControlResult> {
+  public async pauseTask(threadId: string, reason: string, by: string = 'user', planPause?: import('./types').PlanPauseGuard): Promise<TaskControlResult> {
     this.taskStore.loadFromDisk();
     const thread = this.taskStore.getTask(threadId);
     if (!thread) {
       throw new Error(`Task thread not found: ${threadId}`);
+    }
+
+    if (planPause) {
+      const receipt = thread.planPauseReceipts?.find(r => r.intentId === planPause.intentId);
+      if (receipt) {
+        if (receipt.planRef.planId !== planPause.planRef.planId || receipt.planRef.nodeId !== planPause.planRef.nodeId || receipt.planRef.attemptNo !== planPause.planRef.attemptNo || receipt.planRef.intentId !== planPause.planRef.intentId || receipt.operationId !== planPause.operationId || receipt.generation !== planPause.generation || receipt.runId !== planPause.runId) throw new Error('PLAN_PAUSE_IDENTITY_CONFLICT');
+        if (thread.status !== 'paused' || thread.execution?.operationId !== planPause.operationId || thread.execution.generation !== planPause.generation || (thread.execution.run && thread.execution.run.id !== planPause.runId)) throw new Error('PLAN_PAUSE_RESULT_CHANGED');
+        return { threadId, status: thread.execution?.run ? 'STOPPING' : 'PAUSED', reason, message: 'Plan pause was already recorded; inspect the task run for exit confirmation.' };
+      }
+      if (thread.execution?.version !== 2 || !ExecutionController.getInstance()) throw new Error('PLAN_PAUSE_CONTROLLER_UNAVAILABLE');
+      if (thread.status === 'paused') throw new Error('PLAN_PAUSE_STALE_OR_INELIGIBLE');
     }
 
     const v2Execution = thread.execution?.version === 2 ? thread.execution : undefined;
@@ -301,7 +312,7 @@ export class TaskControlService {
       let settled: DelegationThread | undefined;
       let pauseError: unknown;
       for (let attempt = 0; attempt < 2 && !settled; attempt++) {
-        try { settled = await controller.pauseExecution(threadId, normalizedReason, by, undefined, expectedExecution); }
+        try { settled = planPause ? await controller.pauseExecution(threadId, normalizedReason, by, undefined, expectedExecution, planPause) : await controller.pauseExecution(threadId, normalizedReason, by, undefined, expectedExecution); }
         catch (error) {
           pauseError = error;
           const fresh = this.taskStore.reloadTask(threadId);
@@ -309,6 +320,7 @@ export class TaskControlService {
         }
       }
       const latest = this.taskStore.reloadTask(threadId);
+      if (planPause && !latest?.planPauseReceipts?.some(r => r.intentId === planPause.intentId && r.operationId === planPause.operationId && r.generation === planPause.generation && r.runId === planPause.runId && r.planRef.planId === planPause.planRef.planId && r.planRef.nodeId === planPause.planRef.nodeId && r.planRef.attemptNo === planPause.planRef.attemptNo && r.planRef.intentId === planPause.planRef.intentId)) throw pauseError || new Error('PLAN_PAUSE_RECEIPT_MISSING');
       this.assertPauseCommitted(threadId, latest, expectedExecution, settled, pauseError);
       const runIdentity = latest.execution?.run ? { runId: latest.execution.run.id, ...expectedExecution } : undefined;
       this.cancellationRegistry.request(threadId, 'pause', normalizedReason, by, runIdentity);

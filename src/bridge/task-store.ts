@@ -822,6 +822,7 @@ export class TaskStore extends EventEmitter {
     change: (thread: DelegationThread) => void,
     cleanupToken?: string,
     runExitProof?: { runId: string; operationId: string; generation: number },
+    replacementToken?: string,
   ): Promise<DelegationThread> {
     return this.withExecutionLock(threadId, async () => {
       if (this.isTaskTombstoned(threadId)) {
@@ -841,6 +842,8 @@ export class TaskStore extends EventEmitter {
       if (!thread) {
         throw new Error(`Task thread not found: ${threadId}`);
       }
+      const replacement = thread.planReplacementReceipts?.find(r => r.state === 'reserved');
+      if (replacement && replacement.replacementRef.intentId !== replacementToken) throw new Error('PLAN_REPLACEMENT_PENDING');
       if (thread.cleanup && thread.cleanup.stage === 'in_progress' && cleanupToken !== thread.cleanup.token) {
         throw new Error(
           `Cannot transition execution for ${threadId}: task is reserved for cleanup (${thread.cleanup.action}) by token ${thread.cleanup.token}`,
@@ -880,6 +883,39 @@ export class TaskStore extends EventEmitter {
     });
   }
 
+  /** Short task CAS; no Git or subprocess work is performed while holding the lock. */
+  public async claimPlanReplacement(guard: import('./types').PlanReplacementGuard): Promise<'reserved' | 'created' | 'no_side_effects'> {
+    for (;;) {
+      const current = this.reloadTask(guard.sourceThreadId); if (!current?.execution || current.execution.version !== 2) throw new Error('PLAN_REPLACEMENT_SOURCE_UNKNOWN');
+      let state: 'reserved' | 'created' | 'no_side_effects' = 'reserved';
+      try { await this.transitionExecution(guard.sourceThreadId, current.execution.revision, task => {
+        const same = (a: import('./types').PlanRef | undefined, b: import('./types').PlanRef) => !!a && a.planId === b.planId && a.nodeId === b.nodeId && a.attemptNo === b.attemptNo && a.intentId === b.intentId;
+        const active = task.planReplacementReceipts?.find(r => r.state === 'reserved');
+        const prior = task.planReplacementReceipts?.find(r => r.replacementRef.intentId === guard.replacementRef.intentId);
+        if (active && (!same(active.replacementRef, guard.replacementRef) || !same(active.sourceRef, guard.sourceRef) || active.failureRevision !== guard.failureRevision || active.sourceThreadId !== guard.sourceThreadId)) throw new Error('PLAN_REPLACEMENT_PENDING');
+        if (prior) { if (!same(prior.replacementRef, guard.replacementRef) || !same(prior.sourceRef, guard.sourceRef) || prior.failureRevision !== guard.failureRevision || prior.sourceThreadId !== guard.sourceThreadId) throw new Error('PLAN_REPLACEMENT_IDENTITY_CONFLICT'); state = prior.state; return; }
+        if (!same(task.planRef, guard.sourceRef) || guard.sourceRef.planId !== guard.replacementRef.planId || guard.sourceRef.nodeId !== guard.replacementRef.nodeId || task.status !== 'failed' || task.failureRevision !== guard.failureRevision || !task.failure || task.execution?.run || task.execution?.next || task.execution?.queue || task.cleanup) throw new Error('PLAN_REPLACEMENT_SOURCE_STALE');
+        (task.planReplacementReceipts ??= []).push({ ...structuredClone(guard), state: 'reserved', at: new Date().toISOString() });
+      }, undefined, undefined, guard.replacementRef.intentId); return state; }
+      catch (e) { if (/revision mismatch/i.test(String((e as Error).message))) continue; throw e; }
+    }
+  }
+  public async settlePlanReplacement(guard: import('./types').PlanReplacementGuard, result: 'created' | 'no_side_effects'): Promise<void> {
+    for (;;) {
+      const current = this.reloadTask(guard.sourceThreadId); if (!current?.execution) throw new Error('PLAN_REPLACEMENT_SOURCE_UNKNOWN');
+      const prior = current.planReplacementReceipts?.find(r => r.replacementRef.intentId === guard.replacementRef.intentId);
+      if (!prior) { if (result === 'created') throw new Error('PLAN_REPLACEMENT_RECEIPT_MISSING'); return; }
+      try { await this.transitionExecution(guard.sourceThreadId, current.execution.revision, task => {
+        const receipt = task.planReplacementReceipts?.find(r => r.replacementRef.intentId === guard.replacementRef.intentId);
+        const same = (a: import('./types').PlanRef, b: import('./types').PlanRef) => a.planId === b.planId && a.nodeId === b.nodeId && a.attemptNo === b.attemptNo && a.intentId === b.intentId;
+        if (!receipt || !same(receipt.sourceRef, guard.sourceRef) || !same(receipt.replacementRef, guard.replacementRef) || receipt.failureRevision !== guard.failureRevision || receipt.sourceThreadId !== guard.sourceThreadId) throw new Error('PLAN_REPLACEMENT_IDENTITY_CONFLICT');
+        if (receipt.state !== 'reserved' && receipt.state !== result) throw new Error('PLAN_REPLACEMENT_RESULT_CONFLICT');
+        receipt.state = result;
+      }, undefined, undefined, guard.replacementRef.intentId); return; }
+      catch (e) { if (/revision mismatch/i.test(String((e as Error).message))) continue; throw e; }
+    }
+  }
+
   /**
    * Acquire a cleanup reservation for a task under the task's short OS lock.
    * Sets thread.cleanup with the operation identity and returns the reservation token.
@@ -913,6 +949,7 @@ export class TaskStore extends EventEmitter {
       if (this.isTaskTombstoned(threadId)) {
         throw new Error(`Task ${threadId} has already been deleted and cannot be cleaned up`);
       }
+      if (thread.planReplacementReceipts?.some(r => r.state === 'reserved')) throw new Error('PLAN_REPLACEMENT_PENDING');
       if (thread.cleanup) {
         if (action === 'delete' && thread.cleanup.action === 'delete' && thread.cleanup.stage === 'in_progress') {
           return { token: thread.cleanup.token, thread };
@@ -1091,7 +1128,8 @@ export class TaskStore extends EventEmitter {
         const postTombstoneWarnings: string[] = [];
         this.ensureUpToDate();
         let current = this.tasks.get(threadId);
-        if (fs.existsSync(file)) {
+        const sourceFileExists = fs.existsSync(file);
+        if (sourceFileExists) {
           try {
             current = readThreadFile(file);
           } catch (err) {
@@ -1112,6 +1150,7 @@ export class TaskStore extends EventEmitter {
         // resources; it must not keep the task visible in the active ledger.
         const record = {
           threadId: current.threadId,
+          planDispatchEvidence: this.planDeletionEvidence(sourceFileExists ? current : undefined),
           title: current.title,
           initiatorAgent: current.initiatorAgent,
           targetAgent: current.targetAgent,
@@ -1233,6 +1272,25 @@ export class TaskStore extends EventEmitter {
     } catch {
       return false;
     }
+  }
+
+  private planDeletionEvidence(task: DelegationThread | undefined): import('./types').PlanDeletedDispatchEvidence | undefined {
+    const ref = task?.planRef; const workspace = task?.workspace; const worktree = task?.worktree; const target = worktree?.deliveryTarget;
+    if (!task || !ref || !workspace?.id || !workspace.rootPath || !workspace.executionPath || !worktree?.path || workspace.executionPath !== worktree.path || !worktree.commonDir || !target?.ref || !target.repositoryPath) return undefined;
+    return { threadId: task.threadId, planRef: structuredClone(ref), workspaceId: workspace.id, workspaceRoot: workspace.rootPath, executionPath: workspace.executionPath, worktreePath: worktree.path, commonDir: worktree.commonDir, deliveryRef: target.ref, deliveryRepositoryPath: target.repositoryPath };
+  }
+
+  /** Strictly read deletion evidence; malformed or contradictory tombstones remain unknown. */
+  public getDeletedPlanEvidence(threadId: string): import('./types').PlanDeletedDispatchEvidence | undefined {
+    let records: any[]; try { const text = fs.readFileSync(path.join(this.storageDir, 'deleted_tasks.log'), 'utf8'); if (text && !text.endsWith('\n')) throw new Error('Incomplete tombstone log'); records = text.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; }
+    const values = records.filter(r => r?.threadId === threadId && r.planDispatchEvidence !== undefined).map(r => r.planDispatchEvidence as import('./types').PlanDeletedDispatchEvidence);
+    if (!values.length) return undefined;
+    const first = values[0];
+    const valid = (v: import('./types').PlanDeletedDispatchEvidence) => v && v.threadId === threadId && v.planRef && typeof v.planRef.planId === 'string' && !!v.planRef.planId && typeof v.planRef.nodeId === 'string' && !!v.planRef.nodeId && Number.isSafeInteger(v.planRef.attemptNo) && v.planRef.attemptNo > 0 && typeof v.planRef.intentId === 'string' && !!v.planRef.intentId && typeof v.workspaceId === 'string' && !!v.workspaceId && typeof v.workspaceRoot === 'string' && !!v.workspaceRoot && typeof v.executionPath === 'string' && !!v.executionPath && v.executionPath === v.worktreePath && typeof v.commonDir === 'string' && !!v.commonDir && typeof v.deliveryRef === 'string' && !!v.deliveryRef && typeof v.deliveryRepositoryPath === 'string' && !!v.deliveryRepositoryPath;
+    const key = (v: import('./types').PlanDeletedDispatchEvidence) => JSON.stringify([v.threadId, v.planRef.planId, v.planRef.nodeId, v.planRef.attemptNo, v.planRef.intentId, v.workspaceId, v.workspaceRoot, v.executionPath, v.worktreePath, v.commonDir, v.deliveryRef, v.deliveryRepositoryPath]);
+    if (!valid(first) || values.some(v => !valid(v) || key(v) !== key(first))) throw new Error('Conflicting or invalid deleted plan evidence');
+    return structuredClone(first);
   }
 
   /**
@@ -2317,7 +2375,8 @@ export class TaskStore extends EventEmitter {
       return this.withExecutionLock(threadId, async () => {
         this.ensureUpToDate();
         let current = this.tasks.get(threadId);
-        if (fs.existsSync(file)) {
+        const sourceFileExists = fs.existsSync(file);
+        if (sourceFileExists) {
           try {
             current = readThreadFile(file);
           } catch (err) {
@@ -2328,10 +2387,12 @@ export class TaskStore extends EventEmitter {
           console.warn(`[TaskStore] Refusing deleteTask on ${threadId}: task is reserved for cleanup (${current.cleanup.action}) by ${current.cleanup.token}`);
           return false;
         }
+        if (current?.planReplacementReceipts?.some(r => r.state === 'reserved')) throw new Error('PLAN_REPLACEMENT_PENDING');
         const existed = Boolean(this.tasks.has(threadId) || fs.existsSync(file));
         if (existed) {
           this.appendTombstone({
             threadId,
+            planDispatchEvidence: this.planDeletionEvidence(sourceFileExists ? current : undefined),
             title: current?.title,
             initiatorAgent: current?.initiatorAgent,
             targetAgent: current?.targetAgent,

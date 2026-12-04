@@ -457,9 +457,16 @@ export function activate(context: vscode.ExtensionContext) {
     let planScheduler: PlanScheduler;
     const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan));
     planScheduler = new PlanScheduler({ store: planStore,
-      dispatch: (params, ref) => operations.dispatchPlan(operationContext, params, ref),
+      dispatch: (params, ref, source) => operations.dispatchPlan(operationContext, params, ref, source),
+      settleReplacement: (source, expected, proof) => operations.settlePlanReplacement(source, expected, proof),
+      hasDispatchReservation: ref => operations.hasPlanDispatchReservation(ref),
       reconcile: ref => operations.reconcilePlanDispatch(ref),
       getTask: id => queries.getFreshTask(id),
+      isTaskDeleted: id => taskStore.isTaskTombstoned(id),
+      getDeletedTaskEvidence: id => taskStore.getDeletedPlanEvidence(id),
+      pauseTask: (id, guard) => operations.pause(operationContext, id, 'Paused with plan', guard),
+      retryTask: (id, guard) => guard.stage === 'merge' ? operations.retryMerge(operationContext, id, guard) : operations.retry(operationContext, id, {}, guard),
+      retargetTask: (id, guard, reason) => operations.retarget(operationContext, id, { targetAgent: guard.targetAgent }, reason, undefined, guard),
       delivered: verifyPlanDelivery,
       maxActiveTasksCap: () => vscode.workspace.getConfiguration('agentMeshBridge').get<number>('plan.maxActiveTasksCap', 6),
       onEvents: plan => pmEvents.trigger(plan.planId),

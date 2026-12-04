@@ -24,7 +24,7 @@ export function checkPlanDispatchAdmission(plan: PlanRecord, nodeId: string, fac
   if (!Number.isSafeInteger(facts.maxActiveTasksCap) || facts.maxActiveTasksCap < 1 ||
       !Number.isSafeInteger(plan.policy.maxActiveTasks) || plan.policy.maxActiveTasks < 1) throw new Error('Invalid plan concurrency limit');
 
-  const occupied = (item: PlanNode): boolean => item.state === 'dispatching' || item.state === 'active' || facts.acceptedNodeIds.has(item.id);
+  const occupied = (item: PlanNode): boolean => item.state === 'dispatching' || item.state === 'active' || !!plan.replaceIntents?.some(i => i.intentId === item.pendingIntentId && i.state === 'executing') || facts.acceptedNodeIds.has(item.id);
   const active = current.nodes.filter(occupied);
   if (node.exclusiveGroup && active.some(item => item.exclusiveGroup === node.exclusiveGroup)) {
     return { allowed: false, reason: 'EXCLUSIVE_GROUP' };

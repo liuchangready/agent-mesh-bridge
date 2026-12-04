@@ -47,6 +47,8 @@ test('retries a confirmed bootstrap by queuing the original developer round afte
   };
   task.status = 'failed';
   task.failure = { ...outcome, stage: 'review', round: 1 };
+  task.failureRevision = 1; task.planRef = { planId: 'plan_test', nodeId: 'node', attemptNo: 1, intentId: 'dispatch' };
+  task.targetModel = 'first-default'; task.planRetargetReceipts = [{ intentId: 'plan-retry', planRef: task.planRef, failureRevision: 1, stage: 'review', targetAgent: task.targetAgent, targetModel: task.targetModel, receiverSessionId: task.receiverSessionId!, reason: 'reason', acceptedAt: 'receipt-time' }];
   control.lastOutcome = outcome;
   control.purpose = 'bootstrap';
   control.generation = 3;
@@ -79,7 +81,11 @@ test('retries a confirmed bootstrap by queuing the original developer round afte
   assert.deepEqual(await recover(true), old);
   assert.deepEqual(store.reloadTask(task.threadId), old);
 
-  const recovered = await controller.retryOperation(task.threadId);
+  const guard = { intentId: 'plan-retry', planRef: task.planRef, failureRevision: 1, stage: 'review' as const, retarget: { targetAgent: task.targetAgent, targetModel: 'first-default', receiverSessionId: task.receiverSessionId!, reason: 'reason', acceptedAt: 'receipt-time' } };
+  const changed = store.reloadTask(task.threadId)!; await store.transitionExecution(task.threadId, changed.execution!.revision, fresh => { fresh.targetModel = 'user-change'; });
+  await assert.rejects(controller.retryOperation(task.threadId, undefined, guard), /PLAN_RETARGET_SUPERSEDED/); assert.equal(store.reloadTask(task.threadId)!.targetModel, 'user-change');
+  const restore = store.reloadTask(task.threadId)!; await store.transitionExecution(task.threadId, restore.execution!.revision, fresh => { fresh.targetModel = 'first-default'; }); const beforeRetry = store.reloadTask(task.threadId)!;
+  const recovered = await controller.retryOperation(task.threadId, undefined, guard);
   assert.equal(recovered.status, 'queued');
   assert.equal(recovered.queuePhase, 'development');
   assert.equal(recovered.execution!.phase, 'develop');
@@ -87,12 +93,13 @@ test('retries a confirmed bootstrap by queuing the original developer round afte
   assert.equal(recovered.execution!.generation, 3);
   assert.deepEqual(recovered.execution!.next, { phase: 'develop', round: 1, sourceRunId });
   assert.equal(recovered.execution!.lastOutcome?.code, 'BOOTSTRAP_HANDOFF_RECOVERED');
-  assert.equal(recovered.execution!.revision, old.execution!.revision + 1);
+  assert.equal(recovered.execution!.revision, beforeRetry.execution!.revision + 1);
   assert.deepEqual(recovered.rounds, old.rounds);
   assert.deepEqual(recovered.worktree, old.worktree);
   assert.equal(recovered.reviewerSessionId, old.reviewerSessionId);
   assert.equal(recovered.receiverSessionId, old.receiverSessionId);
   assert.equal(recovered.failure, undefined);
+  assert.equal(recovered.planRetryReceipts?.[0].intentId, 'plan-retry'); assert.equal(recovered.planRetryReceipts?.[0].generation, 3);
   assert.equal(runner.executions.length, 0);
   await assert.rejects(recover(), /no unstarted initial round/);
 });

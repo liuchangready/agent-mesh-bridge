@@ -6,7 +6,7 @@ import { probeProcessIdentityAsync } from './platform';
 import { WORKER_LOG_DIRNAME } from './round-log';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
 import type { TaskStore } from './task-store';
-import { appendInterruption, clearTaskFailure, isReviewerBootstrapPending, isUserInterruption, type DelegationThread, type ExecutionControl } from './types';
+import { appendInterruption, clearTaskFailure, isReviewerBootstrapPending, isUserInterruption, planRetryRetargetIsCurrent, type DelegationThread, type ExecutionControl } from './types';
 import { inspectWindowsProcessScopeEvidence } from './windows-job';
 
 function timedOutReviewHandoff(task: DelegationThread | undefined, round: number) {
@@ -97,7 +97,7 @@ function confirmedBootstrapHandoff(task: DelegationThread | undefined) {
 
 /** Queue the original initial round after confirming its only reviewer launch has exited. */
 export async function recoverConfirmedBootstrapHandoff(
-  store: TaskStore, threadId: string, scopeId?: string, checkOnly = false,
+  store: TaskStore, threadId: string, scopeId?: string, checkOnly = false, planRetry?: import('./types').PlanRetryGuard,
 ): Promise<DelegationThread> {
   if (!/^[A-Za-z0-9_-]+$/.test(threadId) || (scopeId !== undefined && !validScopeId(scopeId))) {
     throw new Error('A valid task ID and, if supplied, reviewer Windows Job scope ID are required.');
@@ -160,6 +160,11 @@ export async function recoverConfirmedBootstrapHandoff(
 
   return store.transitionExecution(threadId, original.execution.revision, fresh => {
     const { execution } = revalidate(fresh);
+    if (planRetry) {
+      if (!planRetryRetargetIsCurrent(fresh, planRetry)) throw new Error('PLAN_RETARGET_SUPERSEDED');
+      if (!planRetry.intentId || (planRetry.stage || 'execution') !== 'review' || fresh.failureRevision !== planRetry.failureRevision || fresh.planRef?.planId !== planRetry.planRef.planId || fresh.planRef.nodeId !== planRetry.planRef.nodeId || fresh.planRef.attemptNo !== planRetry.planRef.attemptNo || fresh.planRef.intentId !== planRetry.planRef.intentId || fresh.planRetryReceipts?.some(r => r.intentId === planRetry.intentId)) throw new Error('PLAN_RETRY_STALE_OR_INELIGIBLE');
+      (fresh.planRetryReceipts ??= []).push({ ...structuredClone(planRetry), generation: execution.generation, acceptedAt: new Date().toISOString() });
+    }
     clearTaskFailure(fresh);
     fresh.status = 'queued';
     fresh.queuePhase = 'development';
