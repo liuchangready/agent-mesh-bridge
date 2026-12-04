@@ -6,13 +6,15 @@ export type PlanAgent = 'codex' | 'claude_code' | 'antigravity' | 'deepseek_harn
 export type PlanStatus = 'draft' | 'running' | 'paused' | 'needs_attention' | 'completed' | 'failed' | 'cancelled';
 export type PlanNodeState = 'pending' | 'ready' | 'dispatching' | 'active' | 'completed' | 'failed' | 'blocked' | 'detached' | 'skipped';
 export interface PlanNodeAttempt { attemptNo: number; action: 'dispatch' | 'retry' | 'retry_merge' | 'retarget' | 'replace'; threadId?: string; briefAddendum?: string; by: 'pm' | 'user'; intentId: string; at: string; result?: 'accepted' | 'rejected' | 'executed' | 'execution_failed'; error?: string }
-export interface PlanDispatchIntent { intentId: string; nodeId: string; by: 'pm' | 'user'; briefAddendum?: string; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed' | 'rejected_at_execution'; error?: string }
+export interface PmTurnRef { planId: string; turnId: string; turnNumber: number }
+export interface PlanDispatchIntent { pmTurn?: PmTurnRef; intentId: string; nodeId: string; by: 'pm' | 'user'; briefAddendum?: string; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed' | 'rejected_at_execution'; error?: string }
 export interface PlanReplaceIntent { intentId: string; nodeId: string; by: 'pm' | 'user'; reason: string; briefAddendum: string; oldThreadId?: string; failureRevision?: number; detachedAttempt?: { attemptNo: number; intentId: string }; attemptNo: number; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed'; sourceReleasePending?: boolean; sourceReleaseResult?: 'created' | 'no_side_effects'; createdProof?: import('../types').PlanReplacementCreatedProof; error?: string }
 export interface PlanRetryIntent { intentId: string; nodeId: string; threadId: string; by: 'pm' | 'user'; guard: PlanRetryGuard; targetAgent?: PlanAgent; retargetReason?: string; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed'; error?: string }
 export interface PlanEvent { seq: number; type: 'plan_started' | 'node_completed' | 'node_failed' | 'node_waiting_decision' | 'node_detached' | 'intent_failed' | 'plan_amended' | 'plan_completed'; nodeId?: string; intentId?: string; at: string; message?: string }
+export interface PlanPmMessage { id: string; text: string; at: string; state: 'queued' | 'running' | 'completed' | 'failed' | 'interrupted'; owner?: { pid: number; birthId: string }; turnId?: string; turnNumber?: number; answer?: string; error?: string; intentIds?: string[] }
 export interface PlanFailureObservation { threadId: string; failureRevision: number }
 export interface PlanPauseTarget { threadId: string; guard?: PlanPauseGuard; state: 'pending' | 'executing' | 'stopping' | 'paused' | 'binding_changed' | 'unknown' | 'revoked'; error?: string }
-export interface PlanControlIntent { intentId: string; type: 'pause' | 'resume' | 'cancel'; by: 'user'; state: 'executed'; acceptedAt: string; pauseInFlight?: boolean; pauseTargets?: PlanPauseTarget[] }
+export interface PlanControlIntent { intentId: string; type: 'start' | 'pause' | 'resume' | 'cancel'; by: 'user'; state: 'executed'; acceptedAt: string; pauseInFlight?: boolean; pauseTargets?: PlanPauseTarget[] }
 export type PlanLocalActionInput =
   | { type: 'skip'; nodeId: string; reason: string }
   | { type: 'escalate'; message: string }
@@ -26,6 +28,7 @@ export interface PlanRecord {
   policy: { maxActiveTasks: number; maxRetriesPerNode: number; countWaitingAsActive: boolean };
   pm: { agent: PlanAgent; model?: string; sessionId?: string; sessionCaptured: boolean; consecutiveFailures: number; turn?: PlanPmTurn; nextTurn?: number; retryAt?: string; readyWakeKey?: string; tokenUsage?: TokenUsageMetrics; lastTurn?: { n: number; kind: 'event' | 'chat'; result: 'ok' | 'no_action' | 'failed'; at: string; error?: string } };
   nodes: PlanNode[]; eventCursor: number; nextEventSeq: number; createdAt: string; updatedAt: string;
+  pmMessages?: PlanPmMessage[];
   dispatchIntents?: PlanDispatchIntent[]; replaceIntents?: PlanReplaceIntent[]; retryIntents?: PlanRetryIntent[]; controlIntents?: PlanControlIntent[]; localActions?: PlanLocalAction[]; events?: PlanEvent[];
   amendReceipts?: Record<string, { state: 'executed' | 'rejected'; error?: string }>;
   retiredNodeIds?: string[];
@@ -62,6 +65,6 @@ export function derivePlanState(plan: PlanRecord): PlanRecord {
 /** Durable PM turn reservation. Absence of process identity is deliberately unresolved. */
 export interface PlanPmTurn {
   id: string; n: number; kind: 'event' | 'chat'; token: string; tokenValid: boolean;
-  startedAt: string; expiresAt: string; eventThrough: number; ack?: string;
+  startedAt: string; expiresAt: string; eventThrough: number; ack?: string; chatMessageId?: string; intentIds?: string[];
   pid?: number; birthId?: string; processGroupId?: number; scope?: ProcessScopeRef | PosixPmScope; launchPhase?: 'preparing' | 'reserved';
 }

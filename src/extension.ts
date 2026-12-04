@@ -1,3 +1,8 @@
+import { wakePlanPm as runManualPlanPmWake } from './bridge/planning/pm-manual-wake';
+import { createPlanPanelActions } from './ui/plan-panel-actions';
+import { registerPlanImport } from './ui/plan-import';
+import { registerPlanPanel } from './ui/plan-panel';
+import { PlanPanelQuery } from './ui/plan-panel-query';
 import { createRetargetCommand } from './ui/retarget-command';
 import { TaskOperations, TaskOperationContext } from './bridge/application/task-operations';
 import { TaskQueryService } from './bridge/application/task-query';
@@ -447,6 +452,14 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push({ dispose: () => executionController.dispose() });
   const taskControl = new TaskControlService(taskStore, runner);
   const queries = new TaskQueryService(taskStore);
+  // WP17 must certify native PM clients before any host UI or event turn launches.
+  const admitNativePlanPm = () => false;
+  let hostPlanScheduler: PlanScheduler | undefined;
+  let hostPlanPm: PlanPmService | undefined;
+  let wakePlanPm: ((id: string) => Promise<void>) | undefined;
+  let planSchedulingView: ((plan: import('./bridge/planning').PlanRecord) => { slots: number }) | undefined;
+  registerPlanPanel(context, () => new PlanPanelQuery(new PlanStore(path.join(storageDir, 'plans')), queries, plan => planSchedulingView?.(plan)), createPlanPanelActions(() => hostPlanScheduler, id => { if (!wakePlanPm) throw new Error('PM wake service unavailable'); return wakePlanPm(id); }, () => hostPlanPm, admitNativePlanPm));
+  registerPlanImport(context, workspaceRegistry, detector, storageDir);
   const operations = new TaskOperations({ store: taskStore,
     dispatcher: new AsyncDispatcher(taskStore, resolver, { admitted: runtimeAdmission.ready }),
     rework: reworkController, control: taskControl, execution: executionController });
@@ -456,11 +469,12 @@ export function activate(context: vscode.ExtensionContext) {
     const planRoot = path.join(storageDir, 'plans');
     const planStore = new PlanStore(planRoot);
     const planPm = new PlanPmService({ store: planStore, planDirectory: id => path.join(planRoot, id), executeAuxiliary: options => runner.executeAuxiliary(options) });
+    hostPlanPm = planPm;
     let planScheduler: PlanScheduler;
     // No CLI has yet proved that every standalone MCP connection, including a
     // replacement worker, is bound to the PM before its first tool request.
     // Keep recovery enabled but fail closed for new PM turns until admission exists.
-    const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan), () => false);
+    const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan), admitNativePlanPm);
     planScheduler = new PlanScheduler({ store: planStore,
       dispatch: (params, ref, source) => operations.dispatchPlan(operationContext, params, ref, source),
       settleReplacement: (source, expected, proof) => operations.settlePlanReplacement(source, expected, proof),
@@ -477,6 +491,9 @@ export function activate(context: vscode.ExtensionContext) {
       validateNodeRoute: createPlanNodeRouteValidator(storageDir, detector),
       onEvents: plan => pmEvents.trigger(plan.planId),
     });
+    hostPlanScheduler = planScheduler;
+    wakePlanPm = id => runManualPlanPmWake(planStore, planPm, planScheduler, id);
+    planSchedulingView = plan => planScheduler.schedulingView(plan);
     const scan = () => { void planScheduler.scan().catch(error => console.error('[PlanScheduler] scan failed', error)); try { pmEvents.scan(); } catch (error) { console.error('[PlanPmEventPump] scan failed', error); } };
     const unlisten = queries.onChanged(scan);
     const timer = setInterval(scan, 60_000);

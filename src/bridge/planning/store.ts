@@ -4,11 +4,26 @@ import * as os from 'os';
 import { createHash, randomUUID } from 'crypto';
 import { MeshFileLock } from '../mesh-file-lock';
 import { WindowsTaskLock } from '../windows-process-helper';
-import { PlanDispatchIntent, PlanEvent, PlanRecord, PmTaskBinding } from './types';
+import { PlanDispatchIntent, PlanEvent, PlanRecord, PmTaskBinding, PmTurnRef } from './types';
 import type { PmControlIntent } from './mcp';
 
 export class PlanRevisionConflict extends Error {
   constructor(public readonly expected: number, public readonly actual: number) { super(`Plan revision conflict: expected ${expected}, actual ${actual}`); this.name = 'PlanRevisionConflict'; }
+}
+
+function validPmTurn(ref: unknown, planId: string): ref is PmTurnRef {
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return false;
+  const value = ref as Record<string, unknown>;
+  return Object.keys(value).every(k => ['planId', 'turnId', 'turnNumber'].includes(k)) && value.planId === planId && typeof value.turnId === 'string' && !!value.turnId && Number.isSafeInteger(value.turnNumber) && (value.turnNumber as number) > 0;
+}
+function currentPmTurn(plan: PlanRecord): PmTurnRef {
+  const turn = plan.pm.turn;
+  const ref = { planId: plan.planId, turnId: turn?.id, turnNumber: turn?.n };
+  if (!turn?.tokenValid || !validPmTurn(ref, plan.planId)) throw new Error('Current PM turn identity is unavailable');
+  return ref;
+}
+function samePmTurn(a: PmTurnRef | undefined, b: PmTurnRef | undefined): boolean {
+  return a === undefined ? b === undefined : !!b && a.planId === b.planId && a.turnId === b.turnId && a.turnNumber === b.turnNumber;
 }
 
 export class PlanStore {
@@ -66,7 +81,7 @@ export class PlanStore {
     try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
     return names.filter(n => n.endsWith('.json')).sort().map(name => {
       const item = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as PlanDispatchIntent;
-      if (!item || this.intentFile(id, item.intentId) !== path.join(dir, name) || typeof item.nodeId !== 'string' || !item.nodeId || !['pm', 'user'].includes(item.by) || !['accepted', 'executing', 'executed', 'execution_failed', 'rejected_at_execution'].includes(item.state) || typeof item.acceptedAt !== 'string' || (item.briefAddendum !== undefined && (typeof item.briefAddendum !== 'string' || Buffer.byteLength(item.briefAddendum, 'utf8') > 8192))) throw new Error(`Invalid plan intent: ${name}`);
+      if (!item || this.intentFile(id, item.intentId) !== path.join(dir, name) || typeof item.nodeId !== 'string' || !item.nodeId || !['pm', 'user'].includes(item.by) || !['accepted', 'executing', 'executed', 'execution_failed', 'rejected_at_execution'].includes(item.state) || typeof item.acceptedAt !== 'string' || (item.pmTurn !== undefined && (!validPmTurn(item.pmTurn, id) || item.by !== 'pm')) || (item.briefAddendum !== undefined && (typeof item.briefAddendum !== 'string' || Buffer.byteLength(item.briefAddendum, 'utf8') > 8192))) throw new Error(`Invalid plan intent: ${name}`);
       return item;
     });
   }
@@ -98,7 +113,7 @@ export class PlanStore {
     for (const item of disk) {
       const prior = intents.find(i => i.intentId === item.intentId);
       if (!prior) { if (item.state !== 'accepted') throw new Error('Intent has no matching plan attempt'); intents.push(item); changed = true; }
-      else if (prior.nodeId !== item.nodeId || prior.by !== item.by || prior.briefAddendum !== item.briefAddendum || prior.acceptedAt !== item.acceptedAt) throw new Error('Plan intent identity conflict');
+      else if (prior.nodeId !== item.nodeId || prior.by !== item.by || prior.briefAddendum !== item.briefAddendum || prior.acceptedAt !== item.acceptedAt || !samePmTurn(prior.pmTurn, item.pmTurn)) throw new Error('Plan intent identity conflict');
     }
     if (intents.length) plan.dispatchIntents = intents;
     const logged = this.diskEvents(plan.planId); const events = plan.events ?? [];
@@ -133,7 +148,7 @@ export class PlanStore {
     for (const disk of this.diskIntents(id)) {
       const prior = merged.find(item => item.intentId === disk.intentId);
       if (!prior) { if (disk.state !== 'accepted') throw new Error('Intent has no matching plan attempt'); merged.push(disk); }
-      else if (prior.nodeId !== disk.nodeId || prior.by !== disk.by || prior.briefAddendum !== disk.briefAddendum || prior.acceptedAt !== disk.acceptedAt) throw new Error('Plan intent identity conflict');
+      else if (prior.nodeId !== disk.nodeId || prior.by !== disk.by || prior.briefAddendum !== disk.briefAddendum || prior.acceptedAt !== disk.acceptedAt || !samePmTurn(prior.pmTurn, disk.pmTurn)) throw new Error('Plan intent identity conflict');
     }
     plan.dispatchIntents = merged; return plan;
   }
@@ -160,16 +175,16 @@ export class PlanStore {
       if (node.state === 'detached' && attempt.result !== 'executed') throw new Error('Detached task binding is unavailable');
       const binding: PmTaskBinding = { threadId: node.threadId, attemptNo: attempt.attemptNo, intentId: attempt.intentId, state: node.state as 'failed' | 'detached', ...(failure && node.state === 'failed' ? { failureRevision: failure.failureRevision } : {}) };
       const intentId = randomUUID();
-      this.atomicFile(path.join(path.dirname(this.file(id)), 'intents', 'pm-task-control', `${intentId}.json`), JSON.stringify({ intentId, action, binding }));
+      this.atomicFile(path.join(path.dirname(this.file(id)), 'intents', 'pm-task-control', `${intentId}.json`), JSON.stringify({ intentId, action, binding, pmTurn: currentPmTurn(plan) }));
       return { status: 'ACCEPTED', intentId };
     });
   }
-  listPmTaskControls(id: string): Array<{ intentId: string; action: Exclude<PmControlIntent, { type: 'escalate' }>; binding: PmTaskBinding }> {
+  listPmTaskControls(id: string): Array<{ intentId: string; action: Exclude<PmControlIntent, { type: 'escalate' }>; binding: PmTaskBinding; pmTurn?: PmTurnRef }> {
     const dir = path.join(path.dirname(this.file(id)), 'intents', 'pm-task-control'); let names: string[];
     try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
     return names.filter(n => n.endsWith('.json')).sort().map(name => {
       const v = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); const b = v?.binding;
-      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${v.intentId}.json` || !v.action || !['skip', 'retry', 'retarget', 'replace'].includes(v.action.type) || !b || typeof b.threadId !== 'string' || !b.threadId || !Number.isSafeInteger(b.attemptNo) || b.attemptNo < 1 || typeof b.intentId !== 'string' || !b.intentId || !['failed', 'detached'].includes(b.state) || (b.state === 'failed' && (!Number.isSafeInteger(b.failureRevision) || b.failureRevision < 1))) throw new Error('Invalid PM task control request');
+      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${v.intentId}.json` || !v.action || !['skip', 'retry', 'retarget', 'replace'].includes(v.action.type) || !b || typeof b.threadId !== 'string' || !b.threadId || !Number.isSafeInteger(b.attemptNo) || b.attemptNo < 1 || typeof b.intentId !== 'string' || !b.intentId || !['failed', 'detached'].includes(b.state) || (b.state === 'failed' && (!Number.isSafeInteger(b.failureRevision) || b.failureRevision < 1)) || (v.pmTurn !== undefined && !validPmTurn(v.pmTurn, id))) throw new Error('Invalid PM task control request');
       return v;
     });
   }
@@ -178,16 +193,16 @@ export class PlanStore {
       const plan = this.intentView(id); authorize(plan);
       if (['cancelled', 'completed', 'failed'].includes(plan.status)) throw new Error('Plan is terminal');
       const intentId = randomUUID();
-      this.atomicFile(path.join(path.dirname(this.file(id)), 'intents', 'pm-control', `${intentId}.json`), JSON.stringify({ intentId, type: 'escalate', message }));
+      this.atomicFile(path.join(path.dirname(this.file(id)), 'intents', 'pm-control', `${intentId}.json`), JSON.stringify({ intentId, type: 'escalate', message, pmTurn: currentPmTurn(plan) }));
       return { status: 'ACCEPTED', intentId };
     });
   }
-  listPmEscalations(id: string): Array<{ intentId: string; type: 'escalate'; message: string }> {
+  listPmEscalations(id: string): Array<{ intentId: string; type: 'escalate'; message: string; pmTurn?: PmTurnRef }> {
     const dir = path.join(path.dirname(this.file(id)), 'intents', 'pm-control'); let names: string[];
     try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
     return names.filter(n => n.endsWith('.json')).sort().map(name => {
       const value = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
-      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${value.intentId}.json` || value.type !== 'escalate' || typeof value.message !== 'string' || !value.message.trim() || Buffer.byteLength(value.message, 'utf8') > 8192 || Object.keys(value).some(k => !['intentId', 'type', 'message'].includes(k))) throw new Error('Invalid PM escalation request');
+      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${value.intentId}.json` || value.type !== 'escalate' || typeof value.message !== 'string' || !value.message.trim() || Buffer.byteLength(value.message, 'utf8') > 8192 || Object.keys(value).some(k => !['intentId', 'type', 'message', 'pmTurn'].includes(k)) || (value.pmTurn !== undefined && !validPmTurn(value.pmTurn, id))) throw new Error('Invalid PM escalation request');
       return value;
     });
   }
@@ -209,16 +224,16 @@ export class PlanStore {
       const plan = this.intentView(id); const request = decide(plan);
       const file = path.join(path.dirname(this.file(id)), 'intents', 'amend', `${request.intentId}.json`);
       if (!/^[a-f0-9-]{36}$/.test(request.intentId) || fs.existsSync(file)) throw new Error('Invalid amendment intent identity');
-      this.atomicFile(file, JSON.stringify({ intentId: request.intentId, ops: request.ops, revision: plan.revision, state: 'accepted' }));
+      this.atomicFile(file, JSON.stringify({ intentId: request.intentId, ops: request.ops, revision: plan.revision, state: 'accepted', pmTurn: currentPmTurn(plan) }));
       return request.result;
     });
   }
-  listAmendIntents(id: string): Array<{ intentId: string; ops: any[]; revision: number; state: string }> {
+  listAmendIntents(id: string): Array<{ intentId: string; ops: any[]; revision: number; state: string; pmTurn?: PmTurnRef }> {
     const dir = path.join(path.dirname(this.file(id)), 'intents', 'amend');
     let names: string[]; try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
     return names.filter(n => n.endsWith('.json')).sort().map(name => {
       const value = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
-      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${value.intentId}.json` || !Array.isArray(value.ops) || value.state !== 'accepted' || !Number.isSafeInteger(value.revision)) throw new Error('Invalid amendment intent');
+      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${value.intentId}.json` || !Array.isArray(value.ops) || value.state !== 'accepted' || !Number.isSafeInteger(value.revision) || (value.pmTurn !== undefined && !validPmTurn(value.pmTurn, id))) throw new Error('Invalid amendment intent');
       return value;
     });
   }
@@ -229,10 +244,26 @@ export class PlanStore {
       for (const intent of intents) {
         const file = this.intentFile(id, intent.intentId);
         if (fs.existsSync(file) || plan.dispatchIntents?.some(i => i.intentId === intent.intentId)) throw new Error('Intent identity conflict');
-        this.atomicFile(file, JSON.stringify(intent));
+        if (intent.by !== 'pm') throw new Error('PM dispatch expected');
+        this.atomicFile(file, JSON.stringify({ ...intent, pmTurn: currentPmTurn(plan) }));
       }
       return result;
     });
+  }
+  /** Call under the plan short lock, after reconciling dispatch outbox files. */
+  pmTurnReceiptIdsLocked(plan: PlanRecord, turn: { id: string; n: number }): string[] {
+    const expected: PmTurnRef = { planId: plan.planId, turnId: turn.id, turnNumber: turn.n };
+    if (!validPmTurn(expected, plan.planId)) throw new Error('Invalid PM turn identity');
+    const items = [
+      ...(plan.dispatchIntents || []).filter(i => i.by === 'pm'),
+      ...this.listAmendIntents(plan.planId), ...this.listPmEscalations(plan.planId), ...this.listPmTaskControls(plan.planId),
+    ];
+    const ids = new Set<string>();
+    for (const item of items) if (item.pmTurn && samePmTurn(item.pmTurn, expected)) {
+      if (ids.has(item.intentId)) throw new Error('Duplicate PM turn receipt identity');
+      ids.add(item.intentId);
+    }
+    return [...ids].sort();
   }
   async create(record: PlanRecord): Promise<PlanRecord> { return this.locked(record.planId, () => { if (this.get(record.planId)) throw new Error('Plan already exists'); if (record.revision !== 0) throw new Error('Initial revision must be zero'); this.write(record); this.publishFiles(record); return this.get(record.planId)!; }); }
   async update(planId: string, expectedRevision: number, change: (plan: PlanRecord) => void): Promise<PlanRecord> {

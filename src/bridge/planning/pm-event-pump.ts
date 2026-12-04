@@ -16,17 +16,18 @@ export class PlanPmEventPump {
     const task = this.run(id).catch(error => console.error('[PlanPmEventPump]', id, error)).finally(() => { this.active.delete(id); if (this.dirty.delete(id)) this.trigger(id); });
     this.active.set(id, task);
   }
-  scan(): void { for (const plan of this.store.list()) if (plan.status === 'running') this.trigger(plan.planId); }
+  scan(): void { for (const plan of this.store.list()) if (plan.status === 'running' || plan.pmMessages?.some(m => m.state === 'queued')) this.trigger(plan.planId); }
   dispose(): void { this.disposed = true; }
 
   async run(id: string): Promise<void> {
     await this.store.withPmLock(id, async () => {
-      let plan: PlanRecord | undefined = await this.store.sync(id); if (plan.status !== 'running') return;
-      if (plan.pm.turn) { if (!await this.pm.recover(id)) return; plan = this.store.get(id); if (!plan || plan.status !== 'running') return; }
+      let plan: PlanRecord | undefined = await this.pm.reconcileQueuedChatsLocked(id); if (plan.status !== 'running') return;
+      if (plan.pm.turn) { if (!await this.pm.recover(id)) return; plan = await this.pm.reconcileQueuedChatsLocked(id); if (plan.status !== 'running') return; }
       if (!this.admitLaunch(plan)) return;
       if (plan.pm.retryAt && Date.parse(plan.pm.retryAt) > Date.now()) return;
       const wake = this.buildWake(plan); if (!wake) return;
       const key = this.readyWakeKey(plan); const previousTurn = plan.pm.nextTurn ?? 0;
+      try {
       await this.pm.wake(id, wake);
       if (key) {
         const current = this.store.get(id);
@@ -34,6 +35,7 @@ export class PlanPmEventPump {
           try { await this.store.update(id, current.revision, p => { p.pm.readyWakeKey = key; }); } catch { /* Retry from fresh state on the next trigger. */ }
         }
       }
+      } finally { await this.pm.drain(id); }
     });
   }
   private buildWake(plan: PlanRecord): PlanPmWake | undefined {

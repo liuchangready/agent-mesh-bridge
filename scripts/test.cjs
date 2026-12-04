@@ -57,6 +57,7 @@ const LAYER_MAPPING = {
   ]),
   boundary: new Set([
     'plan-mcp.test.js',
+    'plan-panel-mcp-attribution.test.js',
     'planning-core.test.js',
     'plan-pm-service.test.js',
     'plan-pm-event-pump.test.js',
