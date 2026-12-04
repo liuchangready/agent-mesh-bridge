@@ -4,7 +4,30 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
+import * as readline from 'node:readline';
 import { createHash } from 'node:crypto';
+
+async function submitPmStdio(storage: string, planId: string, name: string, args: object): Promise<any> {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pm-launch-'));
+  const link = path.join(home, '.agent-mesh-bridge'); fs.symlinkSync(storage, link, process.platform === 'win32' ? 'junction' : 'dir');
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home }; delete env.MESH_PLAN_PM; delete env.MESH_PLAN_ID;
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../../bin/agent-bridge-mcp.cjs'), '--plan-pm', planId], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  child.stderr.resume(); const lines = readline.createInterface({ input: child.stdout });
+  try {
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('PM stdio timeout')), 30000);
+      lines.on('line', line => { const reply = JSON.parse(line); if (reply.id !== 1) return; clearTimeout(timer); if (reply.error) reject(new Error(reply.error.message)); else resolve(JSON.parse(reply.result.content[0].text)); });
+      child.once('error', reject);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { planId, turnToken: 'test-turn-secret', ...args } } }) + '\n');
+    });
+  } finally {
+    const exited = child.exitCode !== null ? Promise.resolve() : new Promise<void>(resolve => child.once('exit', () => resolve()));
+    child.stdin.end(); child.kill(); lines.close(); await exited; fs.unlinkSync(link);
+    const resolvedHome = fs.realpathSync.native(home); const resolvedTemp = fs.realpathSync.native(os.tmpdir());
+    if (path.dirname(resolvedHome).toLowerCase() !== resolvedTemp.toLowerCase() || !path.basename(resolvedHome).startsWith('mesh-pm-launch-')) throw new Error('Unsafe temporary directory');
+    fs.rmSync(resolvedHome, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  }
+}
 
 import {
   DEFAULT_EXECUTION_BUDGET_MS,
@@ -21,6 +44,7 @@ import { ReworkController } from '../bridge/rework-controller';
 import { TaskOperations } from '../bridge/application/task-operations';
 import { TaskControlService } from '../bridge/task-control';
 import { TaskStore } from '../bridge/task-store';
+import { PlanDispatchJournal } from '../bridge/plan-dispatch-journal';
 import { AsyncDispatcher } from '../bridge/async-dispatcher';
 import { ActiveAgentResolver } from '../bridge/active-agent-resolver';
 import { AgentDetector } from '../bridge/agent-detector';
@@ -166,6 +190,49 @@ describe('Unified Execution Policy Tests', () => {
       const prior = store.get(planId)!; await store.update(planId, prior.revision, p => { p.retryIntents![0].state = 'executing'; p.nodes[0].state = 'failed'; p.nodes[0].pendingIntentId = 'switch'; });
       await restarted.reconcile(planId); assert.equal(store.get(planId)!.retryIntents![0].state, 'executing'); assert.equal(store.get(planId)!.status, 'needs_attention'); assert.equal(retryCalls, 1);
     } finally { if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome; if (oldProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldProfile; invalidateConfiguredModelCache(); await fixture.cleanup(); }
+  });
+  for (const action of ['retry', 'retarget'] as const) test(`real PM stdio ${action} retains one task receipt across host restart`, { timeout: 90000 }, async () => {
+    const fixture = await setupFixture({ useFastLock: true }); const oldHome = process.env.HOME; const oldProfile = process.env.USERPROFILE;
+    try {
+      process.env.HOME = fixture.dir; process.env.USERPROFILE = fixture.dir;
+      saveModelDefaults({ deepseek_harness: 'test-default-model' }, path.join(fixture.dir, '.agent-mesh-bridge')); invalidateConfiguredModelCache();
+      const planId = 'plan_20261203_120000_12345678'; const store = new PlanStore(path.join(fixture.dir, 'plans')); const task = createThread(`thread_pm_${action}`);
+      task.planRef = { planId, nodeId: 'node', attemptNo: 1, intentId: 'dispatch' }; task.status = 'failed'; task.failureRevision = 1; task.failure = { stage: 'execution', reason: 'failed', at: '' }; task.rounds[0].status = 'failed';
+      task.workspace.id = 'workspace'; task.workspace.rootPath = fixture.dir; task.workspace.executionPath = fixture.dir; task.worktree = { path: fixture.dir, commonDir: fixture.dir, deliveryTarget: { ref: 'refs/heads/master', repositoryPath: fixture.dir } } as DelegationThread['worktree']; fixture.addRunnableThread(task);
+      const journal = new PlanDispatchJournal(fixture.dir, fixture.store); assert.equal(journal.reserve({ version: 1, planRef: task.planRef!, threadId: task.threadId, workspaceRoot: fixture.dir, commonDir: fixture.dir, deliveryRef: 'refs/heads/master', deliveryRepositoryPath: fixture.dir }), true); journal.end(task.planRef!);
+      const now = Date.now(); const plan: PlanRecord = { schema: 'mesh-plan/v1', planId, revision: 0, title: 'plan', workspaceId: 'workspace', deliveryTarget: 'refs/heads/master', source: { path: '', sha256: '', importedAt: '', id: 'test' }, status: 'running', policy: { maxActiveTasks: 1, maxRetriesPerNode: 1, countWaitingAsActive: true }, pm: { agent: 'codex', sessionCaptured: false, consecutiveFailures: 0, turn: { id: 'turn', n: 1, kind: 'event', token: 'test-turn-secret', tokenValid: true, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60000).toISOString(), eventThrough: 0 } }, nodes: [{ id: 'node', title: 'node', prompt: 'work', dependsOn: [], agent: 'claude_code', reviewer: 'codex', origin: 'file', state: 'failed', threadId: task.threadId, attempts: [{ attemptNo: 1, action: 'dispatch', threadId: task.threadId, intentId: 'dispatch', by: 'user', at: '', result: 'executed' }], observedFailures: [{ threadId: task.threadId, failureRevision: 1 }], retriesUsed: 0 }], eventCursor: 0, nextEventSeq: 1, createdAt: '', updatedAt: '' }; await store.create(plan);
+      const ops = new TaskOperations({ store: fixture.store, dispatcher: {} as never, rework: new ReworkController(fixture.store, fixture.callbackManager), control: new TaskControlService(fixture.store), execution: fixture.controller }); const ctx = { actor: { kind: 'user' as const, by: 'user' }, admission: 'ready' as const }; fixture.controller.startExecution = async () => ({ started: false, reason: 'test' }); let retries = 0; let retargets = 0;
+      const deps = { store, dispatch: async () => ({ state: 'no_side_effects' as const }), reconcile: (ref: import('../bridge/types').PlanRef) => journal.reconcile(ref), getTask: fixture.store.reloadTask.bind(fixture.store), delivered: () => false, maxActiveTasksCap: () => 1, retargetTask: (id: string, guard: import('../bridge/types').PlanRetargetGuard) => { retargets++; return ops.retarget(ctx, id, { targetAgent: guard.targetAgent }, guard.reason, undefined, guard); }, retryTask: (id: string, guard: import('../bridge/types').PlanRetryGuard) => { retries++; return ops.retry(ctx, id, {}, guard); } };
+      const submitted = await submitPmStdio(fixture.dir, planId, `plan_${action}`, action === 'retry' ? { nodeId: 'node' } : { nodeId: 'node', targetAgent: 'deepseek_harness', reason: 'reason' }); assert.equal(submitted.status, 'ACCEPTED');
+      const host = new PlanScheduler(deps); host.dispose(); await host.reconcile(planId);
+      const reopened = new PlanScheduler({ ...deps, store: new PlanStore(path.join(fixture.dir, 'plans')) }); reopened.dispose(); await reopened.reconcile(planId); await reopened.reconcile(planId);
+      const result = fixture.store.reloadTask(task.threadId)!; const current = store.get(planId)!;
+      assert.equal(result.threadId, task.threadId); assert.equal(result.currentRound, task.currentRound); assert.equal(result.execution!.generation, 2);
+      assert.equal(result.planRetryReceipts?.filter(r => r.intentId === submitted.intentId).length, 1); assert.equal(retries, 1); assert.equal(current.nodes[0].retriesUsed, 1);
+      assert.equal(current.retryIntents!.find(i => i.intentId === submitted.intentId)!.state, 'executed');
+      if (action === 'retry') assert.equal(result.receiverSessionId, task.receiverSessionId);
+      else { assert.equal(result.targetAgent, 'deepseek_harness'); assert.equal(result.targetModel, 'test-default-model'); assert.notEqual(result.receiverSessionId, task.receiverSessionId); assert.equal(result.receiverSessionCaptured, false); assert.equal(result.planRetargetReceipts?.filter(r => r.intentId === submitted.intentId).length, 1); assert.equal(retargets, 1); }
+    } finally { if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome; if (oldProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldProfile; invalidateConfiguredModelCache(); await fixture.cleanup(); }
+  });
+  test('real PM stdio replacement preserves the old worktree across host restart', { timeout: 90000 }, async () => {
+    const fixture = await setupFixture({ useFastLock: true });
+    try {
+      const repo = path.join(fixture.dir, 'pm-replace-repo'); initRepo(repo); git(repo, 'branch', 'master');
+      const workspace = new WorkspaceRegistry(fixture.dir).register(repo); const planId = 'plan_20261203_120000_12345678'; const store = new PlanStore(path.join(fixture.dir, 'plans'));
+      const now = Date.now(); const plan: PlanRecord = { schema: 'mesh-plan/v1', planId, revision: 0, title: 'plan', workspaceId: workspace.id, deliveryTarget: 'refs/heads/master', source: { path: '', sha256: '', importedAt: '', id: 'test' }, status: 'running', policy: { maxActiveTasks: 1, maxRetriesPerNode: 1, countWaitingAsActive: true }, pm: { agent: 'codex', sessionCaptured: false, consecutiveFailures: 0, turn: { id: 'turn', n: 1, kind: 'event', token: 'test-turn-secret', tokenValid: true, startedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60000).toISOString(), eventThrough: 0 } }, nodes: [{ id: 'node', title: 'node', prompt: 'work', dependsOn: [], agent: 'claude_code', reviewer: 'codex', origin: 'file', state: 'ready', attempts: [], retriesUsed: 0 }], eventCursor: 0, nextEventSeq: 1, createdAt: '', updatedAt: '' }; await store.create(plan);
+      const dispatcher = new AsyncDispatcher(fixture.store, new ActiveAgentResolver(new AgentDetector())); const ops = new TaskOperations({ store: fixture.store, dispatcher, rework: new ReworkController(fixture.store, fixture.callbackManager), control: new TaskControlService(fixture.store), execution: fixture.controller }); const ctx = { actor: { kind: 'user' as const, by: 'user' }, admission: 'ready' as const }; fixture.controller.startExecution = async () => ({ started: false, reason: 'test' }); let calls = 0;
+      const deps = { store, dispatch: (params: import('../bridge/types').DispatchTaskParams, ref: import('../bridge/types').PlanRef, source?: import('../bridge/types').PlanReplacementGuard) => { calls++; return ops.dispatchPlan(ctx, params, ref, source); }, settleReplacement: (source: import('../bridge/types').PlanReplacementGuard, expected: 'created' | 'no_side_effects', proof?: import('../bridge/types').PlanReplacementCreatedProof) => ops.settlePlanReplacement(source, expected, proof), hasDispatchReservation: (ref: import('../bridge/types').PlanRef) => ops.hasPlanDispatchReservation(ref), reconcile: (ref: import('../bridge/types').PlanRef) => ops.reconcilePlanDispatch(ref), getTask: fixture.store.reloadTask.bind(fixture.store), isTaskDeleted: fixture.store.isTaskTombstoned.bind(fixture.store), delivered: verifyPlanDelivery, maxActiveTasksCap: () => 1 };
+      const host = new PlanScheduler(deps); host.dispose(); await host.acceptDispatch(planId, 'node', 'user', undefined, 'original'); await host.reconcile(planId);
+      const oldId = store.get(planId)!.nodes[0].threadId!; const old = fixture.store.reloadTask(oldId)!; const oldPath = old.worktree!.path;
+      await fixture.store.transitionExecution(oldId, old.execution!.revision, row => { row.status = 'failed'; row.failureRevision = 1; row.failure = { stage: 'execution', reason: 'failed', at: '' }; row.execution!.phase = 'develop'; row.execution!.purpose = undefined; row.execution!.run = undefined; row.execution!.next = undefined; row.execution!.queue = undefined; row.rounds[0].status = 'failed'; }); await host.reconcile(planId);
+      const accepted = await submitPmStdio(fixture.dir, planId, 'plan_replace', { nodeId: 'node', reason: 'redo', briefAddendum: 'new approach' }); assert.equal(accepted.status, 'ACCEPTED');
+      await host.reconcile(planId); const reopened = new PlanScheduler({ ...deps, store: new PlanStore(path.join(fixture.dir, 'plans')) }); reopened.dispose(); await reopened.reconcile(planId); await reopened.reconcile(planId);
+      const current = store.get(planId)!; const node = current.nodes[0]; assert.notEqual(node.threadId, oldId); assert.equal(node.retriesUsed, 1); assert.equal(calls, 2);
+      const replacement = fixture.store.reloadTask(node.threadId!)!; assert.notEqual(replacement.worktree!.path, oldPath); assert.ok(fixture.store.reloadTask(oldId)); assert.ok(fs.existsSync(oldPath));
+      assert.equal(current.replaceIntents!.filter(i => i.intentId === accepted.intentId).length, 1); assert.equal(current.replaceIntents!.find(i => i.intentId === accepted.intentId)!.state, 'executed');
+      assert.equal(fixture.store.reloadTask(oldId)!.planReplacementReceipts!.filter(r => r.replacementRef.intentId === accepted.intentId).length, 1);
+      assert.equal(fixture.store.reloadTask(oldId)!.planReplacementReceipts!.find(r => r.replacementRef.intentId === accepted.intentId)!.state, 'created');
+    } finally { await fixture.cleanup(); }
   });
   for (const stage of ['review', 'bootstrap', 'merge'] as const) test(`plan retry maps ${stage} to the task operation and records one receipt`, async () => {
     const fixture = await setupFixture({ useFastLock: true });

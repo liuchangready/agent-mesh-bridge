@@ -35,6 +35,7 @@ export interface ConcurrencyPolicy {
 }
 
 export interface BridgePolicy {
+  planMaxActiveTasksCap?: number;
   /** VS Code's machine-scoped Git executable setting, shared with standalone MCP. */
   gitPath?: string | string[];
   /** Bridge-controlled native session maintenance; shipped disabled until certification. */
@@ -89,6 +90,10 @@ export function readBridgePolicy(root?: string): BridgePolicy {
 export function saveBridgePolicy(patch: BridgePolicy, root?: string): BridgePolicy {
   const current = readBridgePolicy(root);
   const next: BridgePolicy = { ...current };
+  if (patch.planMaxActiveTasksCap !== undefined) {
+    const cap = positiveSlotCount(patch.planMaxActiveTasksCap);
+    if (cap !== undefined) next.planMaxActiveTasksCap = cap;
+  }
   if (patch.gitPath !== undefined) {
     const paths = (Array.isArray(patch.gitPath) ? patch.gitPath : [patch.gitPath])
       .filter((value) => typeof value === 'string' && path.isAbsolute(value.trim()))

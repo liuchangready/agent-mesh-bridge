@@ -12,6 +12,8 @@ import { AgentDetector } from '../bridge/agent-detector';
 import { WorkspaceRegistry } from '../bridge/workspace';
 import { DelegationThread } from '../bridge/types';
 import { TaskOperations } from '../bridge/application/task-operations';
+import { verifiedPlanTaskStatuses } from '../bridge/planning/scheduler';
+import { pmSnapshot } from '../bridge/planning/mcp';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-plan-scheduler-home-'));
 process.env.HOME = home; process.env.USERPROFILE = home;
@@ -327,6 +329,12 @@ test('watermark uses the fresh task state when an earlier paused snapshot is sta
   t.after(() => { scheduler.dispose(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
   assert.equal(scheduler.schedulingView(store.get(p.planId)!).slots, 0);
   await assert.rejects(scheduler.acceptDispatch(p.planId, 'next', 'user'), /NO_SLOT/);
+  const reader = () => ({ taskStatus: verifiedPlanTaskStatuses(p, { reconcile: () => ({ state: 'created', threadId: saved.threadId, task: saved }), getTask: () => fresh }), maxActiveTasksCap: 1 });
+  assert.equal(pmSnapshot(p, reader).slots, 0);
+  fresh.status = 'paused'; assert.equal(pmSnapshot(p, reader).slots, 1);
+  fresh.status = 'wait_decision'; assert.equal(pmSnapshot(p, reader).slots, 1);
+  const wrong = structuredClone(fresh); wrong.planRef!.intentId = 'other';
+  assert.equal(pmSnapshot(p, () => ({ taskStatus: verifiedPlanTaskStatuses(p, { reconcile: () => ({ state: 'created', threadId: saved.threadId, task: saved }), getTask: () => wrong }), maxActiveTasksCap: 1 })).slots, 0);
 });
 
 test('independent durable intent is consumed once and unpublished outbox files are repaired', async t => {

@@ -3,7 +3,18 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { appendTemplateInstructions, createTaskTemplate, listTaskTemplates, resolveTaskTemplate, templateFile } from '../bridge/task-templates';
+import { appendTemplateInstructions, createTaskTemplate, listTaskTemplates, resolveTaskTemplate, resolveExistingTaskTemplate, templateFile } from '../bridge/task-templates';
+
+test('read-only template resolution does not initialize a workspace', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-template-read-'));
+  try {
+    assert.throws(() => resolveExistingTaskTemplate(root, 'programming'));
+    assert.equal(fs.existsSync(path.join(root, '.agent_bridge')), false);
+    listTaskTemplates(root);
+    assert.equal(resolveExistingTaskTemplate(root, 'programming').id, 'programming');
+    assert.throws(() => resolveExistingTaskTemplate(root, 'missing'));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test('templates are isolated, initialized once, and snapshots survive edits and deletion', () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-templates-'));

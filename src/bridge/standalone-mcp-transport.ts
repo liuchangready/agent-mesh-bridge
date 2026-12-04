@@ -42,13 +42,13 @@ function waitForWorker(
 }
 
 /** Keep the agent-owned pipes open while an idle runtime is replaced. */
-export async function startMcpTransport(packageRoot: string, storageDir: string): Promise<void> {
+export async function startMcpTransport(packageRoot: string, storageDir: string, fixedPmPlanId?: string): Promise<void> {
   const startedAt = new Date().toISOString();
   const original = readMcpBuild(packageRoot);
   const workers = new Set<Worker>();
   const launch = (build: McpBuild, handshake: unknown[], replacement = false, clientState?: unknown) => {
     const worker = new Worker(build.entry, {
-      workerData: { fingerprint: build.fingerprint, handshake, replacement, clientState },
+      workerData: { fingerprint: build.fingerprint, handshake, replacement, clientState, fixedPmPlanId },
       stdout: true,
     });
     // All protocol output travels over the worker message channel.
@@ -115,6 +115,9 @@ export async function startMcpTransport(packageRoot: string, storageDir: string)
   attach(active);
 
   const restart = async (requested: McpBuild): Promise<McpControlReply> => {
+    // The generic handshake does not prove a replacement preserves the fixed
+    // PM profile. Keep the existing worker until that protocol is available.
+    if (fixedPmPlanId) return { error: 'PLAN_PM_RESTART_UNSUPPORTED: restart the restricted connection with its fixed plan' };
     if (restarting) return { error: '此 MCP 实例正在重启' };
     restarting = true;
     let candidate: Worker | undefined;

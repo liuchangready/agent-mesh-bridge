@@ -4,7 +4,8 @@ import * as os from 'os';
 import { createHash, randomUUID } from 'crypto';
 import { MeshFileLock } from '../mesh-file-lock';
 import { WindowsTaskLock } from '../windows-process-helper';
-import { PlanDispatchIntent, PlanEvent, PlanRecord } from './types';
+import { PlanDispatchIntent, PlanEvent, PlanRecord, PmTaskBinding } from './types';
+import type { PmControlIntent } from './mcp';
 
 export class PlanRevisionConflict extends Error {
   constructor(public readonly expected: number, public readonly actual: number) { super(`Plan revision conflict: expected ${expected}, actual ${actual}`); this.name = 'PlanRevisionConflict'; }
@@ -125,6 +126,114 @@ export class PlanStore {
     }
   }
   async sync(planId: string): Promise<PlanRecord> { return this.locked(planId, () => { const plan = this.get(planId); if (!plan) throw new Error(`Plan not found: ${planId}`); if (this.reconcileFiles(plan)) { plan.revision++; plan.updatedAt = new Date().toISOString(); this.write(plan); } this.publishFiles(plan); return plan; }); }
+  /** Read pending external reservations without advancing the host-owned ledger. */
+  private intentView(id: string): PlanRecord {
+    const plan = this.get(id); if (!plan) throw new Error('Plan not found');
+    const merged = [...(plan.dispatchIntents || [])];
+    for (const disk of this.diskIntents(id)) {
+      const prior = merged.find(item => item.intentId === disk.intentId);
+      if (!prior) { if (disk.state !== 'accepted') throw new Error('Intent has no matching plan attempt'); merged.push(disk); }
+      else if (prior.nodeId !== disk.nodeId || prior.by !== disk.by || prior.briefAddendum !== disk.briefAddendum || prior.acceptedAt !== disk.acceptedAt) throw new Error('Plan intent identity conflict');
+    }
+    plan.dispatchIntents = merged; return plan;
+  }
+  async readIntentView(id: string): Promise<PlanRecord> { return this.locked(id, () => this.intentView(id)); }
+  async submitPmTaskControl(id: string, authorize: (plan: PlanRecord) => void, action: Exclude<PmControlIntent, { type: 'escalate' }>) {
+    return this.locked(id, () => {
+      const plan = this.intentView(id); authorize(plan);
+      if (plan.status !== 'running') throw new Error('Plan is not running');
+      const node = plan.nodes.find(n => n.id === action.nodeId);
+      if (!node || !node.threadId || node.pendingIntentId || !['failed', 'detached'].includes(node.state) || ((action.type === 'retry' || action.type === 'retarget') && node.state !== 'failed')) throw new Error('Node is not eligible for this action');
+      if (['retry', 'retarget', 'replace'].includes(action.type) && node.retriesUsed >= plan.policy.maxRetriesPerNode) throw new Error('Node retry budget exhausted');
+      const pending = this.listPmTaskControls(id).some(request => {
+        if (request.action.nodeId !== node.id || plan.pmControlReceipts?.[request.intentId]) return false;
+        if (plan.localActions?.some(item => item.intentId === request.intentId)) return false;
+        const retry = plan.retryIntents?.find(item => item.intentId === request.intentId);
+        const replace = plan.replaceIntents?.find(item => item.intentId === request.intentId);
+        return !retry && !replace || !!retry && ['accepted', 'executing'].includes(retry.state) || !!replace && (['accepted', 'executing'].includes(replace.state) || replace.sourceReleasePending === true);
+      });
+      if (pending) throw new Error('Node has an unsettled PM control request');
+      const attempt = node.attempts.slice().reverse().find(a => a.threadId === node.threadId);
+      if (!attempt) throw new Error('Task binding is unavailable');
+      const failure = node.observedFailures?.slice().reverse().find(f => f.threadId === node.threadId);
+      if (node.state === 'failed' && !failure) throw new Error('Stable failure is unavailable');
+      if (node.state === 'detached' && attempt.result !== 'executed') throw new Error('Detached task binding is unavailable');
+      const binding: PmTaskBinding = { threadId: node.threadId, attemptNo: attempt.attemptNo, intentId: attempt.intentId, state: node.state as 'failed' | 'detached', ...(failure && node.state === 'failed' ? { failureRevision: failure.failureRevision } : {}) };
+      const intentId = randomUUID();
+      this.atomicFile(path.join(path.dirname(this.file(id)), 'intents', 'pm-task-control', `${intentId}.json`), JSON.stringify({ intentId, action, binding }));
+      return { status: 'ACCEPTED', intentId };
+    });
+  }
+  listPmTaskControls(id: string): Array<{ intentId: string; action: Exclude<PmControlIntent, { type: 'escalate' }>; binding: PmTaskBinding }> {
+    const dir = path.join(path.dirname(this.file(id)), 'intents', 'pm-task-control'); let names: string[];
+    try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
+    return names.filter(n => n.endsWith('.json')).sort().map(name => {
+      const v = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); const b = v?.binding;
+      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${v.intentId}.json` || !v.action || !['skip', 'retry', 'retarget', 'replace'].includes(v.action.type) || !b || typeof b.threadId !== 'string' || !b.threadId || !Number.isSafeInteger(b.attemptNo) || b.attemptNo < 1 || typeof b.intentId !== 'string' || !b.intentId || !['failed', 'detached'].includes(b.state) || (b.state === 'failed' && (!Number.isSafeInteger(b.failureRevision) || b.failureRevision < 1))) throw new Error('Invalid PM task control request');
+      return v;
+    });
+  }
+  async submitPmEscalation(id: string, authorize: (plan: PlanRecord) => void, message: string): Promise<{ status: 'ACCEPTED'; intentId: string }> {
+    return this.locked(id, () => {
+      const plan = this.intentView(id); authorize(plan);
+      if (['cancelled', 'completed', 'failed'].includes(plan.status)) throw new Error('Plan is terminal');
+      const intentId = randomUUID();
+      this.atomicFile(path.join(path.dirname(this.file(id)), 'intents', 'pm-control', `${intentId}.json`), JSON.stringify({ intentId, type: 'escalate', message }));
+      return { status: 'ACCEPTED', intentId };
+    });
+  }
+  listPmEscalations(id: string): Array<{ intentId: string; type: 'escalate'; message: string }> {
+    const dir = path.join(path.dirname(this.file(id)), 'intents', 'pm-control'); let names: string[];
+    try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
+    return names.filter(n => n.endsWith('.json')).sort().map(name => {
+      const value = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${value.intentId}.json` || value.type !== 'escalate' || typeof value.message !== 'string' || !value.message.trim() || Buffer.byteLength(value.message, 'utf8') > 8192 || Object.keys(value).some(k => !['intentId', 'type', 'message'].includes(k))) throw new Error('Invalid PM escalation request');
+      return value;
+    });
+  }
+  historicalNodeIds(plan: PlanRecord): Set<string> {
+    const result = new Set(plan.retiredNodeIds || []);
+    for (const intent of plan.dispatchIntents || []) result.add(intent.nodeId);
+    for (const event of plan.events || []) if (event.nodeId) result.add(event.nodeId);
+    const dir = path.join(path.dirname(this.root), 'plan-dispatches'); let names: string[];
+    try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return result; throw e; }
+    for (const name of names.filter(n => n.endsWith('.json'))) {
+      const value = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); const ref = value?.planRef;
+      if (!ref || typeof ref.planId !== 'string' || typeof ref.nodeId !== 'string' || !ref.nodeId || typeof ref.intentId !== 'string' || !Number.isSafeInteger(ref.attemptNo) || ref.attemptNo < 1) throw new Error('Invalid dispatch reservation evidence');
+      if (ref.planId === plan.planId) result.add(ref.nodeId);
+    }
+    return result;
+  }
+  async submitAmend<T>(id: string, decide: (plan: PlanRecord) => { intentId: string; ops: unknown[]; result: T }): Promise<T> {
+    return this.locked(id, () => {
+      const plan = this.intentView(id); const request = decide(plan);
+      const file = path.join(path.dirname(this.file(id)), 'intents', 'amend', `${request.intentId}.json`);
+      if (!/^[a-f0-9-]{36}$/.test(request.intentId) || fs.existsSync(file)) throw new Error('Invalid amendment intent identity');
+      this.atomicFile(file, JSON.stringify({ intentId: request.intentId, ops: request.ops, revision: plan.revision, state: 'accepted' }));
+      return request.result;
+    });
+  }
+  listAmendIntents(id: string): Array<{ intentId: string; ops: any[]; revision: number; state: string }> {
+    const dir = path.join(path.dirname(this.file(id)), 'intents', 'amend');
+    let names: string[]; try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
+    return names.filter(n => n.endsWith('.json')).sort().map(name => {
+      const value = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      if (!/^[a-f0-9-]{36}\.json$/.test(name) || name !== `${value.intentId}.json` || !Array.isArray(value.ops) || value.state !== 'accepted' || !Number.isSafeInteger(value.revision)) throw new Error('Invalid amendment intent');
+      return value;
+    });
+  }
+  /** Publish independently accepted intents while holding the same short lock as ACK and host CAS. */
+  async submitDispatchIntents<T>(id: string, decide: (plan: PlanRecord) => { intents: PlanDispatchIntent[]; result: T }): Promise<T> {
+    return this.locked(id, () => {
+      const plan = this.intentView(id); const { intents, result } = decide(plan);
+      for (const intent of intents) {
+        const file = this.intentFile(id, intent.intentId);
+        if (fs.existsSync(file) || plan.dispatchIntents?.some(i => i.intentId === intent.intentId)) throw new Error('Intent identity conflict');
+        this.atomicFile(file, JSON.stringify(intent));
+      }
+      return result;
+    });
+  }
   async create(record: PlanRecord): Promise<PlanRecord> { return this.locked(record.planId, () => { if (this.get(record.planId)) throw new Error('Plan already exists'); if (record.revision !== 0) throw new Error('Initial revision must be zero'); this.write(record); this.publishFiles(record); return this.get(record.planId)!; }); }
   async update(planId: string, expectedRevision: number, change: (plan: PlanRecord) => void): Promise<PlanRecord> {
     return this.locked(planId, () => { const plan = this.get(planId); if (!plan) throw new Error(`Plan not found: ${planId}`); if (this.reconcileFiles(plan)) { plan.revision++; plan.updatedAt = new Date().toISOString(); this.write(plan); this.publishFiles(plan); } if (plan.revision !== expectedRevision) throw new PlanRevisionConflict(expectedRevision, plan.revision); change(plan); if (plan.planId !== planId || plan.revision !== expectedRevision || plan.schema !== 'mesh-plan/v1') throw new Error('Cannot change plan identity or revision'); plan.revision++; plan.updatedAt = new Date().toISOString(); this.write(plan); this.publishFiles(plan); return this.get(planId)!; });

@@ -183,14 +183,14 @@ export class WorkspaceRegistry {
   private readonly environmentId: string;
   private readonly directory: string;
 
-  constructor(private readonly storageDir: string) {
-    fs.mkdirSync(storageDir, { recursive: true });
+  constructor(private readonly storageDir: string, readOnly = false) {
+    if (!readOnly) fs.mkdirSync(storageDir, { recursive: true });
     const file = path.join(storageDir, 'environment.json');
-    createOnce(file, { id: crypto.randomUUID() });
+    if (!readOnly) createOnce(file, { id: crypto.randomUUID() });
     this.environmentId = JSON.parse(fs.readFileSync(file, 'utf8')).id;
     if (typeof this.environmentId !== 'string' || !this.environmentId) throw new Error('Invalid workspace environment');
     this.directory = path.join(storageDir, 'workspaces');
-    fs.mkdirSync(this.directory, { recursive: true });
+    if (!readOnly) fs.mkdirSync(this.directory, { recursive: true });
   }
 
   register(root: string, createdBy: 'user' | 'agent' = 'agent'): BridgeWorkspace {

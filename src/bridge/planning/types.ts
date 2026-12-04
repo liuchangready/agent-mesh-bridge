@@ -17,7 +17,8 @@ export type PlanLocalActionInput =
   | { type: 'skip'; nodeId: string; reason: string }
   | { type: 'escalate'; message: string }
   | { type: 'revoke'; targetIntentId: string };
-export interface PlanLocalAction { intentId: string; by: 'pm' | 'user'; input: PlanLocalActionInput; state: 'executed'; acceptedAt: string }
+export interface PmTaskBinding { threadId: string; attemptNo: number; intentId: string; state: 'failed' | 'detached'; failureRevision?: number }
+export interface PlanLocalAction { intentId: string; by: 'pm' | 'user'; input: PlanLocalActionInput; state: 'executed'; acceptedAt: string; binding?: PmTaskBinding }
 export interface PlanNode { id: string; title: string; prompt: string; acceptance?: string[]; dependsOn: string[]; exclusiveGroup?: string; agent: PlanAgent; reviewer: PlanAgent; templateId?: string; origin: 'file' | 'pm_amend' | 'user'; state: PlanNodeState; threadId?: string; pendingIntentId?: string; attempts: PlanNodeAttempt[]; retriesUsed: number; skippedReason?: string; observedFailures?: PlanFailureObservation[]; observedWaitingDecision?: string }
 export interface PlanRecord {
   schema: 'mesh-plan/v1'; planId: string; revision: number; title: string; workspaceId: string; deliveryTarget: string;
@@ -26,6 +27,9 @@ export interface PlanRecord {
   pm: { agent: PlanAgent; model?: string; sessionId?: string; sessionCaptured: boolean; consecutiveFailures: number; turn?: PlanPmTurn; nextTurn?: number; retryAt?: string; readyWakeKey?: string; tokenUsage?: TokenUsageMetrics; lastTurn?: { n: number; kind: 'event' | 'chat'; result: 'ok' | 'no_action' | 'failed'; at: string; error?: string } };
   nodes: PlanNode[]; eventCursor: number; nextEventSeq: number; createdAt: string; updatedAt: string;
   dispatchIntents?: PlanDispatchIntent[]; replaceIntents?: PlanReplaceIntent[]; retryIntents?: PlanRetryIntent[]; controlIntents?: PlanControlIntent[]; localActions?: PlanLocalAction[]; events?: PlanEvent[];
+  amendReceipts?: Record<string, { state: 'executed' | 'rejected'; error?: string }>;
+  retiredNodeIds?: string[];
+  pmControlReceipts?: Record<string, { state: 'rejected'; reason: string }>;
 }
 /** Inputs only: validation, persistence and execution of intents belong to later work packages. */
 export type PlanIntentInput =

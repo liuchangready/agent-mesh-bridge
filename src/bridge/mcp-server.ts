@@ -50,6 +50,14 @@ import { resolveTemplateWorkspaceRoot } from './git-worktree';
 import { getProcessBirthIds, getWindowsProcessAncestorPids, IS_WINDOWS } from './platform';
 import type { RuntimeActivationReport } from './shutdown-preflight';
 import { REVIEW_VERDICT_TOOLS } from './review-wake';
+import { PlanStore } from './planning/store';
+import { acknowledgePmTurn, assertPmTurn, pmSnapshot, pmToolDefinitions, decodePmRequest, acceptPmDispatch, acceptPmAmend, pmControlIntent, PmControlIntentSubmitter } from './planning/mcp';
+import { readBridgePolicy } from './bridge-policy';
+import { PlanDispatchJournal } from './plan-dispatch-journal';
+import { verifiedPlanTaskStatuses } from './planning/scheduler';
+import { createPlanNodeRouteValidator } from './planning/node-route';
+
+const PM_TOOLS = ['plan_get_status', 'plan_dispatch', 'plan_retry', 'plan_retarget', 'plan_replace', 'plan_skip', 'plan_amend', 'plan_escalate', 'plan_ack'];
 
 /**
  * Tools that create new outbound work. A delegated task's receiver must never
@@ -109,6 +117,15 @@ export class MCPServer {
   /** Observes bridge-launched task processes so receiver detection works without env. */
   private receiverProbe?: TaskExecutionRegistry;
   private verifiedReceiver?: { threadId: string; round: number };
+  private pmBinding?: { planId: string; token: string };
+
+  private planStore(): PlanStore { return new PlanStore(path.join(bridgeHomeDir(this.storeRoot()), 'plans')); }
+  private planFacts(plan: import('./planning/types').PlanRecord) {
+    const cap = readBridgePolicy(this.storeRoot()).planMaxActiveTasksCap ?? 6;
+    if (!Number.isSafeInteger(cap) || cap < 1) throw new Error('Invalid plan concurrency policy');
+    const journal = new PlanDispatchJournal(this.storeRoot(), this.taskStore);
+    return { maxActiveTasksCap: cap, taskStatus: verifiedPlanTaskStatuses(plan, { reconcile: ref => journal.reconcile(ref), getTask: id => this.queries.getFreshTask(id) }) };
+  }
 
   constructor(
     dispatcher: AsyncDispatcher,
@@ -119,6 +136,8 @@ export class MCPServer {
     runner: AutonomousRunner,
     private readonly startupAdmission?: Pick<RuntimeActivationReport, 'ready' | 'blockers'>,
     private readonly submitOnly = false,
+    private readonly fixedPmPlanId?: string,
+    private readonly pmControlSubmitter?: PmControlIntentSubmitter,
   ) {
     this.dispatcher = dispatcher;
     this.reworkController = reworkController;
@@ -851,6 +870,8 @@ export class MCPServer {
       },
     ];
 
+    const pmDefinitions = pmToolDefinitions();
+    if (this.fixedPmPlanId || process.env.MESH_PLAN_PM === '1' || this.pmBinding) return [...pmDefinitions, ...tools.filter(t => t.name === 'get_task_summary')];
     // A receiver is executing one delegated task; hide new-work tools so the
     // model cannot even attempt recursive delegation. The runtime guard in
     // handleToolCall stays as the authoritative enforcement.
@@ -1158,6 +1179,41 @@ export class MCPServer {
 
   /** Execute a tool call and return result object. */
   public async handleToolCall(name: string, args: any): Promise<any> {
+    if (PM_TOOLS.includes(name)) {
+      if (!this.fixedPmPlanId && process.env.MESH_PLAN_PM !== '1' && !this.pmBinding) throw new Error('PLAN_PM_NOT_ADMITTED: connection identity is not established');
+      args = decodePmRequest(name, args);
+      if (this.pmBinding && this.pmBinding.planId !== args.planId) throw new Error('PM connection is bound to another plan');
+      if (this.fixedPmPlanId && this.fixedPmPlanId !== args.planId) throw new Error('PM connection is bound to another plan');
+      if (process.env.MESH_PLAN_PM === '1' && (!process.env.MESH_PLAN_ID || process.env.MESH_PLAN_ID !== args.planId)) throw new Error('PM connection is bound to another plan');
+      const store = this.planStore(); const plan = store.get(args.planId); assertPmTurn(plan, args.turnToken);
+      this.pmBinding = { planId: args.planId, token: args.turnToken };
+      if (name === 'plan_get_status') {
+        if (Object.keys(args).some(k => !['planId', 'turnToken'].includes(k))) throw new Error('Unexpected PM argument');
+        const view = await store.readIntentView(args.planId); assertPmTurn(view, args.turnToken);
+        return pmSnapshot(view, p => this.planFacts(p));
+      }
+      if (name === 'plan_ack') {
+        if (Object.keys(args).some(k => !['planId', 'turnToken', 'summary'].includes(k)) || typeof args.summary !== 'string' || !args.summary.trim() || Buffer.byteLength(args.summary, 'utf8') > 8192) throw new Error('Invalid PM acknowledgement');
+        await acknowledgePmTurn(store, args.planId, args.turnToken, args.summary);
+        return { status: 'ACKNOWLEDGED' };
+      }
+      if (name === 'plan_dispatch') return acceptPmDispatch(store, args.planId, args.turnToken, args.nodeIds, args.briefAddendum, p => this.planFacts(p));
+      if (name === 'plan_amend') return acceptPmAmend(store, args.planId, args.turnToken, args.ops, createPlanNodeRouteValidator(this.storeRoot(), this.detector));
+      if (this.pmControlSubmitter && ['plan_retry', 'plan_retarget', 'plan_replace', 'plan_skip', 'plan_escalate'].includes(name)) return this.pmControlSubmitter.submit(args.planId, args.turnToken, pmControlIntent(name, args));
+      if (name === 'plan_escalate') return store.submitPmEscalation(args.planId, p => assertPmTurn(p, args.turnToken), args.message);
+      if (['plan_retry', 'plan_retarget', 'plan_replace', 'plan_skip'].includes(name)) {
+        const intent = pmControlIntent(name, args);
+        if (intent.type === 'escalate') throw new Error('Invalid PM control request');
+        return store.submitPmTaskControl(args.planId, p => assertPmTurn(p, args.turnToken), intent);
+      }
+      throw new Error('PLAN_OPERATION_UNAVAILABLE: shared plan intent interface is not connected');
+    }
+    if (this.fixedPmPlanId || process.env.MESH_PLAN_PM === '1' || this.pmBinding) {
+      if (name !== 'get_task_summary' || !this.pmBinding) throw new Error('Tool unavailable to Plan PM');
+      const plan = this.planStore().get(this.pmBinding.planId); assertPmTurn(plan, this.pmBinding.token);
+      const task = this.queries.getTask(args?.threadId);
+      if (!task || task.planRef?.planId !== plan.planId || !plan.nodes.some(n => n.threadId === task.threadId || n.attempts.some(a => a.threadId === task.threadId))) throw new Error('Task is not part of this plan');
+    }
     await this.assertReceiverMayCall(name, args);
     const controlledTask = typeof args?.threadId === 'string' ? this.queries.getTask(args.threadId) : undefined;
     if (controlledTask && V2_EXECUTION_TOOLS.has(name)) {

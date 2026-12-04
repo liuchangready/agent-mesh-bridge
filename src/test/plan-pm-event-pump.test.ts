@@ -12,6 +12,8 @@ test('resident event pump replays unacknowledged durable events after restart an
   let ack = false; const calls: string[] = []; let service!: PlanPmService;
   const deps = { store, planDirectory: () => path.join(dir, 'private'), confirmExit: async () => true, executeAuxiliary: async (o: Parameters<ConstructorParameters<typeof PlanPmService>[0]['executeAuxiliary']>[0]) => { calls.push(o.prompt); await o.onChildPid(123, undefined, 'birth'); o.onNativeSessionId!('session-123'); if (ack) await service.ack(id, o.prompt.match(/turnToken: (\w+)/)![1], 'done'); return { ownerKind: 'plan_pm', ownerId: id, executionId: o.executionId, logPath: o.logPath, result: { assessment: { success: true } } } as AuxiliaryRunResult; } };
   service = new PlanPmService(deps); const first = new PlanPmEventPump(store, service); t.after(() => { first.dispose(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
+  const denied = new PlanPmEventPump(store, service, () => undefined, () => ({ slots: 0, dispatchable: [], waiting: [] }), () => false);
+  await denied.run(id); denied.dispose(); assert.equal(calls.length, 0); assert.equal(store.get(id)!.pm.turn, undefined);
   await first.run(id); assert.equal(store.get(id)!.eventCursor, 0); assert.equal(store.get(id)!.pm.lastTurn?.result, 'no_action');
   const before = store.get(id)!; await store.update(id, before.revision, p => { p.pm.retryAt = new Date(0).toISOString(); });
   ack = true; service = new PlanPmService(deps); const restarted = new PlanPmEventPump(store, service); await restarted.run(id); restarted.dispose();

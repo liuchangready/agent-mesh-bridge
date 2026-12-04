@@ -33,6 +33,30 @@ function fixtureBuild(root: string, version: string, tag: string) {
   return readMcpBuild(root);
 }
 
+test('fixed plan connection refuses replacement by a worker without PM profile support', { timeout: 30000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pm-restart-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }));
+  const home = path.join(root, 'home'); const storage = path.join(home, '.agent-mesh-bridge');
+  const initial = fixtureBuild(path.join(root, 'initial'), '1.2.37', 'initial');
+  const candidate = fixtureBuild(path.join(root, 'candidate'), '1.2.37', 'legacy');
+  const text = fs.readFileSync(candidate.entry, 'utf8').replace('fixedPmPlanId: workerData.fixedPmPlanId', 'fixedPmPlanId: undefined');
+  fs.writeFileSync(candidate.entry, text); const legacy = readMcpBuild(candidate.packageRoot);
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, AGENT_MESH_BRIDGE_HOME: storage };
+  delete env.MESH_PLAN_PM; delete env.MESH_PLAN_ID;
+  const child = spawn(process.execPath, [initial.entry, '--plan-pm', 'plan_20261203_120000_abcdef01'], { env, stdio: 'pipe', windowsHide: true });
+  const exit = once(child, 'close'); const lines = createInterface({ input: child.stdout }); const messages: any[] = [];
+  lines.on('line', line => messages.push(JSON.parse(line))); child.stderr.resume();
+  const waitFor = async <T>(read: () => T | undefined): Promise<T> => { for (let i = 0; i < 400; i++) { const item = read(); if (item !== undefined) return item; await delay(20); } throw new Error('MCP response timeout'); };
+  const list = async (id: number) => { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }) + '\n'); return waitFor(() => messages.find(m => m.id === id)); };
+  try {
+    assert.ok(!(await list(1)).result.tools.some((tool: any) => tool.name === 'dispatch_task'));
+    const record = await waitFor(() => readMcpRecords(storage).find(r => r.instance.pid === child.pid));
+    const reply = await requestMcpControl(record, { action: 'restart', build: legacy });
+    assert.match('error' in reply ? reply.error : '', /PLAN_PM_RESTART_UNSUPPORTED/);
+    assert.ok(!(await list(2)).result.tools.some((tool: any) => tool.name === 'dispatch_task'));
+  } finally { child.stdin.end(); await Promise.race([exit, delay(3000)]); if (child.exitCode === null && child.signalCode === null) { child.kill(); await exit; } }
+});
+
 test('standalone MCP reports and swaps real builds without replacing the stdio connection', { timeout: 30_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-mcp-restart-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
