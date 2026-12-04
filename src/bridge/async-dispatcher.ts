@@ -88,6 +88,9 @@ export class AsyncDispatcher {
   public reconcilePlanDispatch(planRef: PlanRef): PlanDispatchReconciliation {
     return new PlanDispatchJournal(this.storageDir, this.taskStore).reconcile(planRef);
   }
+  /** Read-only distinction between an unstarted reservation and a terminal journal receipt. */
+  public hasPlanDispatchReservation(planRef: PlanRef): boolean { return !!new PlanDispatchJournal(this.storageDir, this.taskStore).read(planRef); }
+  public getPlanDispatchReservation(planRef: PlanRef) { return new PlanDispatchJournal(this.storageDir, this.taskStore).read(planRef); }
   private async dispatchTaskInternal(params: DispatchTaskParams, planRef?: PlanRef): Promise<DispatchResult> {
     if (this.v2 && !this.v2.admitted) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     const submitOnly = Boolean(this.v2);

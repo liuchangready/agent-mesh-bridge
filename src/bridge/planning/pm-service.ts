@@ -212,6 +212,10 @@ export class PlanPmService {
   private async settle(id: string, executionId: string, result?: AuxiliaryRunResult, error?: string): Promise<void> {
     await this.change(id, p => {
       const t = p.pm.turn; if (!t || t.id !== executionId) return;
+      if (p.status === 'cancelled') {
+        p.pm.tokenUsage = accumulateTokenUsage(p.pm.tokenUsage, result?.result.tokenUsage);
+        delete p.pm.retryAt; delete p.pm.turn; return;
+      }
       const success = !error && result?.result.assessment?.success === true && p.pm.sessionCaptured;
       const ok = success && (t.kind === 'chat' || t.ack !== undefined);
       const outcome = ok ? 'ok' : success ? 'no_action' : 'failed';
@@ -220,7 +224,7 @@ export class PlanPmService {
       p.pm.consecutiveFailures = ok ? 0 : p.pm.consecutiveFailures + 1;
       p.pm.lastTurn = { n: t.n, kind: t.kind, result: outcome, at: new Date(this.now()).toISOString(), error };
       if (ok) delete p.pm.retryAt;
-      else if (p.pm.consecutiveFailures >= (this.deps.failureThreshold ?? 3)) { p.status = 'needs_attention'; p.statusReason = 'PM consecutive failure threshold reached'; delete p.pm.retryAt; }
+      else if (p.pm.consecutiveFailures >= (this.deps.failureThreshold ?? 3)) { if (p.status !== 'paused' && p.attentionOrigin !== 'user') { p.status = 'needs_attention'; p.attentionOrigin = 'pm'; p.statusReason = 'PM consecutive failure threshold reached'; } delete p.pm.retryAt; }
       else p.pm.retryAt = new Date(this.now() + [30_000, 120_000, 600_000][Math.min(p.pm.consecutiveFailures - 1, 2)]).toISOString();
       delete p.pm.turn;
     });

@@ -18,6 +18,19 @@ function record(): PlanRecord {
 }
 const success = (o: AuxiliaryRunOptions) => ({ ownerKind: 'plan_pm', ownerId: id, executionId: o.executionId, logPath: o.logPath, result: { assessment: { success: true } } } as AuxiliaryRunResult);
 
+test('late PM recovery cannot change a cancelled plan or reuse its token', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-cancelled-'));
+  try {
+    const store = new PlanStore(dir); const plan = record(); plan.status = 'cancelled'; plan.pm.consecutiveFailures = 2;
+    plan.pm.turn = { id: 'turn', n: 1, kind: 'event', token: 'secret', tokenValid: false, startedAt: '', expiresAt: '2099-01-01T00:00:00Z', eventThrough: 2 };
+    await store.create(plan);
+    const pm = new PlanPmService({ store, planDirectory: () => dir, confirmExit: async () => true, executeAuxiliary: async () => { throw new Error('unexpected'); } });
+    await assert.rejects(pm.ack(id, 'secret', 'late'), /Invalid or expired/);
+    assert.equal(await pm.recover(id), true); const current = store.get(id)!;
+    assert.equal(current.status, 'cancelled'); assert.equal(current.pm.turn, undefined); assert.equal(current.eventCursor, 0); assert.equal(current.pm.retryAt, undefined);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('PM turns coalesce wakeups, rotate credentials and resume the captured session', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-service-'));
   try {

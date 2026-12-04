@@ -1,4 +1,4 @@
-import { TokenUsageMetrics } from '../types';
+import { PlanPauseGuard, PlanRetryGuard, TokenUsageMetrics } from '../types';
 import { ProcessScopeRef } from '../process-scope';
 import { PosixPmScope } from './posix-pm-scope';
 
@@ -7,15 +7,25 @@ export type PlanStatus = 'draft' | 'running' | 'paused' | 'needs_attention' | 'c
 export type PlanNodeState = 'pending' | 'ready' | 'dispatching' | 'active' | 'completed' | 'failed' | 'blocked' | 'detached' | 'skipped';
 export interface PlanNodeAttempt { attemptNo: number; action: 'dispatch' | 'retry' | 'retry_merge' | 'retarget' | 'replace'; threadId?: string; briefAddendum?: string; by: 'pm' | 'user'; intentId: string; at: string; result?: 'accepted' | 'rejected' | 'executed' | 'execution_failed'; error?: string }
 export interface PlanDispatchIntent { intentId: string; nodeId: string; by: 'pm' | 'user'; briefAddendum?: string; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed' | 'rejected_at_execution'; error?: string }
+export interface PlanReplaceIntent { intentId: string; nodeId: string; by: 'pm' | 'user'; reason: string; briefAddendum: string; oldThreadId?: string; failureRevision?: number; detachedAttempt?: { attemptNo: number; intentId: string }; attemptNo: number; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed'; sourceReleasePending?: boolean; sourceReleaseResult?: 'created' | 'no_side_effects'; createdProof?: import('../types').PlanReplacementCreatedProof; error?: string }
+export interface PlanRetryIntent { intentId: string; nodeId: string; threadId: string; by: 'pm' | 'user'; guard: PlanRetryGuard; targetAgent?: PlanAgent; retargetReason?: string; acceptedAt: string; state: 'accepted' | 'executing' | 'executed' | 'execution_failed'; error?: string }
 export interface PlanEvent { seq: number; type: 'plan_started' | 'node_completed' | 'node_failed' | 'node_waiting_decision' | 'node_detached' | 'intent_failed' | 'plan_amended' | 'plan_completed'; nodeId?: string; intentId?: string; at: string; message?: string }
-export interface PlanNode { id: string; title: string; prompt: string; acceptance?: string[]; dependsOn: string[]; exclusiveGroup?: string; agent: PlanAgent; reviewer: PlanAgent; templateId?: string; origin: 'file' | 'pm_amend' | 'user'; state: PlanNodeState; threadId?: string; pendingIntentId?: string; attempts: PlanNodeAttempt[]; retriesUsed: number; skippedReason?: string }
+export interface PlanFailureObservation { threadId: string; failureRevision: number }
+export interface PlanPauseTarget { threadId: string; guard?: PlanPauseGuard; state: 'pending' | 'executing' | 'stopping' | 'paused' | 'binding_changed' | 'unknown' | 'revoked'; error?: string }
+export interface PlanControlIntent { intentId: string; type: 'pause' | 'resume' | 'cancel'; by: 'user'; state: 'executed'; acceptedAt: string; pauseInFlight?: boolean; pauseTargets?: PlanPauseTarget[] }
+export type PlanLocalActionInput =
+  | { type: 'skip'; nodeId: string; reason: string }
+  | { type: 'escalate'; message: string }
+  | { type: 'revoke'; targetIntentId: string };
+export interface PlanLocalAction { intentId: string; by: 'pm' | 'user'; input: PlanLocalActionInput; state: 'executed'; acceptedAt: string }
+export interface PlanNode { id: string; title: string; prompt: string; acceptance?: string[]; dependsOn: string[]; exclusiveGroup?: string; agent: PlanAgent; reviewer: PlanAgent; templateId?: string; origin: 'file' | 'pm_amend' | 'user'; state: PlanNodeState; threadId?: string; pendingIntentId?: string; attempts: PlanNodeAttempt[]; retriesUsed: number; skippedReason?: string; observedFailures?: PlanFailureObservation[]; observedWaitingDecision?: string }
 export interface PlanRecord {
   schema: 'mesh-plan/v1'; planId: string; revision: number; title: string; workspaceId: string; deliveryTarget: string;
-  source: { path: string; sha256: string; importedAt: string; id: string }; context?: string; status: PlanStatus; statusReason?: string;
+  source: { path: string; sha256: string; importedAt: string; id: string }; context?: string; status: PlanStatus; statusReason?: string; attentionOrigin?: 'reconciliation' | 'user' | 'pm';
   policy: { maxActiveTasks: number; maxRetriesPerNode: number; countWaitingAsActive: boolean };
   pm: { agent: PlanAgent; model?: string; sessionId?: string; sessionCaptured: boolean; consecutiveFailures: number; turn?: PlanPmTurn; nextTurn?: number; retryAt?: string; readyWakeKey?: string; tokenUsage?: TokenUsageMetrics; lastTurn?: { n: number; kind: 'event' | 'chat'; result: 'ok' | 'no_action' | 'failed'; at: string; error?: string } };
   nodes: PlanNode[]; eventCursor: number; nextEventSeq: number; createdAt: string; updatedAt: string;
-  dispatchIntents?: PlanDispatchIntent[]; events?: PlanEvent[];
+  dispatchIntents?: PlanDispatchIntent[]; replaceIntents?: PlanReplaceIntent[]; retryIntents?: PlanRetryIntent[]; controlIntents?: PlanControlIntent[]; localActions?: PlanLocalAction[]; events?: PlanEvent[];
 }
 /** Inputs only: validation, persistence and execution of intents belong to later work packages. */
 export type PlanIntentInput =
@@ -40,7 +50,7 @@ export function derivePlanState(plan: PlanRecord): PlanRecord {
     const next: PlanNodeState = deps.some(d => !d || ['failed', 'blocked', 'detached'].includes(d.state)) ? 'blocked' : deps.every(d => d && ['completed', 'skipped'].includes(d.state)) ? 'ready' : 'pending';
     if (node.state !== next) { node.state = next; changed = true; }
   } }
-  if (!['cancelled', 'failed'].includes(copy.status) && copy.nodes.length > 0 && copy.nodes.every(n => n.state === 'completed' || n.state === 'skipped')) copy.status = 'completed';
+  if (!['cancelled', 'failed', 'paused'].includes(copy.status) && copy.nodes.length > 0 && copy.nodes.every(n => n.state === 'completed' || n.state === 'skipped')) copy.status = 'completed';
   return copy;
 }
 

@@ -80,11 +80,11 @@ export class ReworkController {
     this.retargetService.setModelApprovalHandler(handler);
   }
 
-  public retargetTask(threadId: string, overrides: ExecutorOverride, reason: string, by = 'caller', approvalHandler?: ModelApprovalHandler) {
+  public retargetTask(threadId: string, overrides: ExecutorOverride, reason: string, by = 'caller', approvalHandler?: ModelApprovalHandler, planRetarget?: import('./types').PlanRetargetGuard) {
     this.assertExecutionAdmission('retarget this task');
     const thread = this.taskStore.getTask(threadId);
     requireV2ExecutionEligibility(thread, 'retarget this task');
-    return this.retargetService.retargetTask({ threadId, ...overrides, reason, by }, approvalHandler);
+    return planRetarget ? this.retargetService.retargetTask({ threadId, ...overrides, reason, by }, approvalHandler, planRetarget) : this.retargetService.retargetTask({ threadId, ...overrides, reason, by }, approvalHandler);
   }
 
   /**
@@ -368,13 +368,13 @@ export class ReworkController {
     };
   }
 
-  public async retryTask(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationThread> {
+  public async retryTask(threadId: string, overrides: ExecutorOverride = {}, planRetry?: import('./types').PlanRetryGuard): Promise<DelegationThread> {
     this.assertExecutionAdmission('retry this task');
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; retry was not started.');
     const prepare = this.retargetService.hasOverride(overrides)
       ? () => this.applyExecutorOverride(threadId, overrides, 'retry_task: executor switch') : undefined;
-    return controller.retryOperation(threadId, prepare);
+    return planRetry ? controller.retryOperation(threadId, prepare, planRetry) : controller.retryOperation(threadId, prepare);
   }
   /**
    * Apply an approved executor override before resuming the existing operation.
@@ -818,7 +818,7 @@ export class ReworkController {
     return { threadId, status: updated.status, decisionId };
   }
 
-  public async retryMerge(threadId: string) {
+  public async retryMerge(threadId: string, planRetry?: import('./types').PlanRetryGuard) {
     this.assertExecutionAdmission('retry merge');
     const task = this.taskStore.getTask(threadId);
     if (task) assertDedicatedTask(task);
@@ -828,7 +828,7 @@ export class ReworkController {
     requireV2ExecutionEligibility(task, 'retry merge for this task');
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; merge retry was not started.');
-    const updated = await controller.retryOperation(threadId);
+    const updated = planRetry ? await controller.retryOperation(threadId, undefined, planRetry) : await controller.retryOperation(threadId);
     return { threadId, status: 'queued' as const, retryGeneration: updated.execution!.generation };
   }
 
