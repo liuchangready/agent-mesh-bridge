@@ -1,4 +1,8 @@
-import { bindWindowsMergeJob, finishWindowsMergeJob, openWindowsMergeJob, spawnWindowsJob, spawnWindowsMergeJob, startWindowsJob, startWindowsMergeJob, windowsJobOf } from './windows-job';
+import {
+  bindWindowsMergeJob, finishWindowsMergeJob, openWindowsMergeJob, reserveWindowsProcessScope,
+  spawnWindowsJob, spawnWindowsMergeJob, startWindowsJob, startWindowsMergeJob, stopWindowsJob,
+  waitWindowsProcessScopeBound, windowsJobFinished, windowsJobOf, type WindowsJobBinding,
+} from './windows-job';
 import { taskArtifactBase } from './round-log';
 import { requireDeliveryTarget } from './types';
 import { assertDedicatedTask } from './types';
@@ -6,12 +10,13 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { TaskStore } from './task-store';
 import { DelegationThread, isMergeReview } from './types';
 import { gitOutput, gitExecutable } from './git-worktree';
 import { TaskExecutionRegistry } from './task-execution-registry';
-import { getProcessBirthId, killProcessTree } from './platform';
+import { getProcessBirthId, killProcessTree, sampleWindowsDescendantIdentities } from './platform';
+import { REPOSITORY_REQUEST, type RepositoryMutationLock } from './windows-merge-repository';
 import { taskValidationDir } from './round-log';
 import { resolveNodeCommand } from './deepseek-harness';
 import { createMergeLog, noteMergeFailure } from './merge-recovery';
@@ -74,12 +79,13 @@ export function recordMergeFailureReview(thread: DelegationThread, worktree: Mer
 
 export { VALIDATION_MANIFEST, readValidationStrategy, validationNodeDirs } from './merge-validation';
 export type { ValidationStep, ValidationStrategy } from './merge-validation';
-import { readValidationStrategy, validationNodeDirs } from './merge-validation';
+import { readValidationStrategy, validationNodeDirs, type ValidationStep } from './merge-validation';
 
 export class MergeCoordinator {
+  private validationTestTimeoutMs?: number;
   private readonly executions: TaskExecutionRegistry;
   private readonly lock: MeshFileLock;
-  private repositoryMutationLock?: MeshFileLock;
+  private repositoryMutationLock?: RepositoryMutationLock;
   private readonly attemptLogs = new Map<string, { id: string; number: number; path: string; logFileNumber: number; candidateTree?: string }>();
   private activeChildPidCallback?: (pid: number, childProcess?: ReturnType<typeof spawn>, childBirthId?: string) => void | Promise<void>;
 
@@ -153,10 +159,12 @@ export class MergeCoordinator {
       child.once('error', (failure) => { error = failure; });
       child.once('close', (code) => resolve({ code, error }));
     });
+    let recoveryBirthId: string | undefined;
     try {
       if (!child.pid) throw new Error('Repository recovery Git launcher did not receive a PID.');
       const native = this.lock.getNativeJobLease();
       const birthId = child.pid && (!native || process.platform !== 'win32') ? getProcessBirthId(child.pid) : undefined;
+      recoveryBirthId = birthId;
       if (registration) this.executions.attachChildPid(child.pid, registration);
       if (process.platform !== 'win32' || !native) await this.lock.attachChildPid(child.pid);
       if (this.activeChildPidCallback && child.pid) await this.activeChildPidCallback(child.pid, child, birthId);
@@ -167,7 +175,8 @@ export class MergeCoordinator {
       if (result.error || result.code !== 0) throw new Error(`Repository recovery Git command failed (${args.join(' ')}): ${String(Buffer.concat(stderr).toString().trim() || result.error?.message || `exit ${result.code}`)}`);
       return Buffer.concat(stdout).toString().trim();
     } catch (error) {
-      if (child.pid) killProcessTree(child, getProcessBirthId(child.pid), true);
+      child.stdin?.destroy();
+      if (child.pid) killProcessTree(child, recoveryBirthId, true);
       await completion;
       throw error;
     } finally { if (registration) this.executions.end(registration); }
@@ -178,6 +187,7 @@ export class MergeCoordinator {
     private readonly storageDir: string,
     lock?: MeshFileLock,
     private readonly requestReview?: (thread: DelegationThread) => void,
+    private readonly repositoryLockFactory?: (lockPath: string) => RepositoryMutationLock,
   ) {
     this.lock = lock || new MeshFileLock(meshMergeLockPath(storageDir));
     this.executions = new TaskExecutionRegistry(storageDir);
@@ -248,12 +258,8 @@ export class MergeCoordinator {
           }
         } catch (error) {
           trackingError = error as Error;
-          // Attachment failed before it could supply an identity. Query only for
-          // stopping a live child, and only accept an identity from this launch.
-          if (child.pid && !childHasExited(child)) {
-            const birthId = getProcessBirthId(child.pid);
-            if (birthId) killProcessTree(child, birthId, true);
-          }
+          // A failed binding cannot authorize rediscovery by numeric PID.
+          // Closing the unopened start gate below lets the launcher exit.
         }
       }
       // The child is already spawned: a rejected identity binding must stop this
@@ -361,7 +367,7 @@ export class MergeCoordinator {
         (this as any).__pendingLegacyFence = legacyFence;
       }
       const lock = lockOverride || (path.resolve(this.lock.lockPath) === path.resolve(lockPath) ? this.lock : new MeshFileLock(lockPath));
-      const isolated = new MergeCoordinator(this.store, this.storageDir, lock, this.requestReview);
+      const isolated = new MergeCoordinator(this.store, this.storageDir, lock, this.requestReview, this.repositoryLockFactory);
       this.copyCoordinatorHooks(isolated);
       if ((this as any).__pendingLegacyFence) {
         (isolated as any).__legacyFence = (this as any).__pendingLegacyFence;
@@ -396,6 +402,7 @@ export class MergeCoordinator {
   /** Preserve explicit per-instance test/fault-injection hooks when the public
    * entrypoint creates its lock-domain-scoped coordinator. */
   private copyCoordinatorHooks(target: MergeCoordinator): void {
+    target.validationTestTimeoutMs = this.validationTestTimeoutMs;
     const prototype = MergeCoordinator.prototype as any;
     for (const key of Object.keys(this)) {
       if (key === '__nativeWorkerTestHooksFile') {
@@ -424,24 +431,128 @@ export class MergeCoordinator {
   ): Promise<MergeResult> {
     const task = this.store.getTask(threadId);
     if (!task?.artifactDir) throw new Error('Native merge worker requires a persisted task artifact directory.');
+    const worktree = task.worktree!;
+    const deliveryTarget = requireDeliveryTarget(worktree);
+    const commonDir = resolveGitMergeLockIdentity(deliveryTarget.repositoryPath, worktree.commonDir, this.storageDir).commonDir;
+    const repositoryDomain = { kind: 'repository' as const, commonDir };
+    const repositoryLock = new MeshFileLock(meshRepositoryMergeLockPath(this.storageDir, commonDir), repositoryDomain);
+    const { threadId: originalThreadId, runId, operationId, generation } = lease.identity;
+    const ownerContext = { threadId: originalThreadId, runId, operationId, generation, deliveryTarget, purpose: 'merge' as const };
     const workerScript = path.join(__dirname, 'windows-merge-worker.js');
     if (!fs.existsSync(workerScript)) throw new Error(`Native merge worker script is missing: ${workerScript}`);
     const workerRequest = JSON.stringify({ storageDir: this.storageDir, threadId, lockPath: this.lock.lockPath,
       identity: lease.identity, lease, testHooksFile: (this as any).__nativeWorkerTestHooksFile });
     const child = await spawnWindowsMergeJob(process.execPath, [workerScript, workerRequest], {
-      cwd: this.storageDir, env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: this.storageDir, env: process.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     }, path.join(taskArtifactBase(threadId, this.storageDir, task.artifactDir), 'worker_log'), getProcessBirthId(process.pid) || '', lease);
     let stdout = '';
     let stderr = '';
+    let messageBuffer = '';
+    let lastRequest = 0;
+    let workerClosed = false;
+    let bound = false;
+    let release: (() => void) | undefined;
+    let helper: MeshLockHelperEvidence | undefined;
+    let registrationClosed = false;
+    let requests = Promise.resolve();
+    const registered = new Set<number>();
+    const closeRepositoryLock = async (): Promise<boolean> => {
+      if (!release) return true;
+      registrationClosed = true;
+      const hooksFile = (this as any).__nativeWorkerTestHooksFile as string | undefined;
+      if (hooksFile && fs.existsSync(hooksFile)) {
+        const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+        if (hooks.repositoryReleaseUnconfirmedOnce) {
+          hooks.repositoryReleaseUnconfirmedOnce = false;
+          hooks.repositoryReleaseUnconfirmedInjected = true;
+          const temporary = hooksFile + '.' + process.pid + '.tmp';
+          fs.writeFileSync(temporary, JSON.stringify(hooks));
+          fs.renameSync(temporary, hooksFile);
+          release();
+          return false;
+        }
+      }
+      // Registration drain, guardian proof publication, and helper exit each have an independent bound.
+      const confirmed = await repositoryLock.releaseAndConfirm(release, 3 * CHILD_ACK_TIMEOUT_MS);
+      if (confirmed) release = undefined;
+      return confirmed;
+    };
+
+    const handleRequest = async (message: { id: number; operation: string; pid?: number; birthId?: string }) => {
+      if (!bound || workerClosed || !Number.isSafeInteger(message.id) || message.id <= lastRequest) throw new Error('Invalid or stale repository lock request.');
+      lastRequest = message.id;
+      const active = this.lock.getNativeJobLease();
+      if (active?.token !== lease.token || active.statePath !== lease.statePath || active.jobName !== lease.jobName ||
+          active.hostPid !== lease.hostPid || active.hostBirthId !== lease.hostBirthId) throw new Error('Original target lease changed.');
+      const marker = windowsJobOf(child);
+      const binding = marker && fs.readFileSync(marker.prefix + '.child-bound', 'utf8').trim().split(':');
+      if (!binding || binding.length !== 3 || binding[2] !== lease.jobName || !/^\d+$/.test(binding[0]) ||
+          !/^\d+$/.test(binding[1]) || getProcessBirthId(Number(binding[0])) !== binding[1]) {
+        throw new Error('Original native merge worker is unverified.');
+      }
+      const isJobMember = (pid: string, birthId: string) => spawnSync(
+        path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+        ['--query-tree-member', lease.jobName, pid, birthId],
+        { windowsHide: true, timeout: 5_000 },
+      ).status === 0;
+      if (!isJobMember(binding[0], binding[1])) throw new Error('Original worker is outside the target Job.');
+      if (message.operation === 'release') return { confirmed: await closeRepositoryLock() };
+      if (registrationClosed) throw new Error('Repository registration is closed.');
+      if (message.operation === 'acquire') {
+        if (!release) {
+          const cancelled = () => {
+            const current = this.store.getTask(threadId);
+            return workerClosed || current?.status !== 'merging' || current.cleanup !== undefined ||
+              current.execution?.run?.id !== runId || current.execution.operationId !== operationId ||
+              current.execution.generation !== generation || current.worktree?.approvedCommit !== worktree.approvedCommit;
+          };
+          release = await repositoryLock.acquire(undefined, cancelled, undefined, false, false,
+            { ...ownerContext, lockDomain: repositoryDomain }, ownerContext);
+          helper = repositoryLock.getActiveHelperEvidence();
+        }
+        return { acquired: !!release, helper };
+      }
+      const pid = message.pid;
+      if (!release || typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) throw new Error('Repository child request is missing its active lease or PID.');
+      if (message.operation === 'detach') {
+        if (registered.delete(pid)) repositoryLock.detachChildPid(pid);
+        return {};
+      }
+      if (message.operation !== 'attach') throw new Error('Unknown repository lock operation.');
+      const descendants = await sampleWindowsDescendantIdentities(Number(binding[0]), binding[1]);
+      const identity = descendants.find(item => item.pid === pid);
+      if (workerClosed || !identity?.birthId || (message.birthId !== undefined && message.birthId !== identity.birthId) ||
+          !isJobMember(String(pid), identity.birthId)) throw new Error('Repository child is not an exact descendant in the target Job.');
+      const birthId = await repositoryLock.attachChildPid(pid, () => workerClosed, identity.birthId);
+      if (birthId !== identity.birthId) throw new Error('Repository lease did not acknowledge the exact child.');
+      registered.add(pid);
+      return { birthId };
+    };
+    child.stdin?.on('error', () => { /* Worker exit may close the reply pipe. */ });
     child.stdout?.setEncoding('utf8'); child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
+    child.stdout?.on('data', (chunk: string) => {
+      messageBuffer += chunk;
+      const lines = messageBuffer.split(/\r?\n/);
+      messageBuffer = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.startsWith(REPOSITORY_REQUEST)) { stdout += line + '\n'; continue; }
+        let message: Parameters<typeof handleRequest>[0];
+        try { message = JSON.parse(line.slice(REPOSITORY_REQUEST.length)); } catch { continue; }
+        if (!message || typeof message !== 'object') continue;
+        requests = requests.then(async () => {
+          let reply;
+          try { reply = { id: message.id, ok: true, ...await handleRequest(message) }; }
+          catch (error) { reply = { id: message.id, ok: false, error: String(error) }; }
+          if (!workerClosed) child.stdin?.write(JSON.stringify(reply) + '\n');
+        });
+      }
+    });
     child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
     const closeResult = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
       let childError: Error | undefined;
       child.once('error', (error) => { childError = error; });
-      child.once('close', (code, signal) => resolve({ code, signal, error: childError }));
+      child.once('close', (code, signal) => { workerClosed = true; resolve({ code, signal, error: childError }); });
     });
-    let bound = false;
     try {
       const identity = await bindWindowsMergeJob(child, lease);
       if (identity.pid !== child.pid) throw new Error('Native merge worker launcher binding changed before controller registration.');
@@ -449,6 +560,7 @@ export class MergeCoordinator {
       bound = true;
       openWindowsMergeJob(child);
       const closed = await closeResult;
+      await requests;
       const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop();
       if (closed.code !== 0 || !line) throw new Error(`Native merge worker failed (${closed.code ?? closed.signal ?? 'unknown'}): ${stderr.trim() || closed.error?.message || 'no result received'}`);
       const response = JSON.parse(line) as { result?: MergeResult; error?: { message?: string } };
@@ -460,11 +572,23 @@ export class MergeCoordinator {
       if (!workerReceiptConfirmed && !response.result.repositoryReleaseUnconfirmed) {
         throw new Error('Native merge worker exited without a matching launcher completion receipt.');
       }
+      if (release && !response.result.repositoryReleaseUnconfirmed) throw new Error('Native merge worker left an active repository lease.');
       try { this.store.ensureUpToDate(); }
       catch (error) { if (!response.result.repositoryReleaseUnconfirmed) throw error; }
       return response.result;
     } catch (error) {
-      if (bound) await this.lock.stopNativeJobSubtree().catch(() => false);
+      workerClosed = true;
+      const stopped = bound && await this.lock.stopNativeJobSubtree().catch(() => false);
+      await requests;
+      if (release && (!stopped || !await closeRepositoryLock().catch(() => false))) {
+        const reason = 'Repository landing helper release was not confirmed after native merge worker exit.';
+        return { status: 'blocked', message: reason, repositoryReleaseUnconfirmed: {
+          identity: { runId, operationId, generation, round: task.execution!.round },
+          helper: { ...helper, channelPath: helper?.channelPath || repositoryLock.lockPath + '.owner.json',
+            lockPath: repositoryLock.lockPath, lockDomain: repositoryDomain, reason },
+          reason,
+        } };
+      }
       throw error;
     }
   }
@@ -488,7 +612,8 @@ export class MergeCoordinator {
     const targetRef = requireDeliveryTarget(worktree).ref;
     const gitIdentity = resolveGitMergeLockIdentity(repoPath, worktree.commonDir, this.storageDir);
     const repositoryDomain = { kind: 'repository' as const, commonDir: gitIdentity.commonDir };
-    const repositoryLock = new MeshFileLock(meshRepositoryMergeLockPath(this.storageDir, gitIdentity.commonDir), repositoryDomain);
+    const repositoryPath = meshRepositoryMergeLockPath(this.storageDir, gitIdentity.commonDir);
+    const repositoryLock = this.repositoryLockFactory?.(repositoryPath) ?? new MeshFileLock(repositoryPath, repositoryDomain);
     let releaseRepositoryLock: (() => void) | undefined;
     let repositoryReleased = true;
     let repositoryReleaseUnconfirmed: RepositoryReleaseUnconfirmed | undefined;
@@ -1646,6 +1771,24 @@ export class MergeCoordinator {
     }
   }
 
+  private async spawnValidationChild(
+    threadId: string, step: ValidationStep, cwd: string, env: NodeJS.ProcessEnv,
+  ): Promise<{ child: ReturnType<typeof spawn>; start?: () => void | Promise<void>; validationScope?: WindowsJobBinding }> {
+    const nativeJob = this.lock.getNativeJobLease();
+    if (process.platform !== 'win32' || !nativeJob || process.env.MESH_NATIVE_MERGE_WORKER !== '1') {
+      return this.spawnMergeChild(threadId, step.command, step.args, cwd, env, step.needsShell);
+    }
+
+    // The outer Job supervises the merge worker. A nested Job lets the worker
+    // stop and account for just this validation subtree, including a cmd.exe
+    // wrapper's descendants, while it records the validation failure.
+    const directory = path.join(taskArtifactBase(threadId, this.storageDir, this.store.getTask(threadId)?.artifactDir), 'worker_log');
+    const validationScope = reserveWindowsProcessScope(directory, { ...nativeJob.identity, launchId: crypto.randomUUID() });
+    const child = spawnWindowsJob(step.command, step.args, { cwd, env, shell: step.needsShell,
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }, directory, getProcessBirthId(process.pid) || '', undefined, validationScope);
+    return { child, start: () => startWindowsJob(child), validationScope };
+  }
+
   private async validate(cwd: string, repositoryPath: string, threadId: string, sourceCommit: string): Promise<{ ok: boolean; error: string }> {
     const strategy = readValidationStrategy(cwd);
     if (!strategy.ok) {
@@ -1669,12 +1812,14 @@ export class MergeCoordinator {
         .filter((entry) => !!entry)
         .join(path.delimiter);
       const env = { ...process.env, [pathKey]: searchPath };
+      delete env.MESH_NATIVE_MERGE_WORKER;
       const logPath = this.attemptLogs.get(threadId)?.path;
-      const timeoutMinutes = step.timeoutMs / 60_000;
+      const timeoutMs = step.label === 'npm test' ? this.validationTestTimeoutMs ?? step.timeoutMs : step.timeoutMs;
+      const timeoutMinutes = timeoutMs / 60_000;
       if (logPath) fs.appendFileSync(logPath, `\n$ ${step.command} ${step.args.join(' ')}\n${step.label} timeout: ${timeoutMinutes} minutes\n`, 'utf8');
-      const { child, start } = await this.spawnMergeChild(threadId, step.command, step.args, cwd, env, step.needsShell);
+      const { child, start, validationScope } = await this.spawnValidationChild(threadId, step, cwd, env);
       const windows = process.platform === 'win32';
-      let childBirthId = !windows && child.pid ? getProcessBirthId(child.pid) : undefined;
+      let childBirthId = (!windows || validationScope) && child.pid ? getProcessBirthId(child.pid) : undefined;
       let output = '';
       let trackingError: Error | undefined;
       try { this.executions.attachChildPid(child.pid, registration); }
@@ -1688,15 +1833,29 @@ export class MergeCoordinator {
       child.stdout!.on('data', record);
       child.stderr!.on('data', record);
       let timedOut = false;
+      let escalatedStop: Promise<void> | undefined;
+      const escalateValidationStop = () => escalatedStop ??= (async () => {
+        record(Buffer.from('Validation Job exit unconfirmed; stopping the original native merge Job.\n'));
+        if (!await this.lock.stopNativeJobSubtree()) {
+          record(Buffer.from('Native merge Job exit unconfirmed; retaining merge protection.\n'));
+        }
+      })();
       const timer = setTimeout(() => {
         timedOut = true;
+        if (validationScope) {
+          record(Buffer.from(step.label + ' reached its deadline; stopping the validation Job.\n'));
+          void stopWindowsJob(validationScope, 2 * CHILD_ACK_TIMEOUT_MS).then(async stopped => {
+            if (!stopped) await escalateValidationStop();
+          }).catch(error => { trackingError = error as Error; });
+          return;
+        }
         if (windowsJobOf(child)) {
           killProcessTree(child, childBirthId, true);
           return;
         }
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 5_000).unref();
-      }, step.timeoutMs);
+      }, timeoutMs);
       timer.unref?.();
       child.on('close', (code) => { clearTimeout(timer); resolveResult({ code, output }); });
       // Spawn/pipe failure is not proof of exit: stop the tree and let `close`
@@ -1707,6 +1866,17 @@ export class MergeCoordinator {
       });
       const cancelled = () => !this.isMergeStillAllowed(threadId, sourceCommit);
       const nativeJob = this.lock.getNativeJobLease();
+      if (validationScope && !trackingError) {
+        try {
+          if (!child.pid || !childBirthId || !await waitWindowsProcessScopeBound(validationScope, child.pid, childBirthId)) {
+            throw new Error('Native validation Job launcher did not publish its exact binding.');
+          }
+          this.executions.attachChildPid(child.pid, registration, childBirthId, validationScope);
+        } catch (error) {
+          trackingError = error as Error;
+          killProcessTree(child, childBirthId, true);
+        }
+      }
       if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1' && child.pid) {
         const bound = await bindWindowsMergeJob(child, nativeJob);
         if (bound.pid !== child.pid) throw new Error('Native validation launcher PID changed before controller binding.');
@@ -1744,8 +1914,12 @@ export class MergeCoordinator {
         try { await start(); }
         catch (error) { trackingError = error as Error; killProcessTree(child, childBirthId, true); }
       }
-      else if (start) child.stdin!.end();
+      else if (start) child.stdin?.end();
       const result = await resultPromise;
+      if (validationScope && !windowsJobFinished(validationScope)) {
+        await escalateValidationStop();
+        throw new Error('Native validation Job exited without a matching terminal receipt.');
+      }
       if (nativeJob && process.env.MESH_NATIVE_MERGE_WORKER !== '1' && !await finishWindowsMergeJob(child, nativeJob)) trackingError = trackingError || new Error('Native merge host could not persist the validation launcher exit receipt.');
       this.lock.detachChildPid(child.pid);
       const code = trackingError ? -1 : result.code;

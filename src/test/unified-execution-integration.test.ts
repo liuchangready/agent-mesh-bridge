@@ -5,7 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 
-import { MeshFileLock, MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
+import {
+  MeshFileLock, MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity,
+  verifyScopedRepositoryOwnerExitReceipt,
+} from '../bridge/mesh-file-lock';
 import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
 import { ReworkController } from '../bridge/rework-controller';
 import { DEFAULT_EXECUTION_BUDGET_MS, MAX_AUTO_RETRIES, ExecutionController } from '../bridge/execution-controller';
@@ -193,6 +196,16 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       const childDeadline = Date.now() + 15_000;
       while (probeProcessIdentity(child.pid, childBirthId) !== 'exited' && Date.now() < childDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(probeProcessIdentity(child.pid, childBirthId), 'exited');
+      if (process.platform === 'win32') {
+        const readOwner = () => JSON.parse(fs.readFileSync(`${blocker.lockPath}.owner.json`, 'utf8'));
+        const receiptDeadline = Date.now() + 15_000;
+        let proof = verifyScopedRepositoryOwnerExitReceipt(readOwner(), blocker.lockPath, domain);
+        while (!proof.confirmed && Date.now() < receiptDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          proof = verifyScopedRepositoryOwnerExitReceipt(readOwner(), blocker.lockPath, domain);
+        }
+        assert.equal(proof.confirmed, true, proof.reason);
+      }
       const recoveryLock = new MeshFileLock(meshRepositoryMergeLockPath(fixture.dir, commonDir), domain);
       const recovered = await recoveryLock.acquire(undefined, undefined, 5_000, true, false,
         { ...runIdentity, runId: 'run_repo_quarantine_recovery', operationId: 'operation_repo_quarantine_recovery', generation: 2 },

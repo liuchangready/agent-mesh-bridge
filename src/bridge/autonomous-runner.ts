@@ -1420,7 +1420,7 @@ export class AutonomousRunner extends CliAdapter {
           error: `Failed to spawn process (${command}): ${err.message || err}`,
         });
       }
-      if (options.onChildPid) {
+      if (process.platform === 'win32' || options.onChildPid) {
         const birthId = child.pid ? getProcessBirthId(child.pid) : undefined;
         this.childBirthIds.set(child, birthId);
         bindSpawnedChildIdentity(child, birthId);

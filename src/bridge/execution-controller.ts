@@ -1660,7 +1660,10 @@ export class ExecutionController {
         childProcess,
         attachLeases: async (p) => {
           if (mergeRelease) await runMergeLock.attachChildPid(p, undefined, candidateBirthId);
-          await this.executionRegistry.attachChildPid(p, registration, candidateBirthId);
+          const scope = windowsJobOf(childProcess);
+          if (scope?.backend === 'windows-job' && (scope.threadId !== threadId || scope.runId !== runId ||
+              scope.operationId !== operationId || scope.generation !== generation)) throw new Error('Child scope does not match the current run.');
+          await this.executionRegistry.attachChildPid(p, registration, candidateBirthId, scope?.backend === 'windows-job' ? scope : undefined);
         },
       });
 
@@ -3095,8 +3098,9 @@ export class ExecutionController {
         }
         const probe = probeProcessIdentity(childPid, expectedBirth);
         if (probe === 'alive') {
-          killPidTree(childPid);
-          const exited = await confirmProcessTreeExit(childPid, PROCESS_STOP_TIMEOUT_MS, expectedBirth);
+          const exited = process.platform === 'win32'
+            ? await stopVerifiedChildTree(childPid, true, undefined, expectedBirth, PROCESS_STOP_TIMEOUT_MS)
+            : (killPidTree(childPid), await confirmProcessTreeExit(childPid, PROCESS_STOP_TIMEOUT_MS, expectedBirth));
           if (!exited) {
             const updated = await this.transitionTask(threadId, (t) => {
               appendInterruption(t, {

@@ -12,6 +12,8 @@ delete process.env.MESH_REVIEW_BOOTSTRAP;
 delete process.env.MESH_REVIEW_THREAD_ID;
 delete process.env.MESH_REVIEW_BOOTSTRAP_TOKEN;
 delete process.env.MESH_CALLER_AGENT;
+// Tests start independent runtimes even when an older merge worker launches the suite.
+delete process.env.MESH_NATIVE_MERGE_WORKER;
 
 const mockAgentE2eSuites = ['mock-agents-e2e.test.js', 'mock-agents-e2e-control.test.js'];
 
@@ -181,7 +183,7 @@ const files = targetFiles
 if (requestedLayer) {
   console.log(`[Layer: ${requestedLayer}] Running ${files.length} test suite(s)...`);
 } else {
-  console.log(`[Full Suite] Running ${files.length} test suite(s) across all layers; Windows process-ownership suite runs in its own final wave.`);
+  console.log(`[Full Suite] Running ${files.length} test suite(s) across all layers.`);
 }
 
 const defaultConcurrency = 4;
@@ -193,7 +195,13 @@ const concurrency = Number.isSafeInteger(configuredConcurrency) && configuredCon
 async function runBatch(batchFiles) {
   if (!batchFiles.length) return;
   const result = run({ files: batchFiles, concurrency });
-  result.on('test:fail', () => { process.exitCode = 1; });
+  result.on('test:fail', ({ name, details }) => {
+    process.exitCode = 1;
+    const error = details?.error;
+    if (error && error.failureType !== 'subtestsFailed') {
+      console.error('[Test failure] %s', name, error.cause ?? error);
+    }
+  });
   const formatted = result.compose(spec);
   formatted.pipe(process.stdout);
   await new Promise((resolve, reject) => {
@@ -203,8 +211,17 @@ async function runBatch(batchFiles) {
 }
 
 (async () => {
+  // The lock suites already launch concurrent Windows helpers and real Git
+  // operations within each file. Give their process-identity checks separate runs.
+  const lockSuites = process.platform === 'win32'
+    ? new Set(['git-worktree-merge.test.js', 'git-worktree-locks.test.js'])
+    : new Set();
+  for (const file of files) {
+    if (lockSuites.has(basename(file))) await runBatch([file]);
+  }
+  const remainingFiles = files.filter((file) => !lockSuites.has(basename(file)));
   if (requestedLayer) {
-    await runBatch(files);
+    await runBatch(remainingFiles);
     return;
   }
   // Keep the process-ownership suites in a separate wave. Each Windows suite
@@ -214,10 +231,10 @@ async function runBatch(batchFiles) {
     for (const file of mockAgentE2eSuites) ownershipSuites.add(file);
     ownershipSuites.add('unified-execution-integration.test.js');
   }
-  const ownershipFiles = files.filter((file) => ownershipSuites.has(basename(file)));
-  const concurrentFiles = files.filter((file) => !ownershipSuites.has(basename(file)));
+  const ownershipFiles = remainingFiles.filter((file) => ownershipSuites.has(basename(file)));
+  const concurrentFiles = remainingFiles.filter((file) => !ownershipSuites.has(basename(file)));
   await runBatch(concurrentFiles);
-  await runBatch(ownershipFiles);
+  for (const file of ownershipFiles) await runBatch([file]);
 })().catch((error) => {
   console.error('[Full Suite] Test runner failed:', error);
   process.exitCode = 1;

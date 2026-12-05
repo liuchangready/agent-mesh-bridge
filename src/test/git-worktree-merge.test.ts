@@ -957,11 +957,11 @@ test('public deletion of a split-mode historical task takes only the verified re
 
   assert.equal(await repoLock.releaseAndConfirm(release), true);
   const originalReleaseAndConfirm = MeshFileLock.prototype.releaseAndConfirm;
-  let reportedUnconfirmed = false;
+  let unconfirmedReleases = 0;
   MeshFileLock.prototype.releaseAndConfirm = async function(lease, timeoutMs) {
     const confirmed = await originalReleaseAndConfirm.call(this, lease, timeoutMs);
-    if (path.resolve(this.lockPath) === path.resolve(repoLock.lockPath) && !reportedUnconfirmed) {
-      reportedUnconfirmed = true;
+    if (path.resolve(this.lockPath) === path.resolve(repoLock.lockPath)) {
+      unconfirmedReleases++;
       return false;
     }
     return confirmed;
@@ -969,6 +969,7 @@ test('public deletion of a split-mode historical task takes only the verified re
   try {
     const pending = await (control as any).resumeTombstonedCleanup(item.threadId, true);
     assert.equal(pending.status, 'DELETED');
+    assert.equal(unconfirmedReleases, 2, 'both repository release attempts lack confirmation');
     assert.match(pending.message, /release was not confirmed/i);
     const tombstone = fs.readFileSync(path.join(storage, 'deleted_tasks.log'), 'utf8').split(/\r?\n/).filter(Boolean)
       .map((line) => JSON.parse(line)).filter((entry: any) => entry.threadId === item.threadId).slice(-1)[0];
