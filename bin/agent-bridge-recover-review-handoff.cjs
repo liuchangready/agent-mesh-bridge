@@ -1,9 +1,24 @@
 #!/usr/bin/env node
 const { TaskStore } = require('../out/bridge/task-store');
-const { recoverConfirmedBootstrapHandoff, recoverTimedOutReviewHandoff, resumeParkedPausedRework } = require('../out/bridge/review-handoff-recovery');
+const { recoverConfirmedBootstrapHandoff, recoverRebootedReview, recoverTimedOutReviewHandoff, resumeParkedPausedRework } = require('../out/bridge/review-handoff-recovery');
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args[0] === '--recover-rebooted-review') {
+    const [, threadId, scopeId, checkOnly] = args;
+    if (args.length !== 3 && !(args.length === 4 && checkOnly === '--check-only')) {
+      throw new Error('Usage: agent-bridge-recover-review-handoff --recover-rebooted-review <threadId> <reviewerWindowsJobScopeId> [--check-only]');
+    }
+    const store = new TaskStore();
+    try {
+      const task = await recoverRebootedReview(store, threadId, scopeId, checkOnly === '--check-only');
+      process.stdout.write(JSON.stringify({ threadId: task.threadId, status: task.status, round: task.execution.round,
+        phase: task.execution.phase, revision: task.execution.revision, checkOnly: checkOnly === '--check-only' }) + '\n');
+    } finally {
+      store.dispose();
+    }
+    return;
+  }
   if (args[0] === '--recover-bootstrap') {
     if (args.length !== 3) {
       throw new Error('Usage: agent-bridge-recover-review-handoff --recover-bootstrap <threadId> <reviewerWindowsJobScopeId>');

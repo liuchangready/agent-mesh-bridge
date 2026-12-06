@@ -156,6 +156,8 @@ flowchart TD
 
 终止使用一个共用的 10 秒确认窗口。窗口结束仍无法证明子树退出时，保留锁和停止信息，以 `PROCESS_STOP_UNCONFIRMED` 阻止恢复。用户可以处理进程并再次恢复，但不能通过重试清除该保护。进程树管理必须覆盖 Windows Job 或等价机制，以及 POSIX 受控进程组；只证明根 PID 退出不够。
 
+Windows 重启后，普通审阅可能因启动器未写出 Job 退出回执而停在审阅中。用 `node bin/agent-bridge-recover-review-handoff.cjs --recover-rebooted-review <threadId> <reviewerWindowsJobScopeId> --check-only` 核对原运行绑定、原审阅会话和本机启动证据。确认后去掉 `--check-only` 可将旧审阅收尾为失败，随后用 `retry_task` 恢复原轮次和会话。恢复命令只处理已绑定的普通审阅，不写 Job 退出回执。
+
 owner 可能是同时管理多个任务的共享扩展宿主或 MCP 进程。停止只能取消本任务的内部步骤、锁等待和已验证的 child 树，绝不能通过杀 owner 来取消一个任务。合并多个子进程的登记由同一个 owner 顺序更新，旧 child 的退出回调不能清掉新 child。
 
 统一 watchdog 随控制器工作，不新增独立守护进程。如果整个宿主不被调度，检查同样会暂停；恢复后按照主机挂起规则扣除相应时间。这个机制提供有界活动执行，不能宣称在宿主彻底冻结时仍可实时杀进程。

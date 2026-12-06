@@ -91,7 +91,7 @@ schema: mesh-plan/v1
 id: login-refactor
 title: 登录模块重构
 pm:
-  agent: claude_code            # PM Agent；模型取 initiatorModels.claudeCode
+  agent: codex                  # PM Agent；模型取 initiatorModels.codex
 targetBranch: main              # 可选；缺省为导入时源 checkout 当前分支
 defaults:
   agent: codex                  # 节点执行者默认值；模型取 models.codex
@@ -134,7 +134,7 @@ tasks:
 |---|---|---|
 | `schema` | 是 | 固定 `mesh-plan/v1`；未知版本拒绝 |
 | `id` | 是 | `^[a-z0-9][a-z0-9-]{0,63}$` |
-| `pm.agent` | 是 | `codex` / `claude_code` / `antigravity` / `deepseek_harness`，且已安装、可作为 initiator |
+| `pm.agent` | 是 | `codex` 或 `antigravity`，且已安装、可作为 initiator |
 | `targetBranch` | 否 | 本地已存在分支；导入时解析为固定的 `deliveryTarget` |
 | `tasks[].id` | 是 | 计划内唯一，同 `id` 规则 |
 | `tasks[].title` / `prompt` | 是 | 非空；`prompt` ≤ 32KB |
@@ -145,6 +145,8 @@ tasks:
 | `tasks[].acceptance` | 否 | 字符串数组，拼入 brief 的"验收条件"段 |
 | `model` / `reviewerModel` | **禁止** | 计划文件不是"用户点名模型"，出现即拒绝（铁律 18） |
 | 其他未知字段 | 拒绝 | fail-closed，防止拼写错误被静默忽略 |
+
+存量计划可继续读取和执行用户发起的节点控制。配置为其他 Agent 的历史 PM 会阻止新 PM 轮次和 PM MCP 操作，既有轮次仍按退出证据回收。扩展 PM Agent 支持前，需独立验证该 CLI 的原生受限启动、续聊和 MCP 行为。
 
 ### 4.3 导入流程
 
@@ -442,6 +444,14 @@ turnToken: <token>   ← 所有 plan_* 调用必须携带
 - **事件流**：`events.jsonl` 的可读视图，可筛选。
 - **任务树**：新增"计划"分组，节点任务挂在计划下；节点任务详情页显示所属计划与节点。
 - 渲染与消息通信复用 `TaskDetailPanel` 的安全模式（CSP、消息白名单、转义）。
+
+### 10.1 工作区甘特图（待实现）
+
+导入时固定工作区、仓库身份和完整本地交付 ref。派发、替换与看板查询沿用该绑定。工作区不可用或目标 ref 无法核验时，保留计划和历史，暂停新派发。
+
+甘特图与 DAG 共用工作区和交付 ref 筛选条件。每行显示一个计划节点，可切换日或周视图。已派发任务按账本中的创建和终态时间绘制，正在运行的任务延伸到当前时间。尚未派发的节点显示 `未开始`，不推算日程。
+
+点击任务条打开任务详情。任务已淘汰时，展示计划保留的完成回执与时间快照。节点被替换时可以展开各次任务，原地重试仍归入同一 `threadId`。
 
 ---
 

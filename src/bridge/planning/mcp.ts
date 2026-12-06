@@ -1,5 +1,6 @@
 import { timingSafeEqual, randomUUID } from 'crypto';
 import { PlanRecord, PlanNode, PlanAgent } from './types';
+import { assertPlanPmAgent } from '../agent-capabilities';
 import { PlanRevisionConflict, PlanStore } from './store';
 import { checkPlanDispatchAdmission, planSchedulingView, PlanAdmissionFacts } from './admission';
 import { buildPmSnapshot } from './pm-event-pump';
@@ -92,9 +93,10 @@ export function decodePmRequest(name: string, input: unknown): Record<string, an
 /** Authentication is always checked against the current durable turn. */
 export function assertPmTurn(plan: PlanRecord | undefined, token: unknown): asserts plan is PlanRecord {
   const turn = plan?.pm.turn;
-  if (typeof token !== 'string' || !turn?.tokenValid || !Number.isFinite(Date.parse(turn.expiresAt)) || Date.now() >= Date.parse(turn.expiresAt)) throw new Error('Invalid or expired PM turn token');
+  if (!plan || typeof token !== 'string' || !turn?.tokenValid || !Number.isFinite(Date.parse(turn.expiresAt)) || Date.now() >= Date.parse(turn.expiresAt)) throw new Error('Invalid or expired PM turn token');
   const a = Buffer.from(turn.token); const b = Buffer.from(token);
   if (a.length !== b.length || !timingSafeEqual(a, b)) throw new Error('Invalid or expired PM turn token');
+  assertPlanPmAgent(plan.pm.agent);
 }
 
 export function validatePmAmend(plan: PlanRecord, ops: AmendOperation[], historicalIds: ReadonlySet<string> = new Set(plan.retiredNodeIds || []), validateRoute?: PlanNodeRouteValidator): PlanRecord['nodes'] {

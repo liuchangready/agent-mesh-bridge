@@ -6,10 +6,101 @@ import { test } from 'node:test';
 import { CancellationRegistry } from '../bridge/cancellation-registry';
 import { ExecutionController } from '../bridge/execution-controller';
 import { setProcessProbeProvider } from '../bridge/platform';
-import { recoverConfirmedBootstrapHandoff, recoverTimedOutReviewHandoff, resumeParkedPausedRework } from '../bridge/review-handoff-recovery';
+import { recoverConfirmedBootstrapHandoff, recoverRebootedReview, recoverTimedOutReviewHandoff, resumeParkedPausedRework } from '../bridge/review-handoff-recovery';
 import { nativeSessionNamespace, SessionOwnershipStore } from '../bridge/session-ownership';
 import { TaskStore } from '../bridge/task-store';
 import { createThread, setupFixture } from './unified-execution-fixture';
+
+test('recovers a receiptless reviewer only after the matched Windows run predates the boot', async t => {
+  const fixture = await setupFixture({ useFastLock: true });
+  const { store, controller } = fixture;
+  t.after(async () => {
+    setProcessProbeProvider(undefined);
+    await fixture.cleanup();
+  });
+
+  const task = createThread('thread_rebooted_review', 'review');
+  task.status = 'reviewing';
+  task.rounds[0].status = 'completed';
+  task.artifactDir = path.join(fixture.dir, 'artifacts');
+  const workerLog = path.join(task.artifactDir, 'worker_log');
+  fs.mkdirSync(workerLog, { recursive: true });
+  const scopeId = '113a56e4-0000-4000-b000-b44e39a0c000';
+  const control = task.execution!;
+  const owner = { pid: 12344, birthId: '134409278776437945' };
+  const child = { pid: 12345, birthId: '134409278776437947' };
+  const descendant = { pid: 12346, birthId: '134409278776437948' };
+  const scope = {
+    backend: 'windows-job' as const, id: scopeId, scopeId,
+    prefix: path.join(fs.realpathSync(workerLog), 'bridge-job-' + scopeId),
+    threadId: task.threadId, runId: 'abandoned-review-run', operationId: control.operationId,
+    generation: control.generation, launchId: 'abandoned-review-launch',
+  };
+  const run = control.run = {
+    id: scope.runId, threadId: task.threadId, operationId: control.operationId, generation: control.generation,
+    role: 'reviewer', state: 'active', step: 'executing', startedAt: task.createdAt,
+    owner, child, processScopes: [scope], subtrees: [{ root: child, windowsJob: scope, descendants: [descendant] }],
+  };
+  fs.writeFileSync(scope.prefix + '.bound', JSON.stringify({ ...scope, ...child }));
+  fs.writeFileSync(scope.prefix + '.gate', 'allow');
+  fs.writeFileSync(scope.prefix + '.stop', '');
+  fixture.addRunnableThread(task);
+  const original = store.reloadTask(task.threadId)!;
+
+  const boot = { bootRecordId: 94013, bootFileTime: '134409297895000000', earliestFileTime: '134409297895000000' };
+  const recover = (checkOnly = false) => recoverRebootedReview(store, task.threadId, scopeId, checkOnly, async () => boot);
+
+  setProcessProbeProvider(pid => pid === child.pid ? 'alive' : 'exited');
+  assert.deepEqual(controller.inspectRunProcesses(run), { ownerStatus: 'exited', childStatus: 'alive', subtreeStatus: 'alive' });
+  await assert.rejects(recover(), /identities have not all been confirmed exited/);
+  setProcessProbeProvider(pid => pid === descendant.pid ? 'unknown' : 'exited');
+  assert.deepEqual(controller.inspectRunProcesses(run), { ownerStatus: 'exited', childStatus: 'unknown', subtreeStatus: 'unknown' });
+  await assert.rejects(recover(), /identities have not all been confirmed exited/);
+
+  setProcessProbeProvider(() => 'exited');
+  await assert.rejects(recoverRebootedReview(store, task.threadId, scopeId, false, async () => ({
+    ...boot, earliestFileTime: descendant.birthId,
+  })), /does not postdate every recorded reviewer process/);
+  const cancellations = new CancellationRegistry(fixture.dir);
+  await assert.rejects(recoverRebootedReview(store, task.threadId, scopeId, false, async () => {
+    cancellations.request(task.threadId, 'pause', 'Pause raced reboot recovery');
+    return boot;
+  }), /pending cancellation/);
+  cancellations.clear(task.threadId);
+
+  const originalBound = fs.readFileSync(scope.prefix + '.bound', 'utf8');
+  fs.writeFileSync(scope.prefix + '.bound', JSON.stringify({ ...scope, ...child, launchId: 'different-launch' }));
+  await assert.rejects(recover(), /one matching standalone reviewer Job/);
+  fs.writeFileSync(scope.prefix + '.bound', originalBound);
+  assert.deepEqual(await recover(true), original);
+  assert.deepEqual(store.reloadTask(task.threadId), original);
+
+  const recovered = await recover();
+  assert.equal(recovered.status, 'failed');
+  assert.equal(recovered.failure?.stage, 'review');
+  assert.equal(recovered.failure?.round, 1);
+  assert.equal(recovered.execution?.run, undefined);
+  assert.equal(recovered.execution?.lastOutcome?.code, 'REVIEW_OWNER_EXITED');
+  assert.match(recovered.interruptions?.at(-1)?.reason || '', /Windows startup event 94013/);
+  assert.equal(recovered.reviewerSessionId, original.reviewerSessionId);
+  assert.deepEqual(recovered.rounds, original.rounds);
+  assert.equal(fs.existsSync(scope.prefix + '.done'), false);
+  assert.equal(fs.readFileSync(scope.prefix + '.bound', 'utf8'), originalBound);
+  assert.equal(fixture.runner.executions.length, 0);
+
+  const retryController = new ExecutionController(store, fixture.runner as any, fixture.callbackManager,
+    undefined, undefined, { ownsRuns: false });
+  try {
+    const queued = await retryController.retryOperation(task.threadId);
+    assert.equal(queued.status, 'queued');
+    assert.equal(queued.execution?.phase, 'review');
+    assert.equal(queued.execution?.round, 1);
+    assert.equal(queued.reviewerSessionId, original.reviewerSessionId);
+    assert.deepEqual(queued.rounds, original.rounds);
+  } finally {
+    retryController.dispose();
+  }
+});
 
 test('retries a confirmed bootstrap by queuing the original developer round after proving reviewer exit', async t => {
   const fixture = await setupFixture({ useFastLock: true });

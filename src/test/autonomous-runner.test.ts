@@ -20,6 +20,23 @@ import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { windowsJobProcessScope } from '../bridge/process-scope';
 
+test('Plan PM auxiliary execution rejects uncertified agents before opening a log or spawning a command', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-pm-agent-'));
+  const runner = new AutonomousRunner(new AgentDetector());
+  try {
+    for (const agent of ['claude_code', 'deepseek_harness'] as const) {
+      const logPath = path.join(dir, agent + '.log');
+      await assert.rejects(runner.executeAuxiliary({
+        ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: agent, agent,
+        prompt: '', cwd: dir, logPath, receiverSessionId: '', isRework: false,
+        onChildPid: () => assert.fail('Unsupported PM spawned a child'),
+        customCommand: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+      }), /PLAN_PM_AGENT_UNSUPPORTED/);
+      assert.equal(fs.existsSync(logPath), false);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('plan auxiliary scrubs inherited and overridden task and reviewer identities', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-env-'));
   const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));

@@ -3,10 +3,13 @@ import * as path from 'node:path';
 import { CancellationRegistry } from './cancellation-registry';
 import { requireV2ExecutionEligibility } from './execution-gate';
 import { probeProcessIdentityAsync } from './platform';
+import { windowsScopeLauncherMatchesSubtree } from './process-binding';
+import { applyReviewFailure } from './review-wake';
 import { WORKER_LOG_DIRNAME } from './round-log';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
 import type { TaskStore } from './task-store';
 import { appendInterruption, clearTaskFailure, isReviewerBootstrapPending, isUserInterruption, planRetryRetargetIsCurrent, type DelegationThread, type ExecutionControl } from './types';
+import { readWindowsBootEvidence } from './windows-boot-evidence';
 import { inspectWindowsProcessScopeEvidence } from './windows-job';
 
 function timedOutReviewHandoff(task: DelegationThread | undefined, round: number) {
@@ -67,6 +70,107 @@ function verifyReviewExit(task: DelegationThread, execution: ExecutionControl, s
 }
 
 const validScopeId = (id: string): boolean => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+
+function rebootedReview(task: DelegationThread | undefined, scopeId: string) {
+  requireV2ExecutionEligibility(task, 'recover a reviewer after a Windows reboot');
+  const { execution } = task;
+  const { run } = execution;
+  if (task.status !== 'reviewing' || task.reviewFlow !== 'dedicated' || isReviewerBootstrapPending(task) ||
+      task.reviewBlocked || task.reviewWake || task.failure || (task.decision && !task.decision.answer) ||
+      isUserInterruption(task.interruption) || execution.phase !== 'review' || execution.purpose ||
+      execution.next || execution.queue || execution.round !== task.currentRound ||
+      run?.role !== 'reviewer' || run.state !== 'active' || run.step !== 'executing' || run.purpose ||
+      run.mergeLockHelper || run.repositoryLockHelper || run.settlementPending ||
+      run.threadId !== task.threadId || run.operationId !== execution.operationId || run.generation !== execution.generation ||
+      !task.rounds.some(round => round.round === execution.round && round.status === 'completed') ||
+      task.rounds.some(round => round.status === 'running')) {
+    throw new Error('The task has no abandoned, standalone reviewer run eligible for reboot recovery.');
+  }
+
+  const scope = run.processScopes?.[0];
+  const tree = run.subtrees?.[0];
+  const prefix = path.join(reviewerScopeDirectory(task), 'bridge-job-' + scopeId);
+  if (run.processScopes?.length !== 1 || run.subtrees?.length !== 1 || !scope || !tree ||
+      scope.id !== scopeId || scope.scopeId !== scopeId || scope.prefix !== prefix ||
+      scope.sharedJobName || scope.purpose || tree.windowsJob?.sharedJobName ||
+      !run.child || run.child.pid !== tree.root.pid || run.child.birthId !== tree.root.birthId ||
+      fs.existsSync(prefix + '.done') || !windowsScopeLauncherMatchesSubtree(run, tree)) {
+    throw new Error('The task lacks one matching standalone reviewer Job with a missing exit receipt.');
+  }
+  const bound = readReceipt(prefix + '.bound');
+  if (bound.pid !== run.child.pid || bound.birthId !== run.child.birthId ||
+      inspectWindowsProcessScopeEvidence(scope).state !== 'active') {
+    throw new Error('The original reviewer launch was not durably bound and allowed to start.');
+  }
+
+  const identities = [run.owner, run.child, ...tree.descendants].map(({ pid, birthId }) => {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !birthId || !/^\d{17,19}$/.test(birthId)) {
+      throw new Error('The reviewer run has missing or invalid Windows process creation times.');
+    }
+    return { pid, birthId };
+  });
+  return { task, execution, run, bound, identities };
+}
+
+/** Retire an old reviewer using independently observed reboot evidence, without producing a Job receipt. */
+export async function recoverRebootedReview(
+  store: TaskStore, threadId: string, scopeId: string, checkOnly = false, readBoot = readWindowsBootEvidence,
+): Promise<DelegationThread> {
+  if (!/^[A-Za-z0-9_-]+$/.test(threadId) || !validScopeId(scopeId)) {
+    throw new Error('A valid task ID and reviewer Windows Job scope ID are required.');
+  }
+  const storageDir = path.dirname(store.getStoragePath());
+  const cancellations = new CancellationRegistry(storageDir);
+  const ownership = new SessionOwnershipStore(storageDir);
+  const readRun = (task: DelegationThread | undefined) => {
+    const current = rebootedReview(task, scopeId);
+    const { reviewerSessionId, callerSessionId, nativeSessionAssignments, initiatorAgent } = current.task;
+    const assignment = nativeSessionAssignments?.reviewer;
+    if (current.task.reviewerSessionCaptured !== true || !reviewerSessionId || reviewerSessionId !== callerSessionId ||
+        !assignment || assignment.namespace !== nativeSessionNamespace(initiatorAgent)) {
+      throw new Error('The reviewer has no matching pinned native-session assignment.');
+    }
+    const binding = ownership.verify({
+      agent: initiatorAgent, namespace: assignment.namespace, sessionId: reviewerSessionId,
+      threadId, role: 'reviewer', sessionEpoch: assignment.sessionEpoch,
+    });
+    if (!binding.ok) throw new Error(binding.reason);
+    if (cancellations.peek(threadId)) throw new Error('There is a pending cancellation for this reviewer run.');
+    return { ...current, session: binding.record };
+  };
+  const original = readRun(store.reloadTask(threadId));
+  const boot = await readBoot();
+  if (original.identities.some(identity => BigInt(identity.birthId) >= BigInt(boot.earliestFileTime))) {
+    throw new Error('Windows boot evidence does not postdate every recorded reviewer process.');
+  }
+  const probes = await Promise.all(original.identities.map(({ pid, birthId }) => probeProcessIdentityAsync(pid, birthId)));
+  if (probes.some(state => state !== 'exited')) {
+    throw new Error('The original reviewer process identities have not all been confirmed exited.');
+  }
+
+  const revalidate = (task: DelegationThread | undefined) => {
+    const fresh = readRun(task);
+    if (fresh.execution.revision !== original.execution.revision || JSON.stringify(fresh.run) !== JSON.stringify(original.run) ||
+        JSON.stringify(fresh.bound) !== JSON.stringify(original.bound) ||
+        JSON.stringify(fresh.session) !== JSON.stringify(original.session)) {
+      throw new Error('The reviewer run, binding or session changed during reboot recovery.');
+    }
+    return fresh;
+  };
+  if (checkOnly) return revalidate(store.reloadTask(threadId)).task;
+
+  const reason = 'The reviewer host exited without a verdict. Windows startup event ' + boot.bootRecordId +
+    ' (FILETIME ' + boot.bootFileTime + ', earliest ' + boot.earliestFileTime + ') postdates the recorded processes for run ' +
+    original.run.id + ', Job ' + scopeId + '. Re-review is available.';
+  return store.transitionExecution(threadId, original.execution.revision, fresh => {
+    const { execution } = revalidate(fresh);
+    const at = new Date().toISOString();
+    execution.run = undefined;
+    execution.lastOutcome = { code: 'REVIEW_OWNER_EXITED', reason, at };
+    appendInterruption(fresh, { kind: 'error', reason, at, by: 'execution_controller' });
+    applyReviewFailure(fresh, { kind: 'owner_exited', reason, round: execution.round, by: 'execution_controller' });
+  });
+}
 
 export function isConfirmedBootstrapHandoffFailure(task: DelegationThread): boolean {
   return task.status === 'failed' && task.reviewFlow === 'dedicated' && task.execution?.version === 2 &&

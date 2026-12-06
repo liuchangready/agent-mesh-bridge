@@ -25,6 +25,9 @@ test('PM credentials bind to the durable plan turn and ACK consumes them', async
     const plan: PlanRecord = { schema: 'mesh-plan/v1', planId: id, revision: 0, title: 'test', workspaceId: 'w', deliveryTarget: 'refs/heads/main', source: { path: 'source', sha256: 'hash', importedAt: 'now', id: 'x' }, status: 'running', policy: { maxActiveTasks: 1, maxRetriesPerNode: 0, countWaitingAsActive: true }, pm: { agent: 'codex', sessionCaptured: false, consecutiveFailures: 0, turn: { id: 'turn', n: 1, kind: 'event', token: 'secret-token', tokenValid: true, startedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString(), eventThrough: 1 } }, nodes: [], eventCursor: 0, nextEventSeq: 1, createdAt: 'now', updatedAt: 'now' };
     const store = new PlanStore(root); await store.create(plan);
     assertPmTurn(store.get(id), 'secret-token');
+    for (const agent of ['claude_code', 'deepseek_harness'] as const) {
+      assert.throws(() => assertPmTurn({ ...plan, pm: { ...plan.pm, agent } }, 'secret-token'), /PLAN_PM_AGENT_UNSUPPORTED/);
+    }
     assert.throws(() => assertPmTurn(store.get(id), 'old-token'), /Invalid or expired/);
     assert.throws(() => assertPmTurn(store.get('plan_20261203_120000_abcdef02'), 'secret-token'), /Invalid or expired/);
     assert.equal(JSON.stringify(pmSnapshot(store.get(id)!)).includes('secret-token'), false);

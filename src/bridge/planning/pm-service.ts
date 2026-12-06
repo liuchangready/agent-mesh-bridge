@@ -1,6 +1,7 @@
 ﻿import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID, randomBytes, timingSafeEqual } from 'crypto';
+import { assertPlanPmAgent, isPlanPmAgent } from '../agent-capabilities';
 import { AuxiliaryRunOptions, AuxiliaryRunResult } from '../autonomous-runner';
 import { isValidSessionId } from '../types';
 import { accumulateTokenUsage } from '../token-usage-collector';
@@ -60,7 +61,11 @@ export class PlanPmService {
   }
   /** For the future MCP layer: validation and mutation must share the plan lock. */
   async withCurrentTurn(id: string, token: string, action: (p: PlanRecord, turn: PlanPmTurn) => void): Promise<void> {
-    await this.change(id, p => { if (!this.matches(p.pm.turn, token)) throw new Error('Invalid or expired PM turn token'); action(p, p.pm.turn!); });
+    await this.change(id, p => {
+      if (!this.matches(p.pm.turn, token)) throw new Error('Invalid or expired PM turn token');
+      assertPlanPmAgent(p.pm.agent);
+      action(p, p.pm.turn!);
+    });
   }
   async ack(id: string, token: string, summary: string): Promise<void> {
     await this.withCurrentTurn(id, token, (_p, turn) => { if (turn.kind !== 'event') throw new Error('Only event turns acknowledge events'); turn.ack = summary; turn.tokenValid = false; });
@@ -107,7 +112,11 @@ export class PlanPmService {
     if (this.resetting.has(id)) throw new Error('PM session reset is active');
     const messageId = randomUUID();
     const birthId = getProcessBirthId(process.pid); if (!birthId) throw new Error('PM chat host identity unavailable');
-    await this.change(id, plan => { if (plan.status !== 'running') throw new Error('Plan is not running'); (plan.pmMessages ??= []).push({ id: messageId, text: text.trim(), at: new Date(this.now()).toISOString(), state: 'queued', owner: { pid: process.pid, birthId } }); });
+    await this.change(id, plan => {
+      if (plan.status !== 'running') throw new Error('Plan is not running');
+      assertPlanPmAgent(plan.pm.agent);
+      (plan.pmMessages ??= []).push({ id: messageId, text: text.trim(), at: new Date(this.now()).toISOString(), state: 'queued', owner: { pid: process.pid, birthId } });
+    });
     const enqueue = async () => {
       if (this.resetting.has(id)) throw new Error('PM session reset is active');
       const plan = this.deps.store.get(id); if (!plan) throw new Error('Plan not found');
@@ -155,22 +164,25 @@ export class PlanPmService {
       if (this.active.has(plan.planId)) continue;
       if (plan.pm.turn && !await this.recover(plan.planId)) continue;
       const current = this.deps.store.get(plan.planId);
-      if (!current || current.status !== 'running' || !current.pm.retryAt || Date.parse(current.pm.retryAt) > this.now()) continue;
+      if (!current || current.status !== 'running' || !isPlanPmAgent(current.pm.agent) ||
+          !current.pm.retryAt || Date.parse(current.pm.retryAt) > this.now()) continue;
       await this.wake(current.planId, await buildWake(current));
     }
   }
   nextRetryAt(): number | undefined {
-    const deadlines = this.deps.store.list().filter(p => p.status === 'running' && !p.pm.turn && p.pm.retryAt)
+    const deadlines = this.deps.store.list().filter(p => p.status === 'running' && isPlanPmAgent(p.pm.agent) && !p.pm.turn && p.pm.retryAt)
       .map(p => Date.parse(p.pm.retryAt!)).filter(Number.isFinite);
     return deadlines.length ? Math.min(...deadlines) : undefined;
   }
   /** Host lock owners retain their lock until all already queued work settles. */
   async drain(id: string): Promise<void> { await this.active.get(id); }
-  wake(id: string, wake: PlanPmWake): Promise<void> {
-    if (this.resetting.has(id)) return Promise.reject(new Error('PM session reset is active'));
+  async wake(id: string, wake: PlanPmWake): Promise<void> {
+    if (this.resetting.has(id)) throw new Error('PM session reset is active');
     const current = this.deps.store.get(id);
+    if (current) assertPlanPmAgent(current.pm.agent);
     if (!this.active.has(id) && current?.pm.retryAt && Date.parse(current.pm.retryAt) > this.now()) {
-      return wake.kind === 'chat' ? Promise.reject(new Error('PM retry backoff active')) : Promise.resolve();
+      if (wake.kind === 'chat') throw new Error('PM retry backoff active');
+      return;
     }
     let queue = this.queues.get(id);
     if (!queue) { queue = { chats: [] }; this.queues.set(id, queue); }
@@ -222,6 +234,7 @@ export class PlanPmService {
     let turn!: PlanPmTurn;
     const plan = await this.change(id, p => {
       if (p.status !== 'running') throw new Error('Plan is not running');
+      assertPlanPmAgent(p.pm.agent);
       if (p.pm.turn) throw new Error('Previous PM turn has not been settled');
       if (p.pm.retryAt && Date.parse(p.pm.retryAt) > now) throw new Error('PM retry backoff active');
       const eventThrough = wake.kind === 'chat' ? Math.max(wake.eventThrough, p.eventCursor) : wake.eventThrough;

@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomBytes } from 'crypto';
+import { isPlanPmAgent } from '../agent-capabilities';
 import { PlanAgent, PlanNode, PlanRecord, derivePlanState } from './types';
 import { parsePlanYaml, PlanImportError } from './yaml';
 
@@ -68,6 +69,7 @@ export function importPlan(filePath: string, options: PlanImportOptions): PlanRe
   const sourceId = str(raw.id, 'id'); if (!idPattern.test(sourceId)) bad('id', 'Invalid id');
   const title = str(raw.title, 'title');
   const pm = object(raw.pm, 'pm', ['agent']); const pmAgent = agent(pm.agent, 'pm.agent', options);
+  if (!isPlanPmAgent(pmAgent)) bad('pm.agent', 'Plan PM supports only codex and antigravity');
   const defaults = raw.defaults === undefined ? {} : object(raw.defaults, 'defaults', ['agent','reviewer','templateId']);
   const defaultAgent = agent(defaults.agent ?? options.defaultAgent, 'defaults.agent', options);
   const defaultReviewer = agent(defaults.reviewer ?? pmAgent, 'defaults.reviewer', options);

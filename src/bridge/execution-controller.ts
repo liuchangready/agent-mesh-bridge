@@ -296,6 +296,11 @@ export class ExecutionController {
           scope.operationId !== run.operationId || scope.generation !== run.generation) return 'unknown' as const;
       const inspection = inspectWindowsProcessScopeEvidence(scope);
       if (!windowsScopeEvidenceMatchesRun(run, scope)) return 'unknown' as const;
+      // A stale allow gate authorizes a launch; after an abandoned reviewer it
+      // cannot prove liveness or justify dropping the subtree protection.
+      if (run.role === 'reviewer' && !run.purpose && !run.mergeLockHelper && ownerStatus === 'exited' &&
+          inspection.state === 'active' && inspection.launcher &&
+          probeProcessIdentity(inspection.launcher.pid, inspection.launcher.birthId) !== 'alive') return 'unknown' as const;
       return inspection.state;
     });
     const childScopeIndex = childScope ? (run.processScopes || []).findIndex(scope => scope.scopeId === childScope.scopeId) : -1;
@@ -332,7 +337,7 @@ export class ExecutionController {
           sawUnknown = true;
           continue;
         }
-        const scopeState = scope?.backend === 'windows-job' ? windowsJobProcessScope.inspect(scope as ProcessScopeRef) : undefined;
+        const scopeState = scope ? scopeStates[(run.processScopes || []).indexOf(scope)] : undefined;
         if (scopeState === 'active') sawAlive = true;
         else if (scopeState && scopeState !== 'exited') sawUnknown = true;
         else if (subtree.windowsJob && !scope && !windowsJobFinished(subtree.windowsJob)) sawUnknown = true;

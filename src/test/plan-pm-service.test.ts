@@ -18,6 +18,45 @@ function record(): PlanRecord {
 }
 const success = (o: AuxiliaryRunOptions) => ({ ownerKind: 'plan_pm', ownerId: id, executionId: o.executionId, logPath: o.logPath, result: { assessment: { success: true } } } as AuxiliaryRunResult);
 
+test('historical PM agents stay readable and cannot start, chat, retry or issue a PM acknowledgement', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-agent-allowlist-'));
+  try {
+    const store = new PlanStore(dir);
+    const plan = record();
+    plan.pm.agent = 'claude_code';
+    plan.events = [{ seq: 1, type: 'node_failed', at: 'now' }];
+    plan.nextEventSeq = 2;
+    await store.create(plan);
+    const service = new PlanPmService({
+      store, planDirectory: () => dir, confirmExit: async () => true,
+      executeAuxiliary: async () => { throw new Error('Unsupported PM must not launch'); },
+    });
+    const event = { kind: 'event' as const, prompt: '', eventThrough: 1 };
+    await assert.rejects(service.wake(id, event), /PLAN_PM_AGENT_UNSUPPORTED/);
+    await assert.rejects(service.chat(id, 'hello'), /PLAN_PM_AGENT_UNSUPPORTED/);
+    const pump = new PlanPmEventPump(store, service);
+    await pump.run(id);
+    pump.dispose();
+    const idle = store.get(id)!;
+    assert.equal(idle.pm.nextTurn, undefined);
+    assert.equal(idle.pmMessages, undefined);
+    await store.update(id, idle.revision, current => { current.pm.retryAt = new Date(0).toISOString(); });
+    assert.equal(service.nextRetryAt(), undefined);
+    await service.runDueRetries(() => { throw new Error('Unsupported PM must not build a retry'); });
+    const prior = store.get(id)!;
+    await store.update(id, prior.revision, current => {
+      current.pm.agent = 'deepseek_harness';
+      current.pm.turn = { id: 'old-turn', n: 1, kind: 'event', token: 'old-token', tokenValid: true, startedAt: 'now', expiresAt: '2099-01-01T00:00:00Z', eventThrough: 1 };
+    });
+    await assert.rejects(service.ack(id, 'old-token', 'late'), /PLAN_PM_AGENT_UNSUPPORTED/);
+    assert.equal(await service.recover(id), true);
+    const recovered = new PlanStore(dir).get(id)!;
+    assert.equal(recovered.pm.agent, 'deepseek_harness');
+    assert.equal(recovered.pm.turn, undefined);
+    assert.equal(recovered.eventCursor, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('late PM recovery cannot change a cancelled plan or reuse its token', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-cancelled-'));
   try {

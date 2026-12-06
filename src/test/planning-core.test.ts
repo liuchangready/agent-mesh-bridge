@@ -11,10 +11,17 @@ test('isolated plan import, validation, snapshot, revision and reload', async ()
   try {
     const input = path.join(dir, '.mesh', 'plans', 'sample.plan.yaml'); fs.mkdirSync(path.dirname(input), { recursive: true });
     const options: PlanImportOptions = { workspaceRoot: dir, workspaceId: 'workspace', resolveTarget: () => 'refs/heads/master', validateAgent: () => true, validateTemplate: id => id === 'programming', validateRouting: () => true, defaultAgent: 'codex', maxActiveTasks: 3, maxRetriesPerNode: 2, countWaitingAsActive: true };
-    const yaml = 'schema: mesh-plan/v1\nid: sample\ntitle: 示例\npm:\n  agent: claude_code\ntasks:\n  - id: first\n    title: First\n    prompt: |\n      Hello # literal\n      世界\n  - id: second\n    title: Second\n    dependsOn: [first]\n    prompt: "test # string"\n';
+    const yaml = 'schema: mesh-plan/v1\nid: sample\ntitle: 示例\npm:\n  agent: antigravity\ntasks:\n  - id: first\n    title: First\n    agent: deepseek_harness\n    reviewer: claude_code\n    prompt: |\n      Hello # literal\n      世界\n  - id: second\n    title: Second\n    dependsOn: [first]\n    prompt: "test # string"\n';
     fs.writeFileSync(input, yaml); const plan = importPlan(input, options);
+    assert.equal(plan.pm.agent, 'antigravity');
+    assert.equal(plan.nodes[0].agent, 'deepseek_harness');
+    assert.equal(plan.nodes[0].reviewer, 'claude_code');
+    fs.writeFileSync(input, yaml.replace('agent: antigravity', 'agent: codex'));
+    assert.equal(importPlan(input, options).pm.agent, 'codex');
     assert.equal(plan.nodes[0].prompt, 'Hello # literal\n世界\n'); assert.deepEqual(plan.nodes.map(n => n.state), ['ready', 'pending']);
     for (const [invalid, expected] of [
+      [yaml.replace('agent: antigravity', 'agent: claude_code'), 'Plan PM supports only codex and antigravity'],
+      [yaml.replace('agent: antigravity', 'agent: deepseek_harness'), 'Plan PM supports only codex and antigravity'],
       [yaml.replace('dependsOn: [first]', 'dependsOn: [missing]'), 'Unknown dependency'],
       [yaml.replace('dependsOn: [first]', 'dependsOn: [second]'), 'Dependency cycle'],
       [yaml.replace('title: 示例', 'title: 示例\nunknown: yes'), 'Unknown field'],
@@ -74,7 +81,7 @@ test('import accepts block sequence forms and reports invalid compact mapping in
   try {
     const input = path.join(dir, '.mesh', 'plans', 'sample.plan.yaml'); fs.mkdirSync(path.dirname(input), { recursive: true });
     const options: PlanImportOptions = { workspaceRoot: dir, workspaceId: 'workspace', resolveTarget: () => 'refs/heads/master', validateAgent: () => true, validateTemplate: () => true, validateRouting: () => true, defaultAgent: 'codex', maxActiveTasks: 3, maxRetriesPerNode: 2, countWaitingAsActive: true };
-    const header = 'schema: mesh-plan/v1\nid: sample\ntitle: Test\npm:\n  agent: claude_code\n';
+    const header = 'schema: mesh-plan/v1\nid: sample\ntitle: Test\npm:\n  agent: antigravity\n';
     const bodies = [
       'tasks:\n- id: first\n  title: First\n  prompt: Work\n',
       'tasks:\n  -   id: first\n      title: First\n      prompt: Work\n',
@@ -93,7 +100,7 @@ test('physical plan root locks serialize aliases across processes without blocki
   try {
     const root = path.join(dir, 'real'); const alias = path.join(dir, 'alias'); fs.mkdirSync(root); fs.symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
     const input = path.join(dir, '.mesh', 'plans', 'sample.plan.yaml'); fs.mkdirSync(path.dirname(input), { recursive: true });
-    fs.writeFileSync(input, 'schema: mesh-plan/v1\nid: sample\ntitle: Test\npm:\n  agent: claude_code\ntasks:\n- id: first\n  title: First\n  prompt: Work\n');
+    fs.writeFileSync(input, 'schema: mesh-plan/v1\nid: sample\ntitle: Test\npm:\n  agent: antigravity\ntasks:\n- id: first\n  title: First\n  prompt: Work\n');
     const plan = importPlan(input, { workspaceRoot: dir, workspaceId: 'workspace', resolveTarget: () => 'refs/heads/master', validateAgent: () => true, validateTemplate: () => true, validateRouting: () => true, defaultAgent: 'codex', maxActiveTasks: 3, maxRetriesPerNode: 2, countWaitingAsActive: true });
     const store = new PlanStore(root); await store.create(plan);
     const other = { ...plan, planId: 'plan_20261203_131337_abcdef01' }; await store.create(other);
@@ -127,7 +134,7 @@ test('import rejects escaped directories, file links and oversized input', (t) =
     fs.unlinkSync(plans); fs.mkdirSync(plans);
     assert.throws(() => importPlan(input, options), (error: unknown) => error instanceof PlanImportError && error.code === 'SOURCE_NOT_FOUND' && error.field === 'source');
     const linkRoot = path.join(dir, 'workspace-link'); fs.symlinkSync(workspace, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
-    const valid = 'schema: mesh-plan/v1\nid: sample\ntitle: Test\npm:\n  agent: claude_code\ntasks:\n  - id: first\n    title: Test\n    prompt: Test\n';
+    const valid = 'schema: mesh-plan/v1\nid: sample\ntitle: Test\npm:\n  agent: antigravity\ntasks:\n  - id: first\n    title: Test\n    prompt: Test\n';
     fs.writeFileSync(input, valid);
     const linked = importPlan(path.join(linkRoot, '.mesh', 'plans', 'sample.plan.yaml'), { ...options, workspaceRoot: linkRoot });
     assert.equal(linked.source.path, fs.realpathSync(input)); fs.unlinkSync(input);
@@ -149,7 +156,7 @@ test('plan import separates default concurrency from its upper bound while prese
   try {
     const input = path.join(dir, '.mesh', 'plans', 'watermark.plan.yaml');
     fs.mkdirSync(path.dirname(input), { recursive: true });
-    const yaml = 'schema: mesh-plan/v1\nid: watermark\ntitle: Watermark\npm:\n  agent: claude_code\ntasks:\n  - id: first\n    title: First\n    prompt: Work\n';
+    const yaml = 'schema: mesh-plan/v1\nid: watermark\ntitle: Watermark\npm:\n  agent: antigravity\ntasks:\n  - id: first\n    title: First\n    prompt: Work\n';
     const options: PlanImportOptions = { workspaceRoot: dir, workspaceId: 'workspace', resolveTarget: () => 'refs/heads/master', validateAgent: () => true, validateTemplate: () => true, validateRouting: () => true, defaultAgent: 'codex', maxActiveTasks: 6, defaultMaxActiveTasks: 2, maxRetriesPerNode: 2, countWaitingAsActive: true };
     fs.writeFileSync(input, yaml);
     assert.equal(importPlan(input, options).policy.maxActiveTasks, 2);
