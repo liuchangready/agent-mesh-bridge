@@ -468,7 +468,7 @@ export function activate(context: vscode.ExtensionContext) {
   if (runtimeAdmission.ready) {
     const planRoot = path.join(storageDir, 'plans');
     const planStore = new PlanStore(planRoot);
-    const planPm = new PlanPmService({ store: planStore, planDirectory: id => path.join(planRoot, id), executeAuxiliary: options => runner.executeAuxiliary(options) });
+    const planPm = new PlanPmService({ store: planStore, planDirectory: id => path.join(planRoot, id), executeAuxiliary: options => runner.executePlanPm(options) });
     hostPlanPm = planPm;
     let planScheduler: PlanScheduler;
     // No CLI has yet proved that every standalone MCP connection, including a

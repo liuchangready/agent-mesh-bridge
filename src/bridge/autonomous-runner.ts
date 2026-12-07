@@ -1,7 +1,7 @@
 import { assertDedicatedTask } from './types';
 import { CliAdapter } from './cli-adapter';
 import * as child_process from 'child_process';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -23,6 +23,10 @@ import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
 import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
 import { PosixPmScope, posixNotStarted, spawnPosixPm } from './planning/posix-pm-scope';
 import { claimPmLauncher } from './planning/pm-launch-fence';
+import { collectPmLinuxBoundary, validatePmLinuxBoundary } from './planning/pm-linux-boundary';
+import { verifyPmHostDeclaration } from './planning/pm-host-signature';
+import { readMcpBuild } from './standalone-mcp-status';
+import { codexPmArgumentPrefix, codexPmArgumentTail, inspectCodexPmCandidate, measureCodexPmInstallation } from './planning/codex-pm-preflight';
 import { bindSpawnedChildIdentity, getProcessBirthId, killProcessTree } from './platform';
 import { normalizeModelId, resolveConfiguredModel } from './model-catalog';
 import { accumulateTokenUsage, collectTokenUsage } from './token-usage-collector';
@@ -293,6 +297,15 @@ export interface RunCommand {
   stdinPayload?: string;
 }
 
+/** Shared by execution and the read-only isolated launch inspector. */
+export function isolatedPlanPmEnvironment(commandEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { CI: '1', NON_INTERACTIVE: 'true', FORCE_COLOR: '0', TERM: 'dumb', DEBIAN_FRONTEND: 'noninteractive', ...(commandEnv || {}) };
+  if (process.platform === 'win32') for (const key of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP']) {
+    if (process.env[key] && env[key] === undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
 export interface RunOptions {
   agent: AgentId;
   prompt: string;
@@ -316,6 +329,8 @@ export interface RunOptions {
   /** Already persisted plan-owned launch scope, independent of task execution. */
   auxiliaryScope?: ProcessScopeRef | PosixPmScope;
   auxiliarySpawnAttempted?: () => void;
+  /** Internal: require the dedicated PM admission on the final spawn input. */
+  restrictedPlanPmId?: string;
   /**
    * How to treat an output gap that exceeds the threshold while the process
    * still exited 0 with a real final answer. Default `warn`: keep the round
@@ -456,6 +471,20 @@ export interface AuxiliaryRunResult {
   result: RunResult;
 }
 
+/** Explicit isolated-host configuration; never populated by the production host. */
+export interface PlanPmLaunchConfig {
+  nodePath: string;
+  launcherPath: string;
+  codexCandidateRoot?: string;
+}
+
+/** Supplied by the trusted isolated host, never by the candidate directory. */
+export interface PlanPmHostTrust {
+  publicKeyPem: string;
+  currentIdentity(): string;
+  readEvidence(): { payload: Buffer; signature: Buffer };
+}
+
 export class AutonomousRunner extends CliAdapter {
   private defaultTimeoutMs: number;
   private cancellationRegistry: CancellationRegistry;
@@ -470,11 +499,153 @@ export class AutonomousRunner extends CliAdapter {
   /** Home directory holding the agent CLIs' state; replaceable for tests. */
   public homeDir: string = os.homedir();
 
+  /** Candidate configuration is injected only by an isolated verification host. */
+  public planPmLaunchConfig?: PlanPmLaunchConfig;
+
+  public buildPlanPmCommand(options: AuxiliaryRunOptions): NonNullable<RunOptions['customCommand']> {
+    if (options.agent === 'codex' && this.planPmLaunchConfig?.codexCandidateRoot) {
+      const candidate = inspectCodexPmCandidate(this.planPmLaunchConfig.codexCandidateRoot, options.ownerId);
+      if (options.customCommand) throw new Error('Plan PM command override is forbidden');
+      if (options.model) throw new Error('Plan PM Codex candidate does not yet support a pinned model');
+      if (options.isRework && !isValidSessionId(options.receiverSessionId)) throw new Error('Invalid Plan PM session identifier');
+      return { command: candidate.executable, useShell: false, stdinPayload: options.prompt,
+        env: { HOME: candidate.profile, USERPROFILE: candidate.profile, CODEX_HOME: candidate.codexHome, TEMP: candidate.scratch, TMP: candidate.scratch },
+        args: [...codexPmArgumentPrefix(candidate, options.ownerId), ...(options.isRework ? ['resume', options.receiverSessionId] : []),
+          ...codexPmArgumentTail(candidate.inlineConfig)] };
+    }
+    if (options.agent !== 'claude_code') {
+      throw new Error(`Plan PM ${options.agent}: native restricted permissions and fixed-plan MCP reconnect have not been established`);
+    }
+    const config = this.planPmLaunchConfig;
+    if (!config || !path.isAbsolute(config.nodePath) || !path.isAbsolute(config.launcherPath) ||
+        !fs.existsSync(config.nodePath) || !fs.existsSync(config.launcherPath)) {
+      throw new Error('Plan PM requires an explicit isolated Node executable and fixed-plan MCP launcher');
+    }
+    const expectedLauncher = path.resolve(__dirname, '../../bin/agent-bridge-mcp.cjs');
+    if (fs.realpathSync(config.launcherPath) !== fs.realpathSync(expectedLauncher)) {
+      throw new Error('Plan PM MCP launcher conflicts with the installed fixed-plan entry');
+    }
+    if (!/^plan_\d{8}_\d{6}_[a-f0-9]{8}$/.test(options.ownerId)) throw new Error('Invalid fixed Plan PM identifier');
+    if (options.customCommand) throw new Error('Plan PM command override is forbidden');
+    const executable = this.detector.resolveExecutable(options.agent);
+    if (!executable || /\.(cmd|bat)$/i.test(executable)) throw new Error('Plan PM requires a native Claude executable, not a shell wrapper');
+    const mcp = JSON.stringify({ mcpServers: { mesh_plan: { command: config.nodePath, args: [config.launcherPath, '--plan-pm', options.ownerId] } } });
+    const session = options.isRework ? ['--resume', options.receiverSessionId] : ['--session-id', options.receiverSessionId];
+    if (!isValidSessionId(options.receiverSessionId)) throw new Error('Invalid Plan PM session identifier');
+    return { command: fs.realpathSync(executable), useShell: false, stdinPayload: options.prompt, args: [
+      ...session, '-p', '--output-format', 'stream-json', '--verbose', '--restricted',
+      '--tools', 'Read,Glob,Grep', '--permission-mode', 'plan', '--permission-prompts', 'none',
+      '--strict-mcp-config', '--mcp-config', mcp, '--allowedTools', 'mcp__mesh_plan__*',
+      ...(options.model ? ['--model', options.model] : []),
+    ] };
+  }
+
+  /** Production PM entry: no generic command construction or permission bypass. */
+  public async executePlanPm(options: AuxiliaryRunOptions): Promise<AuxiliaryRunResult> {
+    // Build inside executeAuxiliary's scope cleanup path, including on rejection.
+    return this.executeAuxiliary(options, true);
+  }
+
+  /** Overridable by controlled test fixtures; production has no native admission yet. */
+  protected assertPlanPmAdmission(command: RunCommand, env: Readonly<NodeJS.ProcessEnv>, planId: string, cwd: string,
+    scope?: AuxiliaryRunOptions['processScope']): void {
+    if (command.useShell || !path.isAbsolute(cwd) || env.MESH_PLAN_PM !== '1' || env.MESH_PLAN_ID !== planId) {
+      throw new Error('Plan PM admission blocked: final environment or launch identity conflicts with the plan');
+    }
+    const config = this.planPmLaunchConfig;
+    if (config?.codexCandidateRoot) {
+      const candidate = inspectCodexPmCandidate(config.codexCandidateRoot, planId);
+      if (fs.realpathSync(cwd) !== candidate.cwd) throw new Error('Plan PM Codex working directory conflicts with isolated plan directory');
+      if (command.command !== candidate.executable || env.CODEX_HOME !== candidate.codexHome || env.HOME !== candidate.profile ||
+          env.USERPROFILE !== candidate.profile || env.TEMP !== candidate.scratch || env.TMP !== candidate.scratch) {
+        throw new Error('Plan PM Codex final command or isolated environment conflicts with candidate');
+      }
+      const allowedEnv = new Set(['HOME', 'USERPROFILE', 'CODEX_HOME', 'TEMP', 'TMP', 'SYSTEMROOT', 'WINDIR', 'CI', 'NON_INTERACTIVE', 'FORCE_COLOR', 'TERM', 'DEBIAN_FRONTEND', 'MESH_PLAN_PM', 'MESH_PLAN_ID']);
+      const keys = Object.keys(env).map(key => key.toUpperCase());
+      if (new Set(keys).size !== keys.length || keys.some(key => !allowedEnv.has(key))) throw new Error('Plan PM Codex final environment contains unexpected entries');
+      const prefix = codexPmArgumentPrefix(candidate, planId);
+      const tail = codexPmArgumentTail(candidate.inlineConfig);
+      const initial = [...prefix, ...tail];
+      const resumed = [...prefix, 'resume', command.args[prefix.length + 1], ...tail];
+      if (JSON.stringify(command.args) !== JSON.stringify(initial) &&
+          !(isValidSessionId(command.args[prefix.length + 1]) && JSON.stringify(command.args) === JSON.stringify(resumed))) {
+        throw new Error('Plan PM Codex final arguments conflict with restricted launch');
+      }
+      const trust = this.planPmHostTrust;
+      if (!trust?.publicKeyPem) throw new Error(`Plan PM Codex admission blocked: trusted host key missing; ${candidate.blockers.join('; ')}`);
+      if (scope?.backend !== 'windows-job' || scope.purpose !== 'plan_pm' || scope.launchFence !== 'pm-create-v1') {
+        throw new Error('Plan PM Codex admission blocked: the reserved Windows PM Job is required');
+      }
+      const runningBridge = fs.realpathSync(path.resolve(__dirname, '../..'));
+      if (process.platform !== 'win32' || !candidate.moduleGuard || runningBridge !== candidate.bridgeRoot ||
+          fs.realpathSync(process.execPath) !== candidate.node ||
+          Reflect.get(globalThis, Symbol.for('agent-mesh.plan-pm-module-guard')) !== runningBridge ||
+          JSON.stringify(process.execArgv) !== JSON.stringify(['--require', candidate.moduleGuard])) {
+        throw new Error('Plan PM Codex admission blocked: runner must use the sealed package and its module guard');
+      }
+      const identity = trust.currentIdentity();
+      if (!identity) throw new Error('Plan PM Codex admission blocked: host identity unavailable');
+      const values: Record<string, string> = {};
+      for (const [key, value] of Object.entries(env)) {
+        if (typeof value !== 'string') throw new Error('Plan PM Codex admission blocked: invalid environment');
+        values[key] = value;
+      }
+      const evidence = trust.readEvidence();
+      if (!evidence || !Buffer.isBuffer(evidence.payload) || !Buffer.isBuffer(evidence.signature)) throw new Error('Plan PM Codex admission blocked: host evidence unavailable');
+      const installationDigest = measureCodexPmInstallation(candidate);
+      verifyPmHostDeclaration(trust.publicKeyPem, evidence.payload, evidence.signature, {
+        planId, purpose: command.args.includes('resume') ? 'resume' : 'initial', executable: command.command,
+        args: command.args, env: values, cwd: fs.realpathSync(cwd), launcher: candidate.launcher,
+        build: readMcpBuild(runningBridge).fingerprint, identity, installationDigest, moduleGuard: candidate.moduleGuard,
+      });
+      return;
+    }
+    const at = command.args.indexOf('--mcp-config');
+    if (!config || at < 0 || command.args.lastIndexOf('--mcp-config') !== at) {
+      throw new Error('Plan PM admission blocked: fixed-plan MCP configuration is missing or ambiguous');
+    }
+    let mcp: unknown;
+    try { mcp = JSON.parse(command.args[at + 1]); } catch { throw new Error('Plan PM admission blocked: invalid MCP configuration'); }
+    const expectedMcp = { mcpServers: { mesh_plan: { command: config.nodePath, args: [config.launcherPath, '--plan-pm', planId] } } };
+    if (JSON.stringify(mcp) !== JSON.stringify(expectedMcp)) throw new Error('Plan PM admission blocked: MCP configuration conflicts with fixed plan');
+    for (const flag of ['--restricted', '--strict-mcp-config']) {
+      if (command.args.indexOf(flag) < 0 || command.args.indexOf(flag) !== command.args.lastIndexOf(flag)) {
+        throw new Error(`Plan PM admission blocked: required flag ${flag} is missing or ambiguous`);
+      }
+    }
+    const executable = command.command;
+    if (process.platform === 'linux') {
+      validatePmLinuxBoundary(collectPmLinuxBoundary([executable, config.nodePath, config.launcherPath, path.resolve(__dirname, '../..'), process.execPath, '/etc']));
+      try {
+        fs.lstatSync('/etc/claude-code');
+        throw new Error('Plan PM isolation cannot verify a present managed Claude policy directory');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    const expected = process.platform === 'linux' && process.arch === 'x64'
+      ? 'bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222'
+      : process.platform === 'win32' && process.arch === 'x64'
+        ? '84d61feeb1a07e5a5b3354d68432591cac18a5d38a419a30d86d0f3ad8cba397'
+        : undefined;
+    if (!executable || !expected) throw new Error('Plan PM Claude admission blocked: unsupported executable platform');
+    const hash = createHash('sha256');
+    const fd = fs.openSync(executable, 'r');
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      let count: number;
+      while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, count));
+    } finally { fs.closeSync(fd); }
+    if (hash.digest('hex') !== expected) throw new Error('Plan PM Claude admission blocked: executable is not pinned Claude Code 2.1.301');
+    throw new Error('Plan PM Claude admission blocked: managed MCP servers and managed hooks cannot yet be verified absent on this host');
+  }
+
   constructor(
     detector: AgentDetector,
     defaultTimeoutMs: number = 2 * 60 * 60 * 1000,
     cancellationRegistry?: CancellationRegistry,
     taskStore?: TaskStore,
+    private readonly planPmHostTrust?: PlanPmHostTrust,
   ) {
     super(detector);
     this.defaultTimeoutMs = defaultTimeoutMs;
@@ -698,7 +869,7 @@ export class AutonomousRunner extends CliAdapter {
   }
 
   /** Single attempt; the plan owner manages admission, persistence and retries. */
-  public async executeAuxiliary(options: AuxiliaryRunOptions): Promise<AuxiliaryRunResult> {
+  public async executeAuxiliary(options: AuxiliaryRunOptions, restrictedPlanPm = false): Promise<AuxiliaryRunResult> {
     if (options.ownerKind !== 'plan_pm' || !options.ownerId.trim() || !options.executionId.trim() ||
         !path.isAbsolute(options.cwd) || !path.isAbsolute(options.logPath) ||
         typeof options.onChildPid !== 'function') {
@@ -727,22 +898,25 @@ export class AutonomousRunner extends CliAdapter {
     try {
       assertCanExecute(options.agent, 'run as a plan assistant', 'initiator');
       fd = fs.openSync(options.logPath, 'wx');
+      const command = restrictedPlanPm ? this.buildPlanPmCommand(options) : options.customCommand;
       const result = await this.executeOnce({
         agent: options.agent, prompt: options.prompt, cwd: options.cwd,
         isRework: options.isRework, receiverSessionId: options.receiverSessionId,
         artifactDir: options.cwd, model: options.model, timeoutMs: options.timeoutMs,
         silenceTimeoutMs: options.silenceTimeoutMs, streamGapPolicy: options.streamGapPolicy,
-        markAsReceiver: false, customCommand: options.customCommand,
+        markAsReceiver: false, customCommand: command,
         preSpawnGuard: options.preSpawnGuard, onChildPid: options.onChildPid,
         onNativeSessionId: options.onNativeSessionId,
         extraEnv: options.extraEnv,
         auxiliaryScope: options.processScope,
+        restrictedPlanPmId: restrictedPlanPm ? options.ownerId : undefined,
         auxiliarySpawnAttempted: () => { spawnAttempted = true; },
         onStdoutChunk: chunk => write('stdout', chunk),
         onStderrChunk: chunk => write('stderr', chunk),
       }, 'plan_pm');
       write('stdout', '', true); write('stderr', '', true);
       if (logError) throw new Error(`Auxiliary log write failed: ${logError}`);
+      if (restrictedPlanPm && result.error?.startsWith('Plan PM admission: ')) throw new Error(result.error);
       return { ownerKind: options.ownerKind, ownerId: options.ownerId, executionId: options.executionId, logPath: options.logPath, result };
     } finally {
       if (options.processScope && !spawnAttempted) {
@@ -1235,7 +1409,7 @@ export class AutonomousRunner extends CliAdapter {
         AGENT_SILENCE_TIMEOUT_MS[String(options.agent).replace(/-/g, '_')] ||
         DEFAULT_SILENCE_TIMEOUT_MS;
 
-      const env: NodeJS.ProcessEnv = {
+      const env: NodeJS.ProcessEnv = options.restrictedPlanPmId ? isolatedPlanPmEnvironment(commandEnv) : {
         ...process.env,
         CI: '1',
         NON_INTERACTIVE: 'true',
@@ -1282,6 +1456,11 @@ export class AutonomousRunner extends CliAdapter {
             delete env[key];
           }
         }
+      }
+      // The POSIX scope launcher sets this on its child environment as well.
+      // Include it before admission so the checked environment matches it.
+      if (options.restrictedPlanPmId && options.auxiliaryScope?.backend === 'posix-process-group') {
+        env.ELECTRON_RUN_AS_NODE = '1';
       }
 
       let stdoutData = '';
@@ -1357,6 +1536,15 @@ export class AutonomousRunner extends CliAdapter {
             durationMs,
             error: `Pre-spawn guard error: ${guardErr?.message || guardErr}`,
           });
+        }
+      }
+
+      if (options.restrictedPlanPmId) {
+        try {
+          this.assertPlanPmAdmission({ command, args, useShell, env: commandEnv, stdinPayload }, env, options.restrictedPlanPmId, cwd, options.auxiliaryScope);
+        } catch (error: any) {
+          const message = `Plan PM admission: ${String(error?.message || error)}`;
+          return settle({ exitCode: -1, stdout: '', stderr: message, extractedOutput: '', durationMs: Date.now() - startTime, error: message });
         }
       }
 
