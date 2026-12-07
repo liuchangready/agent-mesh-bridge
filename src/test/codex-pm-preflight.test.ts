@@ -11,6 +11,7 @@ import { readMcpBuild } from '../bridge/standalone-mcp-status';
 
 test('Windows Codex candidate constructs both turns and refuses unknown trust and policy', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(process.cwd(), '.codex-pm-preflight-'));
+  const state = fs.mkdtempSync(path.join(process.cwd(), '.codex-pm-state-'));
   const plan = 'plan_20261204_195000_5aef1001';
   try {
     const config = { schema: 'mesh-plan-pm-local-candidate/v1', agent: 'codex', planId: plan, bridgeRoot: 'bridge', executablePath: 'runtime/codex.exe', nodePath: 'runtime/node.exe', launcherPath: 'bridge/bin/agent-bridge-mcp.cjs', codexHome: 'profile/codex', profile: 'profile', scratch: 'tmp', bridgeHome: 'ledger', policy: { sandbox: 'read-only', approvals: 'never', windowsSandbox: 'unelevated', credentialStore: 'file' } };
@@ -62,5 +63,37 @@ test('Windows Codex candidate constructs both turns and refuses unknown trust an
     fs.writeFileSync(path.join(root, 'evidence/pins.json'), JSON.stringify({ sha256, fingerprint }));
     fs.writeFileSync(path.join(root, config.launcherPath), 'changed');
     assert.throws(() => inspectCodexPmCandidate(root, plan), /build differs|drift/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    fs.copyFileSync(path.join(actualRoot, 'bin/agent-bridge-mcp.cjs'), path.join(root, config.launcherPath));
+
+    const sealedConfig = { ...config, schema: 'mesh-plan-pm-local-candidate/v2', stateRoot: state,
+      moduleGuard: 'bridge/bin/agent-bridge-pm-module-guard.cjs', bridgeHome: 'profile/.agent-mesh-bridge' };
+    fs.copyFileSync(path.join(actualRoot, 'bin/agent-bridge-pm-module-guard.cjs'), path.join(root, sealedConfig.moduleGuard));
+    sha256[sealedConfig.moduleGuard] = createHash('sha256').update(fs.readFileSync(path.join(root, sealedConfig.moduleGuard))).digest('hex');
+    const setSealedConfig = (value: typeof sealedConfig) => {
+      const metadata = JSON.stringify(value);
+      fs.writeFileSync(path.join(root, 'configuration.json'), metadata);
+      sha256['configuration.json'] = createHash('sha256').update(metadata).digest('hex');
+      fs.writeFileSync(path.join(root, 'evidence/pins.json'), JSON.stringify({ sha256, fingerprint }));
+    };
+    setSealedConfig(sealedConfig);
+    const stateCwd = path.join(state, sealedConfig.bridgeHome, 'plans', plan);
+    for (const dir of [path.join(state, config.codexHome), path.join(state, config.scratch), stateCwd]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(path.join(state, config.codexHome, 'config.toml'), 'invalid [user override');
+    const isolated = inspectCodexPmCandidate(root, plan);
+    assert.equal(isolated.codexHome, fs.realpathSync(path.join(state, config.codexHome)));
+    assert.equal(isolated.codexConfig, undefined);
+    const inlineArgs = runner.buildPlanPmCommand({ ...options, cwd: stateCwd, isRework: true }).args!;
+    assert.ok(inlineArgs.includes('--ignore-user-config'));
+    assert.ok(inlineArgs.includes('mcp_servers.mesh_plan.args=' + JSON.stringify([
+      '--require', isolated.moduleGuard, isolated.launcher, '--plan-pm', plan,
+    ])));
+    assert.ok(inlineArgs.includes('mcp_servers.mesh_plan.env.USERPROFILE=' + JSON.stringify(isolated.profile)));
+    setSealedConfig({ ...sealedConfig, stateRoot: path.join(root, 'profile') });
+    assert.throws(() => inspectCodexPmCandidate(root, plan), /state root must be separate/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(state, { recursive: true, force: true });
+  }
 });

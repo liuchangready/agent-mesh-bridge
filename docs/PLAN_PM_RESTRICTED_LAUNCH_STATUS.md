@@ -4,10 +4,11 @@ For the disposable Windows Codex candidate, run
 `node scripts/inspect-codex-plan-pm.cjs <candidate-root> <plan-id> [session-id]`
 from this compiled worktree. The optional session ID selects the resume command.
 This only prints a redacted launch description and blockers; it does not launch
-the client or read authentication. The candidate's exact pinned `config.toml`
-is checked, while system, project and remote managed configuration still require
-independent verification. Codex candidate launches with a pinned model are not
-yet supported and are rejected to avoid silently choosing a different model.
+the client or read authentication. The v1 candidate checks its pinned
+`config.toml`. The v2 Windows Sandbox candidate uses fixed CLI arguments and
+places its Codex and MCP state in a writable directory outside the sealed
+package. System and remote managed configuration still require independent
+verification. Launches with a pinned model are rejected.
 
 The inspector now rejects a Bridge fingerprint or Windows Job helper mismatch
 before printing a launch description. To update the disposable candidate from
@@ -29,16 +30,88 @@ plan's cwd is the candidate ledger's `plans/<planId>` directory. Project `.codex
 directories in that path or its ancestors are rejected. The fingerprint does
 not include third-party dependencies, so equality is not a full package proof.
 
-Production admission remains closed. The extension host routes PM launches through
-`executePlanPm`, which does not fall back to the ordinary unrestricted command.
-No client is currently admitted by this entry.
+Production admission remains closed. The extension host routes PM launches
+through `executePlanPm` and supplies no isolated host trust key.
 
-Plan PM accepts Codex and Antigravity. The Claude Code command builder remains a
+The Windows Sandbox test injects a separate host trust key into the dedicated
+runner. Admission requires the Windows PM Job reservation and the package's
+own Node executable and module guard. The signature binds the full measured
+Bridge tree, executable, Node, fixed configuration and launch arguments. The
+package and trust bundle are mounted read-only. The controlled client exercises
+initial launch, persisted fixture session resume and authenticated reads of the
+same plan through the actual guarded MCP server. Negative cases check incorrect
+plan and turn token, invalid signature, wrong installation digest and external
+module loading. The client is a test fixture.
+
+### WP17 native Windows handoff
+
+Run these steps with a disposable Windows Sandbox and a dedicated test account.
+Use an empty evidence directory with the previous read-only smoke receipt at
+`smoke-output-2/smoke.json`. Compile Bridge before sealing the package. Supply
+a trusted Codex distribution directory and a host-reviewed SHA-256 JSON mapping
+for `codex.exe`, `codex-code-mode-host.exe`, `codex-command-runner.exe`,
+`codex-windows-sandbox-setup.exe`, `codex-package.json`, and `rg.exe`.
+The four OpenAI executables must also pass Authenticode verification. The
+complete native runtime directory is measured in the launch signature.
+
+```powershell
+npm.cmd run compile
+node scripts/prepare-pm-windows-sandbox.cjs $evidence $nodeExe $nodeSha256 --native $codexRuntime $codexPins
+Start-Process -FilePath WindowsSandbox.exe -ArgumentList (Join-Path $evidence 'acceptance.wsb')
+```
+
+The native sandbox enables networking for test authentication. It maps the
+package and host trust read-only and shares only the dedicated evidence output
+as writable. Within the guest, the `C:\MeshPmGuestState` directory holds
+credentials, the Bridge ledger, and the Codex session. Open PowerShell in the
+guest and check the dedicated login.
+
+```powershell
+$env:CODEX_HOME = 'C:\MeshPmGuestState\profile\codex'
+& 'C:\MeshPmKit\runtime\native\codex.exe' -c cli_auth_credentials_store=file login --device-auth
+$node = 'C:\MeshPmKit\runtime\node.exe'
+$guard = 'C:\MeshPmKit\bridge\bin\agent-bridge-pm-module-guard.cjs'
+$entry = 'C:\MeshPmKit\bridge\bin\plan-pm-windows-native.cjs'
+& $node --require $guard $entry check
+```
+
+The independent host operator verifies the effective policy and the disposable
+account before signing. Keep the host authorization outside the guest's
+writable mapping. Use the `nativeRunId` and `installationDigest` from
+`signed-build.json`. Record the policy and account verification evidence
+without credentials.
+
+```json
+{
+  "nativeRunId": "<sealed run ID>",
+  "installationDigest": "<sealed installation digest>",
+  "account": "verified-disposable-test",
+  "policy": "verified-restricted",
+  "evidence": "<references to the independently checked policy and test-account evidence>"
+}
+```
+
+On the host, sign the first launch with
+`node scripts/authorize-pm-windows-native.cjs $evidence initial $hostAuthorization`.
+In the same guest run `& $node --require $guard $entry initial`. The entry
+uses `PlanPmService.chat` and requires an exited Job, a captured Codex session,
+and a successful fixed-plan MCP read. It saves a sanitized
+`native-initial.json` in the evidence output.
+
+After verifying the first receipt, sign with
+`node scripts/authorize-pm-windows-native.cjs $evidence resume $hostAuthorization`
+on the host. Run `& $node --require $guard $entry resume` in the same guest.
+The host signs the actual captured session ID, and the guest compares it with
+its durable plan before starting. Preserve `native-resume.json` alongside
+the initial receipt. Closing the guest discards its credentials and session;
+start a fresh isolated run after closure.
+
+Plan PM records can select Codex or Antigravity. The Claude Code command builder remains a
 draft for inspection. It uses `--restricted`, a
 read-only built-in tool list, plan permission mode, no permission prompts, and
 `--strict-mcp-config` with the fixed-plan launcher on both initial and resumed
 turns. Administrators and server policy can still supply managed MCP servers and
-hooks. Native PM admission stays closed for all clients.
+hooks. Production native PM admission stays closed for all clients.
 
 The blocked admission now checks the executable SHA-256 against the Linux x64
 and Windows x64 hashes for Claude Code 2.1.301 in the vendor's published release
@@ -69,17 +142,17 @@ Dedicated PM execution now constructs an explicit child environment rather than
 inheriting the host environment and invokes admission after the ordinary
 pre-spawn guard, with the final command, arguments, environment, plan ID and cwd.
 On POSIX the environment includes the scope launcher's `ELECTRON_RUN_AS_NODE`
-entry before this check. This wiring does not itself validate effective policy
-or immutable inputs: the current admission still rejects every native client.
+entry before this check. Effective policy and authentication for actual native
+clients remain WP17 checks.
 
 `plan-pm-launch.test.ts` substitutes a controlled Node child for an Antigravity
 plan and records the final launch arguments. It exercises `PlanPmService`, the
 dedicated runner path, turn rotation, ACK, session continuation, process scope
 and log redaction. WP17 requires separate verification with a native client.
 
-Before WP17 can run the native client, implement and review a fail-closed way to
-verify the complete effective managed configuration and native capability/version,
-including changes between validation and launch. Do not treat a filtered tool
+For each WP17 run, verify the effective managed configuration, native client
+version, and capabilities before authorizing the launch. Check for changes
+between verification and launch. Do not treat a filtered tool
 list, working directory, environment, or process scope as a file-write sandbox.
 Then use an isolated host, disposable account and ledger, and the fixed-plan
 launcher from `PLAN_PM_MCP_WP15_HANDOFF.md` to verify initial and resumed turns,
