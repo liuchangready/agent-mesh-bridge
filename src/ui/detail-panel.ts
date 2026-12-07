@@ -1,3 +1,4 @@
+﻿import { TaskQueryService } from '../bridge/application/task-query';
 import { taskArtifactBase } from '../bridge/round-log';
 import { getTaskExecutionPath } from '../bridge/types';
 import * as fs from 'fs';
@@ -9,10 +10,7 @@ import { DelegationThread, findInFlightRound } from '../bridge/types';
 import {
   bridgeHomeDir,
   formatBytes,
-  readRecentTaskLogs,
   resolveExistingArtifactPath,
-  roundExecutionLogPath,
-  roundOutputArchivePath,
 } from '../bridge/round-log';
 import {
   readReviewerLogTail,
@@ -20,7 +18,7 @@ import {
   reviewerLogPath,
   statReviewerLog,
 } from '../bridge/reviewer-log';
-import { aggregateThreadTokenUsage, formatTokenCount } from '../bridge/token-usage-collector';
+import { formatTokenCount } from '../bridge/token-usage-collector';
 import { nativeCompactionCapability } from '../bridge/native-session-compactor';
 import { renderWorktreeDetails } from './worktree-details';
 import { renderFailedTaskRetryAction, renderStashRecoveryAction } from './detail-actions';
@@ -31,6 +29,7 @@ export class TaskDetailPanel {
   private readonly panel: vscode.WebviewPanel;
   private readonly extensionUri: vscode.Uri;
   private taskStore: TaskStore;
+  private readonly queries: TaskQueryService;
   private reworkController: ReworkController;
   private currentThreadId: string;
   private disposables: vscode.Disposable[] = [];
@@ -45,6 +44,7 @@ export class TaskDetailPanel {
     this.panel = panel;
     this.extensionUri = extensionUri;
     this.taskStore = taskStore;
+    this.queries = new TaskQueryService(taskStore);
     this.reworkController = reworkController;
     this.currentThreadId = threadId;
 
@@ -56,19 +56,14 @@ export class TaskDetailPanel {
     const onTasksChanged = () => {
       this.update();
     };
-    this.taskStore.on('changed', onTasksChanged);
-    this.disposables.push({
-      dispose: () => {
-        this.taskStore.off('changed', onTasksChanged);
-      },
-    });
+    this.disposables.push({ dispose: this.queries.onChanged(onTasksChanged) });
 
     // Appending stdout/stderr does not emit a task-store change.
     const logTick = setInterval(() => {
-      const thread = this.taskStore.getTask(this.currentThreadId);
+      const thread = this.queries.getTask(this.currentThreadId);
       if (thread?.status === 'reviewing') this.update();
       if (thread?.status === 'running' && this.panel.visible) {
-        const { threadId, logs, returnedLines, totalLines, isRunning } = readRecentTaskLogs(this.taskStore, thread.threadId);
+        const { threadId, logs, returnedLines, totalLines, isRunning } = this.queries.recentLogs(thread.threadId);
         void this.panel.webview.postMessage({ command: 'updateRecentLogs', threadId, logs, returnedLines, totalLines, isRunning });
       }
     }, 30_000);
@@ -133,6 +128,11 @@ export class TaskDetailPanel {
           case 'copiedNotice':
             vscode.window.showInformationMessage('已复制最近 1,000 行日志到剪贴板。');
             break;
+          case 'openPlan': {
+            const task = this.queries.getFreshTask(this.currentThreadId);
+            if (task?.planRef) await vscode.commands.executeCommand('agent-mesh-bridge.openPlan', task.planRef.planId);
+            break;
+          }
           case 'refresh':
             this.update();
             break;
@@ -191,13 +191,13 @@ export class TaskDetailPanel {
 
   private async handleRetryMerge() {
     try {
-      if ((() => { const task = this.taskStore.getTask(this.currentThreadId); return task?.status === 'failed' && task.failure?.stage === 'merge'; })()) {
+      if ((() => { const task = this.queries.getTask(this.currentThreadId); return task?.status === 'failed' && task.failure?.stage === 'merge'; })()) {
         await this.reworkController.retryMerge(this.currentThreadId);
         this.update();
         return;
       }
       const result = await this.reworkController.mergeApproved(this.currentThreadId);
-      if (result.status === 'merged' && this.taskStore.getTask(this.currentThreadId)?.worktree?.integration?.stashRecoveryPending) vscode.window.showWarningMessage(result.message);
+      if (result.status === 'merged' && this.queries.getTask(this.currentThreadId)?.worktree?.integration?.stashRecoveryPending) vscode.window.showWarningMessage(result.message);
       else if (result.status === 'merged') vscode.window.showInformationMessage(`Task ${this.currentThreadId} merged into its pinned local target.`);
       else if (result.status === 'blocked' && result.message.startsWith('Merge was started under the V2 execution run')) vscode.window.showInformationMessage(result.message);
       else vscode.window.showWarningMessage(result.message);
@@ -230,7 +230,7 @@ export class TaskDetailPanel {
   }
 
   private async handleResumeTask(feedback?: string) {
-    const thread = this.taskStore.getTask(this.currentThreadId);
+    const thread = this.queries.getTask(this.currentThreadId);
     if (!thread) return;
 
     if (thread.status === 'paused' || (thread.rounds || []).some((r) => r.status === 'paused')) {
@@ -298,7 +298,7 @@ export class TaskDetailPanel {
   }
 
   public update() {
-    const thread = this.taskStore.getTask(this.currentThreadId);
+    const thread = this.queries.getTask(this.currentThreadId);
     if (!thread) {
       this.panel.webview.html = `<html><body><h3 style="padding:20px;font-family:sans-serif;">Task not found: ${this.currentThreadId}</h3></body></html>`;
       return;
@@ -313,21 +313,7 @@ export class TaskDetailPanel {
    * for one round. The card in the webview is a summary; this is the whole truth.
    */
   private async handleOpenRoundRawLog(roundNumber: number): Promise<void> {
-    const thread = this.taskStore.getTask(this.currentThreadId);
-    const round = thread?.rounds.find((entry) => entry.round === roundNumber);
-    const root = path.dirname(this.taskStore.getStoragePath());
-    const artifactDir = thread?.artifactDir;
-    const file = resolveExistingArtifactPath([
-      round?.rawOutputFilePath,
-      roundOutputArchivePath(this.currentThreadId, roundNumber, root, artifactDir),
-      roundExecutionLogPath(this.currentThreadId, roundNumber, root, artifactDir),
-      ...(!artifactDir && root !== bridgeHomeDir()
-        ? [
-            roundOutputArchivePath(this.currentThreadId, roundNumber),
-            roundExecutionLogPath(this.currentThreadId, roundNumber),
-          ]
-        : []),
-    ]);
+    const file = this.queries.resolveRoundRawLogPath(this.currentThreadId, roundNumber);
     if (!file) {
       vscode.window.showWarningMessage(
         `第 ${roundNumber} 轮没有可用的原始归档或执行日志（可能早于压缩功能）。`,
@@ -349,7 +335,7 @@ export class TaskDetailPanel {
    * directory.
    */
   private async handleOpenReviewerLog(roundNumber: number): Promise<void> {
-    const thread = this.taskStore.getTask(this.currentThreadId);
+    const thread = this.queries.getTask(this.currentThreadId);
     const root = path.dirname(this.taskStore.getStoragePath());
     const artifactDir = thread?.artifactDir;
     const file = resolveExistingArtifactPath([
@@ -372,7 +358,7 @@ export class TaskDetailPanel {
 
   /** Open one task-owned merge log from the merge timeline. */
   private async handleOpenMergeLog(number: number): Promise<void> {
-    const thread = this.taskStore.getTask(this.currentThreadId);
+    const thread = this.queries.getTask(this.currentThreadId);
     const event = thread?.mergeHistory?.find((entry) => entry.number === number);
     if (!thread || !event?.logPath) {
       vscode.window.showWarningMessage('This merge event has no recorded log.');
@@ -408,7 +394,7 @@ export class TaskDetailPanel {
   /** Reviewer log tail for one round, or undefined when the reviewer never ran. */
   private readReviewerOutput(roundNumber: number) {
     const root = path.dirname(this.taskStore.getStoragePath());
-    const artifactDir = this.taskStore.getTask(this.currentThreadId)?.artifactDir;
+    const artifactDir = this.queries.getTask(this.currentThreadId)?.artifactDir;
     return (
       readReviewerLogTail(this.currentThreadId, roundNumber, { root, artifactDir }) ??
       (!artifactDir && root !== bridgeHomeDir() ? readReviewerLogTail(this.currentThreadId, roundNumber) : undefined)
@@ -418,7 +404,7 @@ export class TaskDetailPanel {
   /** Cheap existence probe for rounds whose bytes are not rendered inline. */
   private reviewerLogExists(roundNumber: number): boolean {
     const root = path.dirname(this.taskStore.getStoragePath());
-    const artifactDir = this.taskStore.getTask(this.currentThreadId)?.artifactDir;
+    const artifactDir = this.queries.getTask(this.currentThreadId)?.artifactDir;
     return (
       statReviewerLog(this.currentThreadId, roundNumber, root, artifactDir).exists ||
       (!artifactDir && root !== bridgeHomeDir() && statReviewerLog(this.currentThreadId, roundNumber).exists)
@@ -431,7 +417,7 @@ export class TaskDetailPanel {
    */
   private resolveReviewerLog(roundNumber: number): { round: number; fallback: boolean } | undefined {
     const root = path.dirname(this.taskStore.getStoragePath());
-    const artifactDir = this.taskStore.getTask(this.currentThreadId)?.artifactDir;
+    const artifactDir = this.queries.getTask(this.currentThreadId)?.artifactDir;
     return (
       resolveReviewerLogRound(this.currentThreadId, roundNumber, root, artifactDir) ??
       (!artifactDir && root !== bridgeHomeDir() ? resolveReviewerLogRound(this.currentThreadId, roundNumber) : undefined)
@@ -471,12 +457,14 @@ export class TaskDetailPanel {
     };
 
     const badgeColor = statusBadgeColors[displayStatus] || '#6b7280';
-    const recentLogs = readRecentTaskLogs(this.taskStore, thread.threadId);
+    const recentLogs = this.queries.recentLogs(thread.threadId);
     // Derived on every render: a stored aggregate could be stale after a
     // cross-process write.
-    const tokenSummary = aggregateThreadTokenUsage(thread.rounds || []);
+    const tokenSummary = this.queries.tokenUsage(thread);
     const tokenTilde = tokenSummary.isPartialOrEstimated ? '~' : '';
-    const nativeOperations = (thread.rounds || []).flatMap((round) => round.nativeSessionCompactions || []);
+    const rounds = this.queries.rounds(thread);
+    const finalSummary = this.queries.summary(thread);
+    const nativeOperations = rounds.flatMap((round) => round.nativeSessionCompactions || []);
     const nativeStatus = (role: 'developer' | 'reviewer', agent: any, sessionId?: string) => {
       const last = [...nativeOperations].reverse().find((operation) => operation.role === role);
       const capability = nativeCompactionCapability(agent);
@@ -484,7 +472,7 @@ export class TaskDetailPanel {
       return `${role}: ${capability}${sessionId ? ` · session captured` : ' · session not captured'}${last ? ` · last ${last.phase}${last.nativeTurnId ? ` (${last.nativeTurnId})` : ''}` : ''}${cursor ? ` · turns ${cursor.turnsSinceCompaction}${cursor.recoveryVersion && cursor.recoveryVersion !== cursor.recoveryDeliveredVersion ? ' · recovery pending' : ''}` : ''}`;
     };
 
-    const roundsHtml = thread.rounds
+    const roundsHtml = rounds
       .map((r) => {
         const durationSec = Math.round((r.durationMs || 0) / 1000);
         const queuedRound = r.status === 'running' && displayStatus === 'queued' && r.round === thread.currentRound;
@@ -498,7 +486,7 @@ export class TaskDetailPanel {
         // rounds ship their bytes into the webview; older ones just get a button,
         // so a 100-round ledger cannot inflate the panel.
         const reviewerRound = Number(thread.currentRound || 0);
-        const newestRound = thread.rounds.reduce(
+        const newestRound = rounds.reduce(
           (max, entry) => (entry.round > max ? entry.round : max),
           reviewerRound,
         );
@@ -616,6 +604,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
               Receiver Output ${developerLive ? '(实时流式更新中 · 每30s自动刷新):' : ':'}
             </div>
             <pre class="code-block output-text">${escapeHtml(r.output)}</pre>
+            ${'outputTruncated' in r && r.outputTruncated ? `<button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="openRoundRawLog(${r.round})">📄 查看原始全文</button>` : ''}
           </div>`
               : ''
           }
@@ -863,6 +852,7 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
       <span class="badge" style="background: ${badgeColor};">${escapeHtml(displayStatus.toUpperCase())}</span>
     </div>
 
+    ${thread.planRef ? `<p>Plan: ${escapeHtml(thread.planRef.planId)} - Node ${escapeHtml(thread.planRef.nodeId)} <button onclick="openPlan()">Open plan</button></p>` : ''}
     <div class="meta-grid">
       <div class="meta-item">
         <div class="meta-label">Thread ID</div>
@@ -907,10 +897,10 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
         </div>
       </div>
       ${
-        thread.finalSummary
+        finalSummary
           ? `<div class="meta-item" style="grid-column: 1 / -1;">
                <div class="meta-label">Final Summary / 终态摘要（只读）</div>
-               <div class="meta-val">${escapeHtml(thread.finalSummary.summary)}</div>
+               <div class="meta-val">${escapeHtml(finalSummary.summary)}</div>
              </div>`
           : ''
       }
@@ -1237,6 +1227,8 @@ ${r.assessment.reason ? `reason: ${escapeHtml(r.assessment.reason)}` : ''}${
 
   <script>
     const vscode = acquireVsCodeApi();
+
+    function openPlan() { vscode.postMessage({ command: 'openPlan' }); }
 
     function retryFailedRound() {
       vscode.postMessage({ command: 'retryFailedRound' });

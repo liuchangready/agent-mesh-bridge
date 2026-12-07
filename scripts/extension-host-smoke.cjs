@@ -29,13 +29,9 @@ async function cleanupSmoke(tempRoot, smokeCache) {
   const realTempRoot = await fs.realpath(tempRoot);
   const realCache = `${await fs.realpath(smokeCache)}${path.sep}`;
   if (!realTempRoot.startsWith(realCache)) throw new Error(`Unsafe smoke cleanup path: ${realTempRoot}`);
-  try {
-    await fs.rm(realTempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
-  } catch (error) {
-    // Windows IMEs may retain profile log handles after the test host exits.
-    if (error.code !== 'EBUSY') throw error;
-    console.warn(`Smoke cleanup retained busy temporary files at ${realTempRoot}: ${error.message}`);
-  }
+  // Bound cleanup because Windows input methods may keep isolated profile files busy.
+  const cleanup = spawnSync(process.execPath, ['-e', "require('node:fs').rmSync(process.argv[1], {recursive:true, force:true, maxRetries:2, retryDelay:200})", realTempRoot], { timeout: 7000, windowsHide: true, stdio: 'pipe' });
+  if (cleanup.error || cleanup.status !== 0) console.warn(`Smoke cleanup retained busy temporary files at ${realTempRoot}`);
 }
 
 async function main() {
@@ -99,20 +95,20 @@ async function main() {
     delete process.env.VSCODE_NODE_COMPILE_CACHE_KIND;
     delete process.env.VSCODE_NODE_COMPILE_CACHE_ROOT;
 
-    const vscodeExecutablePath = await downloadAndUnzipVSCode(version);
-    const [cliPath] = resolveCliArgsFromVSCodeExecutablePath(vscodeExecutablePath, {
-      reuseMachineInstall: true,
-    });
-    const installResult = spawnSync(
-      cliPath,
-      [
-        '--user-data-dir', userDataDir,
-        '--extensions-dir', extensionsDir,
-        '--install-extension', vsixPath,
-        '--force',
-      ],
-      { stdio: 'inherit', shell: process.platform === 'win32', windowsHide: true },
-    );
+    const vscodeExecutablePath = process.env.VSCODE_TEST_EXECUTABLE || await downloadAndUnzipVSCode(version);
+    let installResult;
+    const installArgs = ['--user-data-dir', userDataDir, '--extensions-dir', extensionsDir, '--install-extension', vsixPath, '--force'];
+    if (process.platform === 'win32') {
+      // Run the shipped CLI with Electron as Node, preserving paths with spaces.
+      const base = path.dirname(vscodeExecutablePath);
+      const candidates = [path.join(base, 'resources', 'app', 'out', 'cli.js'), ...(await fs.readdir(base)).map(name => path.join(base, name, 'resources', 'app', 'out', 'cli.js'))];
+      let cli; for (const candidate of candidates) { try { await fs.access(candidate); cli = candidate; break; } catch {} }
+      if (!cli) throw new Error('VS Code CLI entry point was not found');
+      installResult = spawnSync(vscodeExecutablePath, [cli, ...installArgs], { stdio: 'inherit', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', VSCODE_DEV: '' } });
+    } else {
+      const [cliPath] = resolveCliArgsFromVSCodeExecutablePath(vscodeExecutablePath, { reuseMachineInstall: true });
+      installResult = spawnSync(cliPath, installArgs, { stdio: 'inherit' });
+    }
     assertExitOk(installResult, 'VSIX installation');
 
     console.log(`Starting VS Code ${version} Extension Host for ${extensionId}@${manifest.version}`);

@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { spawn, execFileSync } from 'child_process';
+import { once } from 'node:events';
 const mutableFs = require('fs') as typeof fs;
 
 const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-control-home-'));
@@ -958,20 +959,35 @@ describe('TaskControlService - pause/delete reasons', () => {
     assert.strictEqual(record.reason, 'cleanup failed on purpose');
   });
 
-  test('forced deletion retains the ledger until the registered developer process exits', async () => {
+  test('forced deletion retains the ledger until the registered developer process exits', { timeout: 30_000 }, async t => {
     const thread = makeThread({ status: 'running' }); taskStore.upsertTask(thread);
     const registry = new TaskExecutionRegistry(tempDir);
     const registration = registry.begin(thread.threadId, 1, 'test', tempDir);
     const developer = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
-    registry.attachChildPid(developer.pid, registration);
+    const exited = once(developer, 'exit', { signal: AbortSignal.timeout(10_000) });
+    // The cleanup hook also consumes the exit on an assertion or registration failure.
+    void exited.catch(() => {});
+    t.after(async () => {
+      try {
+        if (developer.exitCode === null && developer.signalCode === null) {
+          const cleanup = once(developer, 'exit', { signal: AbortSignal.timeout(5_000) });
+          developer.kill();
+          await cleanup;
+        }
+      } finally {
+        registry.dispose();
+      }
+    });
+    const birthId = developer.pid ? getProcessBirthId(developer.pid) : undefined;
+    assert.ok(developer.pid && birthId, 'capture the test child identity before triggering deletion');
+    registry.attachChildPid(developer.pid, registration, birthId);
     developer.once('exit', () => registry.end(registration));
     const control = new TaskControlService(taskStore, runner, new CancellationRegistry(tempDir), tempDir);
     const deleting = control.deleteTask(thread.threadId, 'discard active run', 'user', true);
     assert.equal(taskStore.getTask(thread.threadId)?.status, 'paused', 'deletion intent is durable while stopping the child');
-    await new Promise<void>((resolve) => developer.once('exit', () => resolve()));
-    assert.equal((await deleting).status, 'DELETED');
+    const [result] = await Promise.all([deleting, exited]);
+    assert.equal(result.status, 'DELETED');
     assert.equal(taskStore.getTask(thread.threadId), undefined);
-    registry.dispose();
   });
 
   test('historical paused tasks cannot resume through the retired controller path', async () => {

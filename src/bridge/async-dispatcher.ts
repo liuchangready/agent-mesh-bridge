@@ -1,5 +1,8 @@
+import { PlanDispatchJournal, PlanDispatchReconciliation } from './plan-dispatch-journal';
+import { PlanRef } from './types';
 import { resolveTaskTemplate } from './task-templates';
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 import {
   AgentId,
@@ -16,11 +19,29 @@ import { ensureTaskDataDir, removeTaskDataDir } from './task-data-dir';
 import { resolveReviewFlow, writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { TaskStore } from './task-store';
 import { ActiveAgentResolver } from './active-agent-resolver';
-import { resolveGitRepository, resolveMainWorkspaceRoot, createTaskWorktree } from './git-worktree';
+import { resolveGitRepository, resolveMainWorkspaceRoot, createTaskWorktree, gitOutput, GitRepository } from './git-worktree';
 import { resolveConfiguredModel, resolveInitiatorModel } from './model-catalog';
 import { ModelApprovalHandler, resolveDispatchModel } from './model-approval';
 import { assertCanExecute } from './agent-capabilities';
 import { WorkspaceRegistry, WorkspaceResolver, physicalDirectory, findUniqueWindow, readWindow, hasResidentExecutionHost } from './workspace';
+
+class ExistingPlanDispatch extends Error {
+  constructor(readonly result?: PlanDispatchReconciliation) { super(); }
+}
+
+/** Only read Git state; failure to inspect any part of it means unknown. */
+function noTaskGitResources(repo: GitRepository, threadId: string, artifactDir: string, storageDir: string): boolean {
+  try {
+    const worktreePath = path.resolve(artifactDir, 'worktree');
+    try { fs.lstatSync(worktreePath); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false; }
+    const comparable = (p: string) => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+    const worktrees = gitOutput(repo.repositoryPath, ['worktree', 'list', '--porcelain', '-z'], storageDir).split('\0');
+    if (worktrees.some(line => line.startsWith('worktree ') && comparable(line.slice(9)) === comparable(worktreePath))) return false;
+    const branch = `refs/heads/mesh/task/${threadId}`;
+    return !gitOutput(repo.repositoryPath, ['for-each-ref', '--format=%(refname)', branch], storageDir).split(/\r?\n/).includes(branch);
+  } catch { return false; }
+}
 
 export class AsyncDispatcher {
   private taskStore: TaskStore;
@@ -52,6 +73,25 @@ export class AsyncDispatcher {
    * Dispatches a new task asynchronously and non-blockingly.
    */
   public async dispatchTask(params: DispatchTaskParams): Promise<DispatchResult> {
+    return this.dispatchTaskInternal(params);
+  }
+
+  /** Host-only use case. Tool arguments never supply this separate parameter. */
+  public async dispatchPlanTask(params: DispatchTaskParams, planRef: PlanRef): Promise<PlanDispatchReconciliation> {
+    try { await this.dispatchTaskInternal(params, planRef); }
+    catch (error) {
+      if (!(error instanceof ExistingPlanDispatch)) throw error;
+      if (error.result) return error.result;
+    }
+    return this.reconcilePlanDispatch(planRef);
+  }
+  public reconcilePlanDispatch(planRef: PlanRef): PlanDispatchReconciliation {
+    return new PlanDispatchJournal(this.storageDir, this.taskStore).reconcile(planRef);
+  }
+  /** Read-only distinction between an unstarted reservation and a terminal journal receipt. */
+  public hasPlanDispatchReservation(planRef: PlanRef): boolean { return !!new PlanDispatchJournal(this.storageDir, this.taskStore).read(planRef); }
+  public getPlanDispatchReservation(planRef: PlanRef) { return new PlanDispatchJournal(this.storageDir, this.taskStore).read(planRef); }
+  private async dispatchTaskInternal(params: DispatchTaskParams, planRef?: PlanRef): Promise<DispatchResult> {
     if (this.v2 && !this.v2.admitted) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     const submitOnly = Boolean(this.v2);
     if (submitOnly && !await hasResidentExecutionHost(this.storageDir)) {
@@ -61,6 +101,22 @@ export class AsyncDispatcher {
     if (!params.title?.trim() || !params.prompt?.trim()) {
       throw new Error('A task title and prompt are required for a normal dispatch.');
     }
+    const journal = planRef ? new PlanDispatchJournal(this.storageDir, this.taskStore) : undefined;
+    const checkMissingReservation = () => {
+      if (!planRef || !journal) return;
+      try { if (journal.read(planRef)) return; }
+      catch { throw new ExistingPlanDispatch(journal.reconcile(planRef)); }
+      const evidence = journal.reconcile(planRef);
+      if (evidence.state !== 'no_side_effects') {
+        // A concurrent registration must still pass the usual workspace/ref
+        // comparison at the existing-reservation or exclusive-create branch.
+        try { if (journal.read(planRef)) return; } catch { /* retain the uncertain result */ }
+        throw new ExistingPlanDispatch(evidence.state === 'unknown' ? evidence : { state: 'unknown', reason: 'Reservation changed during reconciliation' });
+      }
+    };
+    // A missing reservation is not evidence that a prior task does not exist.
+    // Inspect authoritative files before approvals, workspace publication or Git writes.
+    checkMissingReservation();
     let targetAgent: AgentId;
 
     if (!params.targetAgent || params.targetAgent === 'default') {
@@ -96,6 +152,19 @@ export class AsyncDispatcher {
         physicalDirectory(requestedWorkspace.rootPath) !== repositoryPath) {
       throw new Error('WORKSPACE_MISMATCH');
     }
+    const checkExistingReservation = () => {
+      if (!planRef || !journal) return;
+      let prior: ReturnType<PlanDispatchJournal['read']>;
+      try { prior = journal.read(planRef); }
+      catch { throw new ExistingPlanDispatch(journal.reconcile(planRef)); }
+      if (prior) {
+        if (!repository.deliveryTarget || prior.workspaceRoot !== selected.rootPath || prior.commonDir !== repository.commonDir ||
+            prior.deliveryRef !== repository.deliveryTarget.ref || prior.deliveryRepositoryPath !== repository.deliveryTarget.repositoryPath)
+          throw new Error('Plan dispatch workspace or delivery target conflicts with the existing attempt');
+        throw new ExistingPlanDispatch();
+      }
+    };
+    checkExistingReservation();
     const taskTemplate = params.templateId !== undefined ? resolveTaskTemplate(selected.rootPath, params.templateId) : undefined;
     const windowContext = params.workspaceOrigin
       ? readWindow(this.storageDir, params.workspaceOrigin)
@@ -154,6 +223,8 @@ export class AsyncDispatcher {
       }
     }
 
+    checkMissingReservation();
+    checkExistingReservation();
     this.taskStore.loadFromDisk();
     if (!this.taskStore.canAcceptTask()) {
       throw new Error('The task ledger is full and every stored task contains active, unmerged, or otherwise non-evictable work. Merge or explicitly delete retained tasks before dispatching another.');
@@ -162,21 +233,56 @@ export class AsyncDispatcher {
     // it before the ledger row and worktree so a failed dispatch can be cleaned
     // as a unit, and persist the absolute path immediately (never re-resolve the
     // global policy for this task later).
+    let reservation: import('./plan-dispatch-journal').PlanDispatchReservation | undefined;
+    if (planRef && journal) {
+      // Recheck after asynchronous model approval; reserve still arbitrates
+      // concurrent creators atomically if another one has just registered.
+      checkMissingReservation();
+      if (!repository.deliveryTarget) throw new Error('MISSING_DELIVERY_TARGET');
+      reservation = { version: 1 as const, planRef: { ...planRef }, threadId, workspaceRoot: selected.rootPath,
+        commonDir: repository.commonDir, deliveryRef: repository.deliveryTarget.ref, deliveryRepositoryPath: repository.deliveryTarget.repositoryPath };
+      if (!journal.reserve(reservation)) {
+        let prior: ReturnType<PlanDispatchJournal['read']>;
+        try { prior = journal.read(planRef); }
+        catch { throw new ExistingPlanDispatch(journal.reconcile(planRef)); }
+        if (!prior) throw new ExistingPlanDispatch({ state: 'unknown', reason: 'Reservation disappeared during dispatch' });
+        if (prior.workspaceRoot !== reservation.workspaceRoot || prior.commonDir !== reservation.commonDir || prior.deliveryRef !== reservation.deliveryRef || prior.deliveryRepositoryPath !== reservation.deliveryRepositoryPath)
+          throw new Error('Plan dispatch workspace or delivery target conflicts with the existing attempt');
+        throw new ExistingPlanDispatch();
+      }
+    }
+    try {
     const taskDirs = ensureTaskDataDir(threadId, this.storageDir);
     let worktree: WorktreeInfo;
+    let gitWriteStarted = false;
     try {
       worktree = createTaskWorktree(
         repository,
         threadId,
         this.storageDir,
         taskDirs.artifactDir,
+        () => { gitWriteStarted = true; },
       );
     } catch (error) {
-      removeTaskDataDir(taskDirs.artifactDir, true);
+      if (planRef && journal && reservation) {
+        // Only an explicit pre-launch failure proves that no Git process was
+        // started. Never delete a possible worktree or infer process exit.
+        if (!gitWriteStarted &&
+            noTaskGitResources(repository, threadId, taskDirs.artifactDir, this.storageDir) &&
+            !this.taskStore.getTask(threadId) &&
+            removeTaskDataDir(taskDirs.artifactDir, true, threadId) &&
+            !fs.existsSync(taskDirs.artifactDir) &&
+            noTaskGitResources(repository, threadId, taskDirs.artifactDir, this.storageDir)) {
+          try { journal.recordNoSideEffects(reservation); } catch { /* Keep uncertain evidence. */ }
+        }
+      } else {
+        removeTaskDataDir(taskDirs.artifactDir, true);
+      }
       throw error;
     }
     const tempCandidate: DelegationThread = {
       taskTemplate,
+      ...(planRef ? { planRef: { ...planRef } } : {}),
       threadId,
       title: params.title || 'Untitled Delegation Task',
       initiatorAgent,
@@ -298,6 +404,7 @@ export class AsyncDispatcher {
       nextAction: 'END_TURN_AND_WAIT_FOR_CALLBACK',
       stopInstruction,
     };
+    } finally { if (planRef && journal) journal.end(planRef); }
   }
 
   private generateThreadId(d: Date): string {

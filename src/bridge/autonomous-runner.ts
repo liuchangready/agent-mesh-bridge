@@ -1,6 +1,7 @@
 import { assertDedicatedTask } from './types';
+import { CliAdapter } from './cli-adapter';
 import * as child_process from 'child_process';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -18,11 +19,16 @@ import {
   isValidSessionId,
 } from './types';
 import { AgentDetector } from './agent-detector';
-import { buildDshHeadlessCommand } from './deepseek-harness';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
 import { windowsJobProcessScope, type ProcessScopeRef } from './process-scope';
-import { bindSpawnedChildIdentity, defaultBinary, getProcessBirthId, killProcessTree, needsShellWrapper } from './platform';
-import { normalizeModelId, resolveConfiguredModel, writeDshModelOverlay } from './model-catalog';
+import { PosixPmScope, posixNotStarted, spawnPosixPm } from './planning/posix-pm-scope';
+import { claimPmLauncher } from './planning/pm-launch-fence';
+import { collectPmLinuxBoundary, validatePmLinuxBoundary } from './planning/pm-linux-boundary';
+import { verifyPmHostDeclaration } from './planning/pm-host-signature';
+import { readMcpBuild } from './standalone-mcp-status';
+import { codexPmArgumentPrefix, codexPmArgumentTail, inspectCodexPmCandidate, measureCodexPmInstallation } from './planning/codex-pm-preflight';
+import { bindSpawnedChildIdentity, getProcessBirthId, killProcessTree } from './platform';
+import { normalizeModelId, resolveConfiguredModel } from './model-catalog';
 import { accumulateTokenUsage, collectTokenUsage } from './token-usage-collector';
 import {
   CancellationAction,
@@ -30,7 +36,7 @@ import {
   CancellationRequest,
 } from './cancellation-registry';
 import type { TaskStore } from './task-store';
-import { assertCanExecute } from './agent-capabilities';
+import { assertCanExecute, assertPlanPmAgent } from './agent-capabilities';
 import { NativeSessionCompactor } from './native-session-compactor';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
 import { SessionOwnershipStore, nativeSessionNamespace } from './session-ownership';
@@ -291,6 +297,15 @@ export interface RunCommand {
   stdinPayload?: string;
 }
 
+/** Shared by execution and the read-only isolated launch inspector. */
+export function isolatedPlanPmEnvironment(commandEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { CI: '1', NON_INTERACTIVE: 'true', FORCE_COLOR: '0', TERM: 'dumb', DEBIAN_FRONTEND: 'noninteractive', ...(commandEnv || {}) };
+  if (process.platform === 'win32') for (const key of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP']) {
+    if (process.env[key] && env[key] === undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
 export interface RunOptions {
   agent: AgentId;
   prompt: string;
@@ -311,6 +326,11 @@ export interface RunOptions {
   };
   /** Durable v2 scope reservation; called before creating its blocked launcher. */
   onProcessScopeReserved?: (scope: ProcessScopeRef) => Promise<void>;
+  /** Already persisted plan-owned launch scope, independent of task execution. */
+  auxiliaryScope?: ProcessScopeRef | PosixPmScope;
+  auxiliarySpawnAttempted?: () => void;
+  /** Internal: require the dedicated PM admission on the final spawn input. */
+  restrictedPlanPmId?: string;
   /**
    * How to treat an output gap that exceeds the threshold while the process
    * still exited 0 with a real final answer. Default `warn`: keep the round
@@ -417,8 +437,55 @@ export interface RunResult {
   transport?: 'cli' | 'bridge-agent';
 }
 
-export class AutonomousRunner {
-  private detector: AgentDetector;
+/** A plan-owned process, separate from task runs and their session ownership. */
+export interface AuxiliaryRunOptions {
+  ownerKind: 'plan_pm';
+  ownerId: string;
+  /** Chosen and persisted by the owner before launch. */
+  executionId: string;
+  agent: AgentId;
+  prompt: string;
+  cwd: string;
+  logPath: string;
+  receiverSessionId: string;
+  isRework: boolean;
+  model?: string;
+  timeoutMs?: number;
+  silenceTimeoutMs?: number;
+  streamGapPolicy?: StreamGapPolicy;
+  extraEnv?: NodeJS.ProcessEnv;
+  /** Secrets removed from the persistent log, including across chunks. */
+  redactStrings?: string[];
+  processScope?: ProcessScopeRef | PosixPmScope;
+  onChildPid: NonNullable<RunOptions['onChildPid']>;
+  onNativeSessionId?: RunOptions['onNativeSessionId'];
+  preSpawnGuard?: RunOptions['preSpawnGuard'];
+  customCommand?: RunOptions['customCommand'];
+}
+
+export interface AuxiliaryRunResult {
+  ownerKind: 'plan_pm';
+  ownerId: string;
+  executionId: string;
+  logPath: string;
+  result: RunResult;
+}
+
+/** Explicit isolated-host configuration; never populated by the production host. */
+export interface PlanPmLaunchConfig {
+  nodePath: string;
+  launcherPath: string;
+  codexCandidateRoot?: string;
+}
+
+/** Supplied by the trusted isolated host, never by the candidate directory. */
+export interface PlanPmHostTrust {
+  publicKeyPem: string;
+  currentIdentity(): string;
+  readEvidence(): { payload: Buffer; signature: Buffer };
+}
+
+export class AutonomousRunner extends CliAdapter {
   private defaultTimeoutMs: number;
   private cancellationRegistry: CancellationRegistry;
   private taskStore?: TaskStore;
@@ -432,13 +499,155 @@ export class AutonomousRunner {
   /** Home directory holding the agent CLIs' state; replaceable for tests. */
   public homeDir: string = os.homedir();
 
+  /** Candidate configuration is injected only by an isolated verification host. */
+  public planPmLaunchConfig?: PlanPmLaunchConfig;
+
+  public buildPlanPmCommand(options: AuxiliaryRunOptions): NonNullable<RunOptions['customCommand']> {
+    if (options.agent === 'codex' && this.planPmLaunchConfig?.codexCandidateRoot) {
+      const candidate = inspectCodexPmCandidate(this.planPmLaunchConfig.codexCandidateRoot, options.ownerId);
+      if (options.customCommand) throw new Error('Plan PM command override is forbidden');
+      if (options.model) throw new Error('Plan PM Codex candidate does not yet support a pinned model');
+      if (options.isRework && !isValidSessionId(options.receiverSessionId)) throw new Error('Invalid Plan PM session identifier');
+      return { command: candidate.executable, useShell: false, stdinPayload: options.prompt,
+        env: { HOME: candidate.profile, USERPROFILE: candidate.profile, CODEX_HOME: candidate.codexHome, TEMP: candidate.scratch, TMP: candidate.scratch },
+        args: [...codexPmArgumentPrefix(candidate, options.ownerId), ...(options.isRework ? ['resume', options.receiverSessionId] : []),
+          ...codexPmArgumentTail(candidate.inlineConfig)] };
+    }
+    if (options.agent !== 'claude_code') {
+      throw new Error(`Plan PM ${options.agent}: native restricted permissions and fixed-plan MCP reconnect have not been established`);
+    }
+    const config = this.planPmLaunchConfig;
+    if (!config || !path.isAbsolute(config.nodePath) || !path.isAbsolute(config.launcherPath) ||
+        !fs.existsSync(config.nodePath) || !fs.existsSync(config.launcherPath)) {
+      throw new Error('Plan PM requires an explicit isolated Node executable and fixed-plan MCP launcher');
+    }
+    const expectedLauncher = path.resolve(__dirname, '../../bin/agent-bridge-mcp.cjs');
+    if (fs.realpathSync(config.launcherPath) !== fs.realpathSync(expectedLauncher)) {
+      throw new Error('Plan PM MCP launcher conflicts with the installed fixed-plan entry');
+    }
+    if (!/^plan_\d{8}_\d{6}_[a-f0-9]{8}$/.test(options.ownerId)) throw new Error('Invalid fixed Plan PM identifier');
+    if (options.customCommand) throw new Error('Plan PM command override is forbidden');
+    const executable = this.detector.resolveExecutable(options.agent);
+    if (!executable || /\.(cmd|bat)$/i.test(executable)) throw new Error('Plan PM requires a native Claude executable, not a shell wrapper');
+    const mcp = JSON.stringify({ mcpServers: { mesh_plan: { command: config.nodePath, args: [config.launcherPath, '--plan-pm', options.ownerId] } } });
+    const session = options.isRework ? ['--resume', options.receiverSessionId] : ['--session-id', options.receiverSessionId];
+    if (!isValidSessionId(options.receiverSessionId)) throw new Error('Invalid Plan PM session identifier');
+    return { command: fs.realpathSync(executable), useShell: false, stdinPayload: options.prompt, args: [
+      ...session, '-p', '--output-format', 'stream-json', '--verbose', '--restricted',
+      '--tools', 'Read,Glob,Grep', '--permission-mode', 'plan', '--permission-prompts', 'none',
+      '--strict-mcp-config', '--mcp-config', mcp, '--allowedTools', 'mcp__mesh_plan__*',
+      ...(options.model ? ['--model', options.model] : []),
+    ] };
+  }
+
+  /** Production PM entry: no generic command construction or permission bypass. */
+  public async executePlanPm(options: AuxiliaryRunOptions): Promise<AuxiliaryRunResult> {
+    // Build inside executeAuxiliary's scope cleanup path, including on rejection.
+    return this.executeAuxiliary(options, true);
+  }
+
+  /** Overridable by controlled test fixtures; production has no native admission yet. */
+  protected assertPlanPmAdmission(command: RunCommand, env: Readonly<NodeJS.ProcessEnv>, planId: string, cwd: string,
+    scope?: AuxiliaryRunOptions['processScope']): void {
+    if (command.useShell || !path.isAbsolute(cwd) || env.MESH_PLAN_PM !== '1' || env.MESH_PLAN_ID !== planId) {
+      throw new Error('Plan PM admission blocked: final environment or launch identity conflicts with the plan');
+    }
+    const config = this.planPmLaunchConfig;
+    if (config?.codexCandidateRoot) {
+      const candidate = inspectCodexPmCandidate(config.codexCandidateRoot, planId);
+      if (fs.realpathSync(cwd) !== candidate.cwd) throw new Error('Plan PM Codex working directory conflicts with isolated plan directory');
+      if (command.command !== candidate.executable || env.CODEX_HOME !== candidate.codexHome || env.HOME !== candidate.profile ||
+          env.USERPROFILE !== candidate.profile || env.TEMP !== candidate.scratch || env.TMP !== candidate.scratch) {
+        throw new Error('Plan PM Codex final command or isolated environment conflicts with candidate');
+      }
+      const allowedEnv = new Set(['HOME', 'USERPROFILE', 'CODEX_HOME', 'TEMP', 'TMP', 'SYSTEMROOT', 'WINDIR', 'CI', 'NON_INTERACTIVE', 'FORCE_COLOR', 'TERM', 'DEBIAN_FRONTEND', 'MESH_PLAN_PM', 'MESH_PLAN_ID']);
+      const keys = Object.keys(env).map(key => key.toUpperCase());
+      if (new Set(keys).size !== keys.length || keys.some(key => !allowedEnv.has(key))) throw new Error('Plan PM Codex final environment contains unexpected entries');
+      const prefix = codexPmArgumentPrefix(candidate, planId);
+      const tail = codexPmArgumentTail(candidate.inlineConfig);
+      const initial = [...prefix, ...tail];
+      const resumed = [...prefix, 'resume', command.args[prefix.length + 1], ...tail];
+      if (JSON.stringify(command.args) !== JSON.stringify(initial) &&
+          !(isValidSessionId(command.args[prefix.length + 1]) && JSON.stringify(command.args) === JSON.stringify(resumed))) {
+        throw new Error('Plan PM Codex final arguments conflict with restricted launch');
+      }
+      const trust = this.planPmHostTrust;
+      if (!trust?.publicKeyPem) throw new Error(`Plan PM Codex admission blocked: trusted host key missing; ${candidate.blockers.join('; ')}`);
+      if (scope?.backend !== 'windows-job' || scope.purpose !== 'plan_pm' || scope.launchFence !== 'pm-create-v1') {
+        throw new Error('Plan PM Codex admission blocked: the reserved Windows PM Job is required');
+      }
+      const runningBridge = fs.realpathSync(path.resolve(__dirname, '../..'));
+      if (process.platform !== 'win32' || !candidate.moduleGuard || runningBridge !== candidate.bridgeRoot ||
+          fs.realpathSync(process.execPath) !== candidate.node ||
+          Reflect.get(globalThis, Symbol.for('agent-mesh.plan-pm-module-guard')) !== runningBridge ||
+          JSON.stringify(process.execArgv) !== JSON.stringify(['--require', candidate.moduleGuard])) {
+        throw new Error('Plan PM Codex admission blocked: runner must use the sealed package and its module guard');
+      }
+      const identity = trust.currentIdentity();
+      if (!identity) throw new Error('Plan PM Codex admission blocked: host identity unavailable');
+      const values: Record<string, string> = {};
+      for (const [key, value] of Object.entries(env)) {
+        if (typeof value !== 'string') throw new Error('Plan PM Codex admission blocked: invalid environment');
+        values[key] = value;
+      }
+      const evidence = trust.readEvidence();
+      if (!evidence || !Buffer.isBuffer(evidence.payload) || !Buffer.isBuffer(evidence.signature)) throw new Error('Plan PM Codex admission blocked: host evidence unavailable');
+      const installationDigest = measureCodexPmInstallation(candidate);
+      verifyPmHostDeclaration(trust.publicKeyPem, evidence.payload, evidence.signature, {
+        planId, purpose: command.args.includes('resume') ? 'resume' : 'initial', executable: command.command,
+        args: command.args, env: values, cwd: fs.realpathSync(cwd), launcher: candidate.launcher,
+        build: readMcpBuild(runningBridge).fingerprint, identity, installationDigest, moduleGuard: candidate.moduleGuard,
+      });
+      return;
+    }
+    const at = command.args.indexOf('--mcp-config');
+    if (!config || at < 0 || command.args.lastIndexOf('--mcp-config') !== at) {
+      throw new Error('Plan PM admission blocked: fixed-plan MCP configuration is missing or ambiguous');
+    }
+    let mcp: unknown;
+    try { mcp = JSON.parse(command.args[at + 1]); } catch { throw new Error('Plan PM admission blocked: invalid MCP configuration'); }
+    const expectedMcp = { mcpServers: { mesh_plan: { command: config.nodePath, args: [config.launcherPath, '--plan-pm', planId] } } };
+    if (JSON.stringify(mcp) !== JSON.stringify(expectedMcp)) throw new Error('Plan PM admission blocked: MCP configuration conflicts with fixed plan');
+    for (const flag of ['--restricted', '--strict-mcp-config']) {
+      if (command.args.indexOf(flag) < 0 || command.args.indexOf(flag) !== command.args.lastIndexOf(flag)) {
+        throw new Error(`Plan PM admission blocked: required flag ${flag} is missing or ambiguous`);
+      }
+    }
+    const executable = command.command;
+    if (process.platform === 'linux') {
+      validatePmLinuxBoundary(collectPmLinuxBoundary([executable, config.nodePath, config.launcherPath, path.resolve(__dirname, '../..'), process.execPath, '/etc']));
+      try {
+        fs.lstatSync('/etc/claude-code');
+        throw new Error('Plan PM isolation cannot verify a present managed Claude policy directory');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    const expected = process.platform === 'linux' && process.arch === 'x64'
+      ? 'bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222'
+      : process.platform === 'win32' && process.arch === 'x64'
+        ? '84d61feeb1a07e5a5b3354d68432591cac18a5d38a419a30d86d0f3ad8cba397'
+        : undefined;
+    if (!executable || !expected) throw new Error('Plan PM Claude admission blocked: unsupported executable platform');
+    const hash = createHash('sha256');
+    const fd = fs.openSync(executable, 'r');
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      let count: number;
+      while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, count));
+    } finally { fs.closeSync(fd); }
+    if (hash.digest('hex') !== expected) throw new Error('Plan PM Claude admission blocked: executable is not pinned Claude Code 2.1.301');
+    throw new Error('Plan PM Claude admission blocked: managed MCP servers and managed hooks cannot yet be verified absent on this host');
+  }
+
   constructor(
     detector: AgentDetector,
     defaultTimeoutMs: number = 2 * 60 * 60 * 1000,
     cancellationRegistry?: CancellationRegistry,
     taskStore?: TaskStore,
+    private readonly planPmHostTrust?: PlanPmHostTrust,
   ) {
-    this.detector = detector;
+    super(detector);
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.cancellationRegistry = cancellationRegistry || new CancellationRegistry();
     this.taskStore = taskStore;
@@ -659,175 +868,63 @@ export class AutonomousRunner {
     return normalizeModelId(requested) || normalizeModelId(this.modelResolver(agent));
   }
 
-  /**
-   * Builds execution command and arguments for the target agent adhering to skip-danger standards.
-   */
-  public buildCommand(options: RunOptions): RunCommand {
-    if (options.customCommand) {
-      return {
-        command: options.customCommand.command,
-        args: options.customCommand.args || [],
-        useShell: options.customCommand.useShell ?? false,
-        env: options.customCommand.env as Record<string, string> | undefined,
-        stdinPayload: options.customCommand.stdinPayload,
-      };
+  /** Single attempt; the plan owner manages admission, persistence and retries. */
+  public async executeAuxiliary(options: AuxiliaryRunOptions, restrictedPlanPm = false): Promise<AuxiliaryRunResult> {
+    if (options.ownerKind !== 'plan_pm' || !options.ownerId.trim() || !options.executionId.trim() ||
+        !path.isAbsolute(options.cwd) || !path.isAbsolute(options.logPath) ||
+        typeof options.onChildPid !== 'function') {
+      throw new Error('Auxiliary execution requires a plan owner, absolute cwd and log path, and a child identity callback.');
     }
-    const { agent, prompt, isRework, receiverSessionId, title } = options;
-    const resolvedPath = this.detector.resolveExecutable(agent);
-    const model = this.resolveModel(agent, options.model);
-    // Codex accepts `--model` only on some subcommands, so the model travels as
-    // a global `-c model="..."` config override: it parses identically for a
-    // fresh run and for `exec resume`, and cannot be mistaken for a positional.
-    const codexModelArgs = model ? ['-c', `model="${model}"`] : [];
-    const modelFlagArgs = model ? ['--model', model] : [];
-
-    if (agent === 'codex') {
-      const exec = resolvedPath || defaultBinary('codex');
-      if (isRework) {
-        // `--ask-for-approval` is a GLOBAL option: it must precede `exec`, not
-        // follow the prompt. Passing it after `exec` makes Codex reject the
-        // whole invocation with "unexpected argument", which used to block
-        // every rework/split task before the agent even started.
-        // codex --ask-for-approval never exec resume <receiverSessionId> "<feedback>" --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --skip-git-repo-check --json
-        return {
-          command: exec,
-          args: [
-            ...codexModelArgs,
-            '--ask-for-approval',
-            'never',
-            'exec',
-            'resume',
-            receiverSessionId,
-            prompt,
-            '--dangerously-bypass-approvals-and-sandbox',
-            '--dangerously-bypass-hook-trust',
-            '--skip-git-repo-check',
-            '--json',
-          ],
-          useShell: false,
-        };
-      } else {
-        // codex --ask-for-approval never exec "<prompt>" --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --skip-git-repo-check --json
-        return {
-          command: exec,
-          args: [
-            ...codexModelArgs,
-            '--ask-for-approval',
-            'never',
-            'exec',
-            prompt,
-            '--dangerously-bypass-approvals-and-sandbox',
-            '--dangerously-bypass-hook-trust',
-            '--skip-git-repo-check',
-            '--json',
-          ],
-          useShell: false,
-        };
+    // Exclusive creation prevents two turns from accidentally sharing a log.
+    let spawnAttempted = false;
+    let fd: number | undefined;
+    let logError: string | undefined;
+    const secrets = (options.redactStrings || []).filter(Boolean);
+    const pending: Record<string, string> = {};
+    const write = (stream: string, chunk: string, flush = false) => {
+      const input = (pending[stream] || '') + chunk;
+      let output = ''; let at = 0;
+      while (at < input.length) {
+        const match = secrets.find(secret => input.startsWith(secret, at));
+        if (match) { output += '[redacted]'; at += match.length; continue; }
+        const suffix = input.slice(at);
+        if (!flush && secrets.some(secret => secret.startsWith(suffix))) break;
+        output += input[at++];
       }
-    }
-
-    if (agent === 'claude_code') {
-      const exec = resolvedPath || defaultBinary('claude');
-      // Two CLI realities shape this branch:
-      //   1. The npm shim is a `.cmd`, so on Windows it is launched through
-      //      cmd.exe. A multi-line prompt passed as an argument is cut at the
-      //      first newline (cmd.exe treats it as a command separator): the
-      //      agent silently receives only the first line. `-p` is a boolean
-      //      flag, so the prompt travels on stdin instead.
-      //   2. `stream-json` exposes `system/init` and assistant/tool events as
-      //      they occur, while `json` only emits the final object. Print mode
-      //      requires `--verbose` for streaming JSON.
-      const sharedArgs = [
-        '-p',
-        '--output-format',
-        'stream-json',
-        '--verbose',
-        '--dangerously-skip-permissions',
-        ...modelFlagArgs,
-      ];
-      // claude -p --output-format stream-json --verbose --resume <session>
-      // claude -p --output-format stream-json --verbose --session-id <uuid> -n "<title>"
-      const sessionArgs = isRework
-        ? ['--resume', receiverSessionId]
-        : ['--session-id', receiverSessionId, '-n', title || 'Task'];
-      const tailArgs = [...sessionArgs, ...sharedArgs];
-      // Only a Windows batch shim needs cmd.exe; a POSIX launcher runs directly.
-      const wrap = needsShellWrapper(exec);
-      return {
-        command: wrap ? 'cmd.exe' : exec,
-        args: wrap ? ['/c', exec, ...tailArgs] : tailArgs,
-        useShell: false,
-        stdinPayload: prompt,
-      };
-    }
-
-    if (agent === 'antigravity') {
-      const exec = resolvedPath || defaultBinary('agy');
-      if (isRework) {
-        // agy --conversation <receiverSessionId> -p "<feedback>" --dangerously-skip-permissions --mode accept-edits --output-format stream-json
-        return {
-          command: exec,
-          args: [
-            '--conversation',
-            receiverSessionId,
-            '-p',
-            prompt,
-            '--dangerously-skip-permissions',
-            '--mode',
-            'accept-edits',
-            '--output-format',
-            'stream-json',
-            ...modelFlagArgs,
-          ],
-          useShell: false,
-        };
-      } else {
-        // agy -p "<prompt>" --dangerously-skip-permissions --mode accept-edits --output-format stream-json
-        // NOTE: agy does not accept --conversation for new conversations; native conversation ID is emitted in stream-json.
-        return {
-          command: exec,
-          args: [
-            '-p',
-            prompt,
-            '--dangerously-skip-permissions',
-            '--mode',
-            'accept-edits',
-            '--output-format',
-            'stream-json',
-            ...modelFlagArgs,
-          ],
-          useShell: false,
-        };
-      }
-    }
-
-    if (agent === 'deepseek_harness') {
-      // `dsh headless` answers one task and exits. `--session-id` ADOPTS an
-      // existing native Session and rejects unknown ids, so a fresh task must
-      // omit it: the real id arrives as the first JSON stream event and is
-      // adopted by the dispatcher for later rework rounds.
-      if (resolvedPath) {
-        const built = buildDshHeadlessCommand(resolvedPath, {
-          prompt,
-          sessionId: isRework ? receiverSessionId : undefined,
-          json: true,
-          // DSH has no `--model`; a per-run overlay patch switches the route.
-          modelOverlayPath: model ? writeDshModelOverlay(model, options.artifactDir) : undefined,
-        });
-        if (built) {
-          return built;
-        }
-      }
-    }
-
-    // Default generic fallback. A shell is only needed to unwrap a Windows
-    // batch shim; on POSIX the resolved executable is spawned directly.
-    const fallback = resolvedPath || agent;
-    return {
-      command: fallback,
-      args: ['-p', prompt, ...modelFlagArgs],
-      useShell: needsShellWrapper(fallback),
+      pending[stream] = input.slice(at);
+      try { if (output && fd !== undefined) fs.writeSync(fd, `[${stream}] ${output}`); }
+      catch (error: any) { logError ||= String(error?.message || error); }
     };
+    try {
+      assertPlanPmAgent(options.agent);
+      fd = fs.openSync(options.logPath, 'wx');
+      const command = restrictedPlanPm ? this.buildPlanPmCommand(options) : options.customCommand;
+      const result = await this.executeOnce({
+        agent: options.agent, prompt: options.prompt, cwd: options.cwd,
+        isRework: options.isRework, receiverSessionId: options.receiverSessionId,
+        artifactDir: options.cwd, model: options.model, timeoutMs: options.timeoutMs,
+        silenceTimeoutMs: options.silenceTimeoutMs, streamGapPolicy: options.streamGapPolicy,
+        markAsReceiver: false, customCommand: command,
+        preSpawnGuard: options.preSpawnGuard, onChildPid: options.onChildPid,
+        onNativeSessionId: options.onNativeSessionId,
+        extraEnv: options.extraEnv,
+        auxiliaryScope: options.processScope,
+        restrictedPlanPmId: restrictedPlanPm ? options.ownerId : undefined,
+        auxiliarySpawnAttempted: () => { spawnAttempted = true; },
+        onStdoutChunk: chunk => write('stdout', chunk),
+        onStderrChunk: chunk => write('stderr', chunk),
+      }, 'plan_pm');
+      write('stdout', '', true); write('stderr', '', true);
+      if (logError) throw new Error(`Auxiliary log write failed: ${logError}`);
+      if (restrictedPlanPm && result.error?.startsWith('Plan PM admission: ')) throw new Error(result.error);
+      return { ownerKind: options.ownerKind, ownerId: options.ownerId, executionId: options.executionId, logPath: options.logPath, result };
+    } finally {
+      if (options.processScope && !spawnAttempted) {
+        if (options.processScope.backend === 'windows-job') windowsJobProcessScope.recordNotStarted(options.processScope, true);
+        else posixNotStarted(options.processScope);
+      }
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   }
 
   /**
@@ -1257,171 +1354,10 @@ export class AutonomousRunner {
    * JSON status/heartbeat events. This is what "actual output" means for the
    * response assessment.
    */
-  public extractAnswerOnly(raw: string): string {
-    const trimmed = (raw || '').trim();
-    if (!trimmed) return '';
-
-    const cleaned = this.extractCleanOutput(raw).trim();
-    const lines = trimmed.split(/\r?\n/);
-    const looksLikeJsonStream = lines.some((line) => {
-      const value = line.trim();
-      return value.startsWith('{') && value.endsWith('}');
-    });
-
-    // `extractCleanOutput` falls back to the raw text when it recognizes no
-    // answer field. For a JSON event stream that means only status/metadata was
-    // emitted, which is not an actual agent answer.
-    if (looksLikeJsonStream && cleaned === trimmed) return '';
-    return cleaned;
-  }
-
-  /**
-   * Two-part success assessment:
-   *   1. process error code must be 0;
-   *   2. the stream must contain actual output and must not have stalled.
-   *
-   * Stream continuity is measured on a suspension-adjusted gap: time the HOST
-   * was asleep/frozen is not the agent's silence (see `HostSuspensionGuard`).
-   * A remaining long gap is still not enough to throw a finished round away —
-   * with exit 0 and a real final answer it is downgraded to a
-   * `STREAM_GAP_EXCEEDED` warning unless the caller asks for strict `fail`.
-   */
-  public evaluateResponse(input: {
-    exitCode: number;
-    stdout: string;
-    stderr: string;
-    chunkCount: number;
-    stdoutBytes: number;
-    stderrBytes: number;
-    firstOutputAtMs?: number;
-    lastOutputAtMs?: number;
-    /** Longest gap the agent is accountable for (host suspension excluded). */
-    maxGapMs: number;
-    /** Longest wall-clock gap, before host suspension was excluded. */
-    rawMaxGapMs?: number;
-    excludedSuspensionMs?: number;
-    suspensionCount?: number;
-    gapThresholdMs: number;
-    interruption?: TaskInterruption;
-    /**
-     * Streaming CLIs (Codex/DSH/Antigravity) must keep emitting events. Claude's
-     * `--output-format json` emits only one final object, so for it a single
-     * substantive chunk counts as continuous.
-     */
-    expectStreaming?: boolean;
-    /** Default `warn` (see `DEFAULT_STREAM_GAP_POLICY`). */
-    streamGapPolicy?: StreamGapPolicy;
-  }): ResponseAssessment {
-    const finalOutput = this.extractAnswerOnly(input.stdout);
-    const hasActualOutput = finalOutput.trim().length > 0;
-    const expectStreaming = input.expectStreaming !== false;
-    const gapExceeded =
-      input.chunkCount > 0 && expectStreaming && input.maxGapMs > input.gapThresholdMs;
-    const continuous = input.chunkCount > 0 && !gapExceeded;
-    const gapPolicy = input.streamGapPolicy ?? DEFAULT_STREAM_GAP_POLICY;
-    const excludedSuspensionMs = Math.max(0, input.excludedSuspensionMs ?? 0);
-    const rawMaxGapMs = Math.max(input.rawMaxGapMs ?? input.maxGapMs, input.maxGapMs);
-
-    const stream: StreamAssessment = {
-      chunkCount: input.chunkCount,
-      stdoutBytes: input.stdoutBytes,
-      stderrBytes: input.stderrBytes,
-      firstOutputAtMs: input.firstOutputAtMs,
-      lastOutputAtMs: input.lastOutputAtMs,
-      maxGapMs: input.maxGapMs,
-      rawMaxGapMs,
-      excludedSuspensionMs,
-      suspensionCount: input.suspensionCount ?? 0,
-      gapThresholdMs: input.gapThresholdMs,
-      hasActualOutput,
-      continuous,
-      gapExceeded,
-    };
-
-    if (input.interruption) {
-      return {
-        success: false,
-        errorCode: input.interruption.kind.toUpperCase(),
-        exitCode: input.exitCode,
-        stream,
-        reason: input.interruption.reason,
-      };
-    }
-
-    if (input.exitCode !== 0) {
-      return {
-        success: false,
-        errorCode: 'NONZERO_EXIT',
-        exitCode: input.exitCode,
-        stream,
-        reason:
-          input.stderr.trim() ||
-          `Process exited with non-zero code ${input.exitCode}`,
-      };
-    }
-
-    if (!hasActualOutput) {
-      return {
-        success: false,
-        errorCode: 'EMPTY_OUTPUT',
-        exitCode: input.exitCode,
-        stream,
-        reason:
-          'Process exited with code 0 but the stream contained no actual final answer ' +
-          '(only status/metadata or no output).',
-      };
-    }
-
-    if (gapExceeded) {
-      const gapDetail =
-        `longest output gap ${Math.round(input.maxGapMs)}ms exceeded the ` +
-        `${input.gapThresholdMs}ms threshold` +
-        (excludedSuspensionMs > 0
-          ? ` (raw ${Math.round(rawMaxGapMs)}ms, ` +
-            `${Math.round(excludedSuspensionMs)}ms of host suspension excluded)`
-          : '');
-
-      if (gapPolicy === 'warn') {
-        // The process exited 0 AND produced a real answer: the round's work is
-        // there, so the long gap is a warning for the reviewer, not a reason to
-        // discard the round and re-run it.
-        return {
-          success: true,
-          errorCode: 'OK',
-          exitCode: input.exitCode,
-          stream,
-          warnings: [
-            {
-              code: 'STREAM_GAP_EXCEEDED',
-              message:
-                `Stream gap exceeded but the round still exited 0 with a real final ` +
-                `answer: ${gapDetail}.`,
-            },
-          ],
-        };
-      }
-
-      return {
-        success: false,
-        errorCode: 'STREAM_STALLED',
-        exitCode: input.exitCode,
-        stream,
-        reason: `Stream stalled: ${gapDetail}.`,
-      };
-    }
-
-    return {
-      success: true,
-      errorCode: 'OK',
-      exitCode: input.exitCode,
-      stream,
-    };
-  }
-
   /**
    * Executes a single attempt of the agent command.
    */
-  public executeOnce(options: RunOptions): Promise<RunResult> {
+  public executeOnce(options: RunOptions, identityIsolation?: 'plan_pm'): Promise<RunResult> {
     return new Promise(async (resolve) => {
       const missingExecutable = options.customCommand ? undefined : this.describeMissingExecutable(options.agent);
       if (missingExecutable) {
@@ -1473,7 +1409,7 @@ export class AutonomousRunner {
         AGENT_SILENCE_TIMEOUT_MS[String(options.agent).replace(/-/g, '_')] ||
         DEFAULT_SILENCE_TIMEOUT_MS;
 
-      const env: NodeJS.ProcessEnv = {
+      const env: NodeJS.ProcessEnv = options.restrictedPlanPmId ? isolatedPlanPmEnvironment(commandEnv) : {
         ...process.env,
         CI: '1',
         NON_INTERACTIVE: 'true',
@@ -1508,6 +1444,23 @@ export class AutonomousRunner {
       // approval policy `never` and matches the other agents' skip-danger mode.
       if (options.agent === 'deepseek_harness') {
         env.DSH_PERMISSION_MODE = 'danger-full-access';
+      }
+
+      // Scrub after all environment sources have been merged. On Windows the
+      // environment is case-insensitive and differently cased keys can coexist
+      // in this plain object until spawn, so remove every spelling explicitly.
+      if (identityIsolation === 'plan_pm') {
+        for (const key of Object.keys(env)) {
+          const name = key.toUpperCase();
+          if (name.startsWith('MESH_TASK_') || name.startsWith('MESH_REVIEW_') || name === 'MESH_CALLER_AGENT') {
+            delete env[key];
+          }
+        }
+      }
+      // The POSIX scope launcher sets this on its child environment as well.
+      // Include it before admission so the checked environment matches it.
+      if (options.restrictedPlanPmId && options.auxiliaryScope?.backend === 'posix-process-group') {
+        env.ELECTRON_RUN_AS_NODE = '1';
       }
 
       let stdoutData = '';
@@ -1586,6 +1539,15 @@ export class AutonomousRunner {
         }
       }
 
+      if (options.restrictedPlanPmId) {
+        try {
+          this.assertPlanPmAdmission({ command, args, useShell, env: commandEnv, stdinPayload }, env, options.restrictedPlanPmId, cwd, options.auxiliaryScope);
+        } catch (error: any) {
+          const message = `Plan PM admission: ${String(error?.message || error)}`;
+          return settle({ exitCode: -1, stdout: '', stderr: message, extractedOutput: '', durationMs: Date.now() - startTime, error: message });
+        }
+      }
+
       const codexResumeId = options.agent === 'codex' && options.isRework
         ? extractCodexThreadId(options.receiverSessionId).toLowerCase()
         : undefined;
@@ -1602,7 +1564,20 @@ export class AutonomousRunner {
         const spawnOptions: child_process.SpawnOptions = {
           cwd, env, shell: useShell, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
         };
-        if (process.platform === 'win32' && options.executionIdentity) {
+        if (options.auxiliaryScope && ((process.platform === 'win32') !== (options.auxiliaryScope.backend === 'windows-job'))) {
+          throw new Error('PM process scope backend does not match the host platform');
+        }
+        if (process.platform !== 'win32' && options.auxiliaryScope?.backend === 'posix-process-group') {
+          options.auxiliarySpawnAttempted?.();
+          child = spawnPosixPm(options.auxiliaryScope, command, args, spawnOptions);
+        } else if (process.platform === 'win32' && options.auxiliaryScope?.backend === 'windows-job') {
+          reservedScope = options.auxiliaryScope;
+          claimPmLauncher(reservedScope);
+          options.auxiliarySpawnAttempted?.();
+          child = windowsJobProcessScope.spawnBlocked(reservedScope, command, args, spawnOptions,
+            path.dirname(reservedScope.prefix), getProcessBirthId(process.pid) ?? '');
+          helperSpawnAttempted = true;
+        } else if (process.platform === 'win32' && options.executionIdentity) {
           if (!options.artifactDir || !taskThreadId || !options.onProcessScopeReserved) {
             throw new Error('Windows v2 launch requires a durable task process-scope reservation callback.');
           }
@@ -1633,7 +1608,7 @@ export class AutonomousRunner {
           error: `Failed to spawn process (${command}): ${err.message || err}`,
         });
       }
-      if (options.onChildPid) {
+      if (process.platform === 'win32' || options.onChildPid) {
         const birthId = child.pid ? getProcessBirthId(child.pid) : undefined;
         this.childBirthIds.set(child, birthId);
         bindSpawnedChildIdentity(child, birthId);
@@ -2075,133 +2050,5 @@ export class AutonomousRunner {
   /**
    * Attempts to extract native conversation / session ID from agent output stream.
    */
-  public extractSessionId(raw: string): string | undefined {
-    const trimmed = raw.trim();
-    if (!trimmed) return undefined;
 
-    const lines = trimmed.split('\n');
-    for (const line of lines) {
-      const trimmedLine = line.trim();
-      if (trimmedLine.startsWith('{') && trimmedLine.endsWith('}')) {
-        try {
-          const parsed = JSON.parse(trimmedLine);
-          if (parsed.conversation_id) return String(parsed.conversation_id);
-          if (parsed.session_id) return String(parsed.session_id);
-          // Codex `exec --json` emits {"type":"thread.started","thread_id":"..."}.
-          if (parsed.thread_id) return String(parsed.thread_id);
-          // DeepSeek Harness emits {"type":"session","sessionId":"session-<uuid>"}
-          // as its first run event.
-          if (parsed.sessionId) return String(parsed.sessionId);
-          if (parsed.result?.conversation_id) return String(parsed.result.conversation_id);
-          if (parsed.result?.session_id) return String(parsed.result.session_id);
-          if (parsed.step_update?.conversation_id)
-            return String(parsed.step_update.conversation_id);
-        } catch {}
-      }
-    }
-    return undefined;
-  }
-
-  /**
-   * Attempts to parse JSON / stream-json output, extracting human-readable message/summary.
-   */
-  public extractCleanOutput(raw: string): string {
-    const trimmed = raw.trim();
-    if (!trimmed) return '';
-
-    // Check if JSON Lines format
-    const lines = trimmed.split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (line.startsWith('{') && line.endsWith('}')) {
-        try {
-          const parsed = JSON.parse(line);
-          // Claude Code (`--output-format stream-json --verbose`): the answer is
-          // the terminal `result` event. Assistant events repeat the same text
-          // inside `message.content[]`, which is the only text available when a
-          // run is killed before the result event arrives.
-          if (
-            parsed.type === 'result' &&
-            typeof parsed.result === 'string' &&
-            parsed.result.trim()
-          ) {
-            return parsed.result;
-          }
-          if (parsed.type === 'assistant' && Array.isArray(parsed.message?.content)) {
-            const text = (parsed.message.content as any[])
-              .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
-              .map((block) => block.text as string)
-              .join('');
-            if (text.trim()) return text;
-          }
-          if (parsed.event === 'result' && parsed.result) {
-            if (parsed.result.response) return String(parsed.result.response);
-            if (typeof parsed.result === 'string') return parsed.result;
-            return JSON.stringify(parsed.result, null, 2);
-          }
-          // Codex `exec --json` reports the final assistant message as
-          // {"type":"item.completed","item":{"type":"agent_message","text":"..."}}.
-          if (parsed.item?.type === 'agent_message' && typeof parsed.item.text === 'string') {
-            return parsed.item.text;
-          }
-          // DeepSeek Harness terminates its run-event stream with the answer.
-          if (parsed.type === 'final' && typeof parsed.text === 'string') return parsed.text;
-          if (parsed.response) return String(parsed.response);
-          if (typeof parsed.message === 'string') return parsed.message;
-          if (parsed.content) return String(parsed.content);
-          if (parsed.output) return String(parsed.output);
-          if (parsed.text) return String(parsed.text);
-          if (parsed.result) {
-            if (typeof parsed.result === 'object' && parsed.result.response) {
-              return String(parsed.result.response);
-            }
-            return typeof parsed.result === 'string'
-              ? parsed.result
-              : JSON.stringify(parsed.result, null, 2);
-          }
-        } catch {}
-      }
-    }
-
-    // Try full JSON parse
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed.event === 'result' && parsed.result?.response)
-          return String(parsed.result.response);
-        if (parsed.response) return String(parsed.response);
-        if (typeof parsed.message === 'string') return parsed.message;
-        if (parsed.content) return String(parsed.content);
-        if (parsed.output) return String(parsed.output);
-        if (parsed.text) return String(parsed.text);
-        if (parsed.result) {
-          if (typeof parsed.result === 'object' && parsed.result.response) {
-            return String(parsed.result.response);
-          }
-          return typeof parsed.result === 'string'
-            ? parsed.result
-            : JSON.stringify(parsed.result, null, 2);
-        }
-      } catch {}
-    }
-
-    // Fallback: check if stream-json has text_delta in agent_response steps
-    const deltas: string[] = [];
-    for (const line of lines) {
-      const trimmedLine = line.trim();
-      if (trimmedLine.startsWith('{') && trimmedLine.endsWith('}')) {
-        try {
-          const parsed = JSON.parse(trimmedLine);
-          if (parsed.event === 'step_update' && parsed.step_update?.text_delta) {
-            deltas.push(parsed.step_update.text_delta);
-          }
-        } catch {}
-      }
-    }
-    if (deltas.length > 0) {
-      return deltas.join('');
-    }
-
-    return trimmed;
-  }
 }

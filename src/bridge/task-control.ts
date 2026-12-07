@@ -20,7 +20,7 @@ import { gitOutput } from './git-worktree';
 import { MeshFileLock, meshMergeLockPath, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, type NativeMergeRunIdentity } from './mesh-file-lock';
 import { mergeLockProtocolStatus } from './merge-lock-protocol';
 import { ExecutionController } from './execution-controller';
-import { getProcessBirthId, killPidTree } from './platform';
+import { getProcessBirthId, killPidTree, killProcessTree } from './platform';
 import { probeProcessIdentity } from './platform';
 import { assessRunLaunchEvidence } from './process-binding';
 import { windowsJobFinished } from './windows-job';
@@ -105,9 +105,10 @@ export class TaskControlService {
       child.once('error', (failure) => { error = failure; });
       child.once('close', (code) => resolve({ code, error }));
     });
+    let birthId: string | undefined;
     try {
       if (!child.pid) throw new Error('Protected cleanup Git launcher did not receive a PID.');
-      const birthId = getProcessBirthId(child.pid);
+      birthId = getProcessBirthId(child.pid);
       if (!birthId) throw new Error('Protected cleanup Git launcher identity could not be verified.');
       for (const lock of locks) await lock.attachChildPid(child.pid, undefined, birthId);
       child.stdin!.end('1');
@@ -116,7 +117,10 @@ export class TaskControlService {
       return Buffer.concat(stdout).toString().trim();
     } catch (error) {
       if (child.pid) child.stdin?.destroy();
-      if (child.pid) killPidTree(child.pid);
+      if (child.pid) {
+        if (process.platform === 'win32') killProcessTree(child, birthId, true);
+        else killPidTree(child.pid);
+      }
       await Promise.race([completed, new Promise(resolve => setTimeout(resolve, 5_000))]);
       throw error;
     }
@@ -186,11 +190,19 @@ export class TaskControlService {
     locks.push({ lock: repositoryLock,
       runIdentity: runIdentityFor({ kind: 'repository', commonDir: identity.commonDir }) });
     const releases: Array<{ lock: MeshFileLock; release: () => void }> = [];
+    let releaseDetails = '';
     const releaseAcquired = async (): Promise<boolean> => {
       let confirmed = true;
       for (const acquired of releases.splice(0).reverse()) {
-        try { confirmed = (await acquired.lock.releaseAndConfirm(acquired.release)) && confirmed; }
-        catch { confirmed = false; }
+        try {
+          let released = await acquired.lock.releaseAndConfirm(acquired.release);
+          if (!released && acquired.lock === repositoryLock) {
+            const firstFailure = acquired.lock.repositoryReleaseDiagnostic(acquired.release);
+            released = await acquired.lock.releaseAndConfirm(acquired.release, 20_000);
+            if (!released) releaseDetails += ` First: ${firstFailure} Final: ${acquired.lock.repositoryReleaseDiagnostic(acquired.release)}`;
+          }
+          confirmed = released && confirmed;
+        } catch (error) { releaseDetails += ` Release exception: ${String(error)}`; confirmed = false; }
       }
       return confirmed;
     };
@@ -212,9 +224,37 @@ export class TaskControlService {
       throw error;
     }
     const acquiredLocks = releases.map((entry) => entry.lock);
+    const ensureRepositoryHelper = async (): Promise<void> => {
+      if (process.platform !== 'win32') return;
+      const acquired = releases.find(entry => entry.lock === repositoryLock);
+      if (!acquired) throw new Error('The repository cleanup lease is unavailable.');
+      const evidence = repositoryLock.getActiveHelperEvidence();
+      if (!evidence?.pid || !evidence.birthId || evidence.native) throw new Error('The repository cleanup helper identity is unavailable.');
+      const state = probeProcessIdentity(evidence.pid, evidence.birthId);
+      if (state === 'alive') return;
+      if (state !== 'exited' && !repositoryLock.confirmRepositoryHelperWitness(evidence)) throw new Error('The repository cleanup helper exit is unknown.');
+      // A crashed helper no longer owns the OS mutex.  Close the original
+      // tree under its durable owner record, then reacquire in target -> repo
+      // order before starting another shared Git operation.
+      if (!await repositoryLock.releaseAndConfirm(acquired.release)) throw new Error('The original repository cleanup lease could not be confirmed after helper exit.');
+      const index = releases.indexOf(acquired);
+      if (index < 0) throw new Error('The original repository cleanup lease changed during recovery.');
+      releases.splice(index, 1);
+      const repositoryEntry = locks.find(entry => entry.lock === repositoryLock)!;
+      const replacement = await repositoryLock.acquire(undefined, undefined, undefined, true, false, repositoryEntry.runIdentity, evidence.ownerContext);
+      if (!replacement) throw new Error('The repository cleanup lease could not be reacquired after helper exit.');
+      releases.push({ lock: repositoryLock, release: replacement });
+    };
     return {
-      release: releaseAcquired,
-      removeAssets: (resolutions) => removeAssets(resolutions, (cwd, args) => this.runCleanupGit(acquiredLocks, cwd, args)),
+      release: async () => {
+        const confirmed = await releaseAcquired();
+        if (!confirmed && releaseDetails) throw new Error(`Git cleanup lock release could not be confirmed.${releaseDetails}`);
+        return confirmed;
+      },
+      removeAssets: (resolutions) => removeAssets(resolutions, async (cwd, args) => {
+        await ensureRepositoryHelper();
+        return this.runCleanupGit(acquiredLocks, cwd, args);
+      }),
     };
   }
 
@@ -222,11 +262,22 @@ export class TaskControlService {
    * Pause a queued/running task. The current round is marked
    * `paused` and keeps the original prompt so it can be resumed later.
    */
-  public async pauseTask(threadId: string, reason: string, by: string = 'user'): Promise<TaskControlResult> {
+  public async pauseTask(threadId: string, reason: string, by: string = 'user', planPause?: import('./types').PlanPauseGuard): Promise<TaskControlResult> {
     this.taskStore.loadFromDisk();
     const thread = this.taskStore.getTask(threadId);
     if (!thread) {
       throw new Error(`Task thread not found: ${threadId}`);
+    }
+
+    if (planPause) {
+      const receipt = thread.planPauseReceipts?.find(r => r.intentId === planPause.intentId);
+      if (receipt) {
+        if (receipt.planRef.planId !== planPause.planRef.planId || receipt.planRef.nodeId !== planPause.planRef.nodeId || receipt.planRef.attemptNo !== planPause.planRef.attemptNo || receipt.planRef.intentId !== planPause.planRef.intentId || receipt.operationId !== planPause.operationId || receipt.generation !== planPause.generation || receipt.runId !== planPause.runId) throw new Error('PLAN_PAUSE_IDENTITY_CONFLICT');
+        if (thread.status !== 'paused' || thread.execution?.operationId !== planPause.operationId || thread.execution.generation !== planPause.generation || (thread.execution.run && thread.execution.run.id !== planPause.runId)) throw new Error('PLAN_PAUSE_RESULT_CHANGED');
+        return { threadId, status: thread.execution?.run ? 'STOPPING' : 'PAUSED', reason, message: 'Plan pause was already recorded; inspect the task run for exit confirmation.' };
+      }
+      if (thread.execution?.version !== 2 || !ExecutionController.getInstance()) throw new Error('PLAN_PAUSE_CONTROLLER_UNAVAILABLE');
+      if (thread.status === 'paused') throw new Error('PLAN_PAUSE_STALE_OR_INELIGIBLE');
     }
 
     const v2Execution = thread.execution?.version === 2 ? thread.execution : undefined;
@@ -301,7 +352,7 @@ export class TaskControlService {
       let settled: DelegationThread | undefined;
       let pauseError: unknown;
       for (let attempt = 0; attempt < 2 && !settled; attempt++) {
-        try { settled = await controller.pauseExecution(threadId, normalizedReason, by, undefined, expectedExecution); }
+        try { settled = planPause ? await controller.pauseExecution(threadId, normalizedReason, by, undefined, expectedExecution, planPause) : await controller.pauseExecution(threadId, normalizedReason, by, undefined, expectedExecution); }
         catch (error) {
           pauseError = error;
           const fresh = this.taskStore.reloadTask(threadId);
@@ -309,6 +360,7 @@ export class TaskControlService {
         }
       }
       const latest = this.taskStore.reloadTask(threadId);
+      if (planPause && !latest?.planPauseReceipts?.some(r => r.intentId === planPause.intentId && r.operationId === planPause.operationId && r.generation === planPause.generation && r.runId === planPause.runId && r.planRef.planId === planPause.planRef.planId && r.planRef.nodeId === planPause.planRef.nodeId && r.planRef.attemptNo === planPause.planRef.attemptNo && r.planRef.intentId === planPause.planRef.intentId)) throw pauseError || new Error('PLAN_PAUSE_RECEIPT_MISSING');
       this.assertPauseCommitted(threadId, latest, expectedExecution, settled, pauseError);
       const runIdentity = latest.execution?.run ? { runId: latest.execution.run.id, ...expectedExecution } : undefined;
       this.cancellationRegistry.request(threadId, 'pause', normalizedReason, by, runIdentity);
@@ -558,14 +610,18 @@ export class TaskControlService {
         try {
           const gitLease = await this.tryGitCleanupLease(latest, legacyStopCleanupToken);
           if (!gitLease) throw new Error('The Git cleanup lock domain is busy.');
+          let cleanupError: unknown;
           try {
             const resolutions = [latest.worktree.mergeResolutionPath,
               ...(latest.worktree.supersededMergeResolutionPaths || [])].filter((entry): entry is string => !!entry);
             await gitLease.removeAssets(resolutions);
             if (fs.existsSync(latest.worktree.path)) throw new Error('The Git worktree could not be removed safely and was retained.');
+          } catch (error) {
+            cleanupError = error;
           } finally {
-            if (!await gitLease.release()) throw new Error('Git cleanup lock release could not be confirmed.');
+            if (!await gitLease.release()) throw new Error(`Git cleanup lock release could not be confirmed.${cleanupError ? ` Earlier cleanup failure: ${(cleanupError as Error).message}` : ''}`);
           }
+          if (cleanupError) throw cleanupError;
         } catch (error) {
           canCleanAssets = false;
           warnings.push('Protected Git worktree cleanup remains pending: ' + (error as Error).message);
@@ -1222,13 +1278,22 @@ export class TaskControlService {
       return { threadId, status: 'DELETED', reason: manifest.reason || 'Deleted by user',
         message: `Task ${threadId} is already deleted. Physical cleanup remains pending: ${(error as Error).message}` };
     } finally {
-      if (gitLease && !await gitLease.release()) {
+      let released = true;
+      let releaseDetails = '';
+      if (gitLease) {
+        try { released = await gitLease.release(); }
+        catch (error) {
+          released = false;
+          releaseDetails = ' ' + String((error as Error)?.message || error).slice(0, 500);
+        }
+      }
+      if (!released) {
         if (cleanupClaimed && cleanupOwner) {
           await this.taskStore.finishTombstoneCleanup(threadId, manifest.token, cleanupOwner, false).catch(() => false);
           cleanupClaimed = false;
         }
         return { threadId, status: 'DELETED', reason: manifest.reason || 'Deleted by user',
-          message: 'Git cleanup lock release was not confirmed; physical cleanup remains retryable.' };
+          message: 'Git cleanup lock release was not confirmed; physical cleanup remains retryable.' + releaseDetails };
       }
     }
     let nativeSessions: NativeSessionCleanupResult | undefined;

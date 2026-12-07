@@ -14,6 +14,10 @@ import {
   ExecutionRun,
   FailureStage,
   ProcessIdentity,
+  PlanPauseGuard,
+  PlanRetryGuard,
+  planRetryRetargetIsCurrent,
+  samePlanRetryRetarget,
   TaskDecisionRecord,
   TaskDecisionResumePoint,
   ThreadStatus,
@@ -25,13 +29,13 @@ import {
   isMergeReview,
   isReviewerBootstrapPending,
   isUserInterruption,
-  shouldResumeNativeSession,
 } from './types';
 import { TaskStore } from './task-store';
-import { applyReviewFailure, readCodexReviewStartupBlock, reopenFailedReview, reviewBlockDependencyId, reviewDependencyIssue } from './review-wake';
+import { isConfirmedBootstrapHandoffFailure, recoverConfirmedBootstrapHandoff } from './review-handoff-recovery';
+import { applyReviewFailure, reopenFailedReview, reviewBlockDependencyId, reviewDependencyIssue } from './review-wake';
 import { AutonomousRunner } from './autonomous-runner';
 import { CallbackManager } from './callback-manager';
-import { MergeCoordinator, MergeFailureReview, recordMergeFailureReview } from './merge-coordinator';
+import { MergeCoordinator, MergeFailureReview, RepositoryReleaseUnconfirmed, recordMergeFailureReview } from './merge-coordinator';
 import { TaskExecutionRegistry, TaskExecutionRegistration } from './task-execution-registry';
 import { MeshFileLock, MeshLockAcquisitionError, MeshLockHelperEvidence, meshTargetMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef } from './mesh-file-lock';
 import { HostSuspensionGuard, monotonicNowMs } from './host-suspension';
@@ -60,11 +64,13 @@ import {
   verifyCapturedSubtreeOwnership,
   RunIdentity,
 } from './process-binding';
-import { assertCurrentReviewerRun, requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
+import { assertReviewerActionRun, ReviewerRunEvidence, requireV2ExecutionEligibility, validateV2ExecutionEligibility } from './execution-gate';
+import { classifyPhaseFailure, executionPhaseMismatch } from './domain/execution-rules';
 import { writeReviewerBootstrapToken } from './reviewer-bootstrap';
 import { CancellationRegistry } from './cancellation-registry';
 import { nativeSessionNamespace, SessionOwnershipStore } from './session-ownership';
-import { roundExecutionLogPath } from './round-log';
+import { DevelopReviewAdapters } from './develop-review-adapters';
+import { MergeAdapter, LandedRunEvidence } from './merge-adapter';
 
 export const DEFAULT_EXECUTION_BUDGET_MS = 120 * 60 * 1000; // 120 minutes
 export const AUTO_RETRY_BACKOFFS_MS = [5_000, 30_000];
@@ -80,8 +86,8 @@ interface StartExecutionOptions {
 }
 
 type PhaseResult =
-  | { ok: true; verdict?: string; recoveryPending?: 'stash_metadata' | 'landing_transaction' }
-  | { ok: false; code: string; reason: string; stage?: FailureStage; quotaResetsAt?: string; transient?: boolean; mergeReview?: MergeFailureReview };
+  | { ok: true; verdict?: string; recoveryPending?: 'stash_metadata' | 'landing_transaction'; landedEvidence?: LandedRunEvidence }
+  | { ok: false; code: string; reason: string; stage?: FailureStage; quotaResetsAt?: string; transient?: boolean; mergeReview?: MergeFailureReview; repositoryReleaseUnconfirmed?: RepositoryReleaseUnconfirmed };
 
 function v2SlotAgent(task: DelegationThread): AgentId | undefined {
   const execution = task.execution;
@@ -125,6 +131,8 @@ export class ExecutionController {
   private readonly callbackManager: CallbackManager;
   private readonly mergeCoordinator: MergeCoordinator;
   private readonly sessionOwnership: SessionOwnershipStore;
+  private readonly developReviewAdapters: DevelopReviewAdapters;
+  private readonly mergeAdapter: MergeAdapter;
   private readonly executionRegistry: TaskExecutionRegistry;
   private readonly storageDir: string;
   private readonly defaultBudgetLimitMs: number;
@@ -167,6 +175,12 @@ export class ExecutionController {
     this.monotonicNow = options?.monotonicNow ?? monotonicNowMs;
     this.wallClockNow = options?.wallClockNow ?? (() => Date.now());
     this.sessionOwnership = new SessionOwnershipStore(this.storageDir);
+    this.developReviewAdapters = new DevelopReviewAdapters(
+      this.taskStore, this.runner, this.callbackManager, this.defaultBudgetLimitMs,
+      (threadId, change) => this.transitionTask(threadId, change),
+      (thread, role, agent, sessionId) => this.claimSessionForRun(thread, role, agent, sessionId),
+      (scope, expected) => this.reserveProcessScope(scope, expected),
+    );
     this.executionRegistry = executionRegistry || new TaskExecutionRegistry(this.storageDir);
     this.mergeLock =
       mergeCoordinator?.getLock?.() ||
@@ -177,6 +191,9 @@ export class ExecutionController {
         const reviewRound = [...(thread.rounds || [])].reverse().find((r) => r.type !== 'approval');
         if (reviewRound) void this.callbackManager.notifyReviewer(thread, reviewRound);
       });
+    this.mergeAdapter = new MergeAdapter(
+      this.taskStore, this.mergeCoordinator, (threadId, change) => this.transitionTask(threadId, change),
+    );
 
     const scanInterval = options?.standingScanIntervalMs !== undefined
       ? options.standingScanIntervalMs
@@ -279,6 +296,11 @@ export class ExecutionController {
           scope.operationId !== run.operationId || scope.generation !== run.generation) return 'unknown' as const;
       const inspection = inspectWindowsProcessScopeEvidence(scope);
       if (!windowsScopeEvidenceMatchesRun(run, scope)) return 'unknown' as const;
+      // A stale allow gate authorizes a launch; after an abandoned reviewer it
+      // cannot prove liveness or justify dropping the subtree protection.
+      if (run.role === 'reviewer' && !run.purpose && !run.mergeLockHelper && ownerStatus === 'exited' &&
+          inspection.state === 'active' && inspection.launcher &&
+          probeProcessIdentity(inspection.launcher.pid, inspection.launcher.birthId) !== 'alive') return 'unknown' as const;
       return inspection.state;
     });
     const childScopeIndex = childScope ? (run.processScopes || []).findIndex(scope => scope.scopeId === childScope.scopeId) : -1;
@@ -315,7 +337,7 @@ export class ExecutionController {
           sawUnknown = true;
           continue;
         }
-        const scopeState = scope?.backend === 'windows-job' ? windowsJobProcessScope.inspect(scope as ProcessScopeRef) : undefined;
+        const scopeState = scope ? scopeStates[(run.processScopes || []).indexOf(scope)] : undefined;
         if (scopeState === 'active') sawAlive = true;
         else if (scopeState && scopeState !== 'exited') sawUnknown = true;
         else if (subtree.windowsJob && !scope && !windowsJobFinished(subtree.windowsJob)) sawUnknown = true;
@@ -451,6 +473,101 @@ export class ExecutionController {
     return next;
   }
 
+  private matchingRepositoryRelease(thread: DelegationThread): RepositoryReleaseUnconfirmed | undefined {
+    const pending = this.mergeCoordinator.pendingRepositoryRelease?.(thread.threadId);
+    const execution = thread.execution;
+    const run = execution?.run;
+    return pending && run && execution?.version === 2 &&
+      pending.identity?.runId === run.id && pending.identity.operationId === execution.operationId &&
+      pending.identity.generation === execution.generation && pending.identity.round === execution.round ? pending : undefined;
+  }
+
+  /** Confirm the old merge run without granting authority to launch a new one. */
+  private async settleMergeLockRun(thread: DelegationThread): Promise<{ started: boolean; reason?: string; run?: ExecutionRun } | undefined> {
+    const threadId = thread.threadId;
+    const pendingRepositoryRelease = this.matchingRepositoryRelease(thread);
+    if (thread.execution?.run && (thread.execution.run.mergeLockHelper ||
+        thread.execution.run.repositoryLockHelper || pendingRepositoryRelease)) {
+      const sourceRun = thread.execution.run;
+      if ((sourceRun.state !== 'stopping' || !sourceRun.unconfirmed) && !pendingRepositoryRelease) {
+        return { started: false, reason: 'run_busy', run: sourceRun };
+      }
+      const helper = sourceRun.mergeLockHelper;
+      const repositoryHelper = sourceRun.repositoryLockHelper || pendingRepositoryRelease?.helper;
+      // A journal-only failure retains the target helper in the run. Both
+      // domains must be confirmed; a missing identity is never proof of exit.
+      if (!helper || (sourceRun.repositoryLockHelper && pendingRepositoryRelease &&
+          JSON.stringify(sourceRun.repositoryLockHelper.lockDomain) !== JSON.stringify(pendingRepositoryRelease.helper?.lockDomain))) {
+        return { started: false, reason: 'merge_lock_unconfirmed', run: sourceRun };
+      }
+      const helpers = [helper, ...(repositoryHelper ? [repositoryHelper] : []),
+        ...(sourceRun.repositoryLockHelper && pendingRepositoryRelease ? [pendingRepositoryRelease.helper] : [])];
+      const allHelpersConfirmed = () => helpers.every(item => Boolean(item && this.mergeLock.confirmHelperExit({ ...item })));
+      if (!allHelpersConfirmed()) return { started: false, reason: 'merge_lock_unconfirmed', run: sourceRun };
+      const sourceExecution = thread.execution;
+      const sourceNext = sourceExecution.next ? structuredClone(sourceExecution.next) : undefined;
+      const sourceQueue = sourceExecution.queue ? structuredClone(sourceExecution.queue) : undefined;
+      const sourceOutcome = sourceExecution.lastOutcome ? structuredClone(sourceExecution.lastOutcome) : undefined;
+      const sourceInterruption = thread.interruption ? structuredClone(thread.interruption) : undefined;
+      const hasNoBusinessSpawn = sourceRun.step === 'merge_lock_release_unconfirmed' &&
+        !sourceRun.spawnIntentAt && !sourceRun.registeredAt && !sourceRun.child &&
+        (!sourceRun.subtrees || sourceRun.subtrees.length === 0);
+      const processEvidence = this.inspectRunProcesses(sourceRun);
+      const hasCompleteExitedBusinessTree = Boolean(
+        sourceRun.spawnIntentAt && sourceRun.registeredAt && sourceRun.child?.pid && sourceRun.child.birthId &&
+        Array.isArray(sourceRun.subtrees) &&
+        sourceRun.subtrees.some((subtree) => subtree.root.pid === sourceRun.child!.pid &&
+          subtree.root.birthId === sourceRun.child!.birthId) &&
+        processEvidence.ownerStatus === 'exited' && processEvidence.childStatus === 'exited' &&
+        processEvidence.subtreeStatus === 'exited'
+      );
+      // A confirmed lock-helper exit only proves the global mutex helper is gone.
+      // If business spawn began, retain the run until the controller, registered
+      // root, and its durable descendant snapshot are all positively exited.
+      if (this.activeExecutions.has(threadId) || (!hasNoBusinessSpawn && !hasCompleteExitedBusinessTree)) {
+        return { started: false, reason: 'merge_run_exit_unconfirmed', run: sourceRun };
+      }
+      try {
+        await this.transitionTask(threadId, (task) => {
+          const control = task.execution;
+          const run = control?.run;
+          if (task.cleanup || !run || control?.version !== 2 || control.operationId !== sourceExecution.operationId ||
+              control.generation !== sourceExecution.generation || control.round !== sourceExecution.round || control.phase !== sourceExecution.phase ||
+              control.run?.id !== sourceRun.id || JSON.stringify(control.next) !== JSON.stringify(sourceNext) ||
+              JSON.stringify(control.queue) !== JSON.stringify(sourceQueue) ||
+              JSON.stringify(control.lastOutcome) !== JSON.stringify(sourceOutcome) ||
+              JSON.stringify(task.interruption) !== JSON.stringify(sourceInterruption) ||
+              JSON.stringify(run) !== JSON.stringify(sourceRun) ||
+              run.mergeLockHelper?.channelPath !== helper.channelPath || run.mergeLockHelper.lockPath !== helper.lockPath ||
+              JSON.stringify(run.mergeLockHelper.lockDomain) !== JSON.stringify(helper.lockDomain) || run.mergeLockHelper.pid !== helper.pid ||
+              run.mergeLockHelper.birthId !== helper.birthId ||
+              JSON.stringify(this.matchingRepositoryRelease(task)) !== JSON.stringify(pendingRepositoryRelease) ||
+              !allHelpersConfirmed()) {
+            throw new Error('Merge helper identity changed before confirmed settlement.');
+          }
+          if (this.activeExecutions.has(threadId)) throw new Error('The local execution worker has not acknowledged settlement.');
+          if (!hasNoBusinessSpawn) {
+            const evidence = this.inspectRunProcesses(run);
+            if (!run.spawnIntentAt || !run.registeredAt || !run.child?.pid || !run.child.birthId ||
+                !Array.isArray(run.subtrees) ||
+                !run.subtrees.some((subtree) => subtree.root.pid === run.child!.pid && subtree.root.birthId === run.child!.birthId) ||
+                evidence.ownerStatus !== 'exited' || evidence.childStatus !== 'exited' || evidence.subtreeStatus !== 'exited') {
+              throw new Error('The complete merge business process tree has not been confirmed exited.');
+            }
+          }
+          task.execution!.run = undefined;
+          task.execution!.queue = { reason: 'merge_lock_error', enteredAt: new Date().toISOString() };
+          task.execution!.lastOutcome = { code: 'MERGE_LOCK_HELPER_EXIT_CONFIRMED', reason: helper.reason, at: new Date().toISOString() };
+          if (task.status !== 'paused') task.status = 'queued';
+        });
+      } catch {
+        return { started: false, reason: 'merge_lock_unconfirmed', run: this.taskStore.getTask(threadId)?.execution?.run };
+      }
+      return { started: false, reason: 'merge_lock_error_requires_intervention' };
+    }
+    return undefined;
+  }
+
   /**
    * Primary entry point to start or resume a phase execution for a task.
    */
@@ -521,8 +638,9 @@ export class ExecutionController {
   }
 
   private v2StartBlocker(task: DelegationThread, phase: ExecutionPhase): string | undefined {
-    if (phase === 'review' && task.execution?.purpose === 'bootstrap' && task.workspace?.dispatchAccepted === false) {
-      return 'dispatch_not_accepted';
+    if (phase === 'review' && task.execution?.purpose === 'bootstrap') {
+      if (task.workspace?.dispatchAccepted === false) return 'dispatch_not_accepted';
+      if (!task.execution.next && task.reviewBootstrap?.phase === 'confirmed') return 'reviewer_bootstrap_already_confirmed';
     }
     const queue = task.execution?.queue;
     if (queue?.notBefore !== undefined) {
@@ -575,75 +693,8 @@ export class ExecutionController {
     if (thread.cleanup) {
       return { started: false, reason: 'cleanup_in_progress' };
     }
-    if (thread.execution?.run?.mergeLockHelper) {
-      const sourceRun = thread.execution.run;
-      if (sourceRun.state !== 'stopping' || !sourceRun.unconfirmed) {
-        return { started: false, reason: 'run_busy', run: sourceRun };
-      }
-      const helper = sourceRun.mergeLockHelper;
-      if (!helper) return { started: false, reason: 'run_busy', run: sourceRun };
-      const confirmed = this.mergeLock.confirmHelperExit({ ...helper });
-      if (!confirmed) return { started: false, reason: 'merge_lock_unconfirmed', run: sourceRun };
-      const sourceExecution = thread.execution;
-      const sourceNext = sourceExecution.next ? structuredClone(sourceExecution.next) : undefined;
-      const sourceQueue = sourceExecution.queue ? structuredClone(sourceExecution.queue) : undefined;
-      const sourceOutcome = sourceExecution.lastOutcome ? structuredClone(sourceExecution.lastOutcome) : undefined;
-      const sourceInterruption = thread.interruption ? structuredClone(thread.interruption) : undefined;
-      const hasNoBusinessSpawn = sourceRun.step === 'merge_lock_release_unconfirmed' &&
-        !sourceRun.spawnIntentAt && !sourceRun.registeredAt && !sourceRun.child &&
-        (!sourceRun.subtrees || sourceRun.subtrees.length === 0);
-      const processEvidence = this.inspectRunProcesses(sourceRun);
-      const hasCompleteExitedBusinessTree = Boolean(
-        sourceRun.spawnIntentAt && sourceRun.registeredAt && sourceRun.child?.pid && sourceRun.child.birthId &&
-        Array.isArray(sourceRun.subtrees) &&
-        sourceRun.subtrees.some((subtree) => subtree.root.pid === sourceRun.child!.pid &&
-          subtree.root.birthId === sourceRun.child!.birthId) &&
-        processEvidence.ownerStatus === 'exited' && processEvidence.childStatus === 'exited' &&
-        processEvidence.subtreeStatus === 'exited'
-      );
-      // A confirmed lock-helper exit only proves the global mutex helper is gone.
-      // If business spawn began, retain the run until the controller, registered
-      // root, and its durable descendant snapshot are all positively exited.
-      if (this.activeExecutions.has(threadId) || (!hasNoBusinessSpawn && !hasCompleteExitedBusinessTree)) {
-        return { started: false, reason: 'merge_run_exit_unconfirmed', run: sourceRun };
-      }
-      try {
-        await this.transitionTask(threadId, (task) => {
-          const control = task.execution;
-          const run = control?.run;
-          if (task.cleanup || !run || control?.version !== 2 || control.operationId !== sourceExecution.operationId ||
-              control.generation !== sourceExecution.generation || control.phase !== sourceExecution.phase ||
-              control.run?.id !== sourceRun.id || JSON.stringify(control.next) !== JSON.stringify(sourceNext) ||
-              JSON.stringify(control.queue) !== JSON.stringify(sourceQueue) ||
-              JSON.stringify(control.lastOutcome) !== JSON.stringify(sourceOutcome) ||
-              JSON.stringify(task.interruption) !== JSON.stringify(sourceInterruption) ||
-              JSON.stringify(run) !== JSON.stringify(sourceRun) ||
-              run.mergeLockHelper?.channelPath !== helper.channelPath || run.mergeLockHelper.lockPath !== helper.lockPath ||
-              JSON.stringify(run.mergeLockHelper.lockDomain) !== JSON.stringify(helper.lockDomain) || run.mergeLockHelper.pid !== helper.pid ||
-              run.mergeLockHelper.birthId !== helper.birthId ||
-              !this.mergeLock.confirmHelperExit({ ...helper })) {
-            throw new Error('Merge helper identity changed before confirmed settlement.');
-          }
-          if (this.activeExecutions.has(threadId)) throw new Error('The local execution worker has not acknowledged settlement.');
-          if (!hasNoBusinessSpawn) {
-            const evidence = this.inspectRunProcesses(run);
-            if (!run.spawnIntentAt || !run.registeredAt || !run.child?.pid || !run.child.birthId ||
-                !Array.isArray(run.subtrees) ||
-                !run.subtrees.some((subtree) => subtree.root.pid === run.child!.pid && subtree.root.birthId === run.child!.birthId) ||
-                evidence.ownerStatus !== 'exited' || evidence.childStatus !== 'exited' || evidence.subtreeStatus !== 'exited') {
-              throw new Error('The complete merge business process tree has not been confirmed exited.');
-            }
-          }
-          task.execution!.run = undefined;
-          task.execution!.queue = { reason: 'merge_lock_error', enteredAt: new Date().toISOString() };
-          task.execution!.lastOutcome = { code: 'MERGE_LOCK_HELPER_EXIT_CONFIRMED', reason: helper.reason, at: new Date().toISOString() };
-          if (task.status !== 'paused') task.status = 'queued';
-        });
-      } catch {
-        return { started: false, reason: 'merge_lock_unconfirmed', run: this.taskStore.getTask(threadId)?.execution?.run };
-      }
-      return { started: false, reason: 'merge_lock_error_requires_intervention' };
-    }
+    const mergeSettlement = await this.settleMergeLockRun(thread);
+    if (mergeSettlement) return mergeSettlement;
     // A persisted next handoff is consumed only by the CAS that claims the target run.
     const pendingNext = thread.execution?.next;
     // Determine target phase and role
@@ -787,15 +838,8 @@ export class ExecutionController {
           if (initialOperationId && t.execution?.operationId !== initialOperationId) {
             throw new Error(`OPERATION_MISMATCH: expected ${initialOperationId}, found ${t.execution?.operationId}`);
           }
-          if (!t.execution?.next && t.execution?.phase && t.execution.phase !== initialPhase) {
-            throw new Error(`PHASE_MISMATCH: expected ${initialPhase}, found ${t.execution.phase}`);
-          }
-          if (!t.execution?.next && t.execution?.round && t.execution.round !== initialRound) {
-            throw new Error(`ROUND_MISMATCH: expected ${initialRound}, found ${t.execution.round}`);
-          }
-          if (t.execution?.next && (t.execution.next.phase !== initialPhase || t.execution.next.round !== initialRound)) {
-            throw new Error('NEXT_MISMATCH: persisted handoff no longer matches the requested phase.');
-          }
+          const phaseMismatch = executionPhaseMismatch(t.execution, initialPhase, initialRound);
+          if (phaseMismatch) throw new Error(phaseMismatch);
 
           // Check for uncleaned run
           if (t.execution?.run) {
@@ -1621,7 +1665,10 @@ export class ExecutionController {
         childProcess,
         attachLeases: async (p) => {
           if (mergeRelease) await runMergeLock.attachChildPid(p, undefined, candidateBirthId);
-          await this.executionRegistry.attachChildPid(p, registration, candidateBirthId);
+          const scope = windowsJobOf(childProcess);
+          if (scope?.backend === 'windows-job' && (scope.threadId !== threadId || scope.runId !== runId ||
+              scope.operationId !== operationId || scope.generation !== generation)) throw new Error('Child scope does not match the current run.');
+          await this.executionRegistry.attachChildPid(p, registration, candidateBirthId, scope?.backend === 'windows-job' ? scope : undefined);
         },
       });
 
@@ -1770,12 +1817,13 @@ export class ExecutionController {
         }
       }
 
+      let targetMergeReleaseConfirmed = false;
       if (!unconfirmedStop && mergeRelease) {
         try {
           const helper = runMergeLock.getActiveHelperEvidence();
           const mergeReleased = await runMergeLock.releaseAndConfirm(mergeRelease, PROCESS_STOP_TIMEOUT_MS);
           if (!mergeReleased) { unconfirmedStop = true; unconfirmedMergeHelper = runMergeLock.getActiveHelperEvidence() || helper; }
-          else mergeRelease = undefined;
+          else { mergeRelease = undefined; targetMergeReleaseConfirmed = true; }
         } catch {
           unconfirmedStop = true;
           unconfirmedMergeHelper = runMergeLock.getActiveHelperEvidence();
@@ -1813,14 +1861,55 @@ export class ExecutionController {
           } catch {}
         }
       }
+      const journalUnconfirmed = latest ? this.matchingRepositoryRelease(latest) : undefined;
+      const repositoryUnconfirmed = (phaseResult && !phaseResult.ok ? phaseResult.repositoryReleaseUnconfirmed : undefined) || journalUnconfirmed;
+      if (repositoryUnconfirmed) {
+        // This outcome is authoritative even if its worker could not update the
+        // ledger. Never let target release or a Job receipt turn it into success.
+        unconfirmedStop = true;
+        const exact = repositoryUnconfirmed.identity;
+        if (exact.runId === runId && exact.operationId === operationId && exact.generation === generation && exact.round === round &&
+            persistedRun && latest?.execution?.operationId === operationId && latest.execution.generation === generation && latest.execution.round === round) {
+          try {
+            const cleanup = this.taskStore.reloadTask(threadId)?.cleanup;
+            const cleanupMatches = cleanup?.action === 'delete' && cleanup.runId === runId &&
+              cleanup.operationId === operationId && cleanup.generation === generation;
+            if (!cleanup || cleanupMatches) await this.transitionTask(threadId, task => {
+              const control = task.execution;
+              const run = control?.run;
+              if (control?.version !== 2 || run?.id !== runId || control.operationId !== operationId ||
+                  control.generation !== generation || control.round !== round || task.cleanup?.token !== cleanup?.token) return;
+              const evidence = { ...repositoryUnconfirmed.helper, reason: repositoryUnconfirmed.reason, observedAt: new Date().toISOString() };
+              run.state = 'stopping'; run.unconfirmed = true; run.step = 'repository_lock_release_unconfirmed';
+              if (targetMergeReleaseConfirmed) {
+                run.mergeLockHelper = evidence;
+                run.repositoryLockHelper = undefined;
+                run.settlementPending = undefined;
+              } else {
+                if (unconfirmedMergeHelper) run.mergeLockHelper = { ...unconfirmedMergeHelper, reason: unconfirmedMergeHelper.reason || 'Target lock exit unconfirmed.', observedAt: evidence.observedAt };
+                run.repositoryLockHelper = evidence;
+                run.settlementPending = true;
+              }
+              if (task.status !== 'paused' && !task.cleanup && task.interruption?.reason !== 'REPOSITORY_LOCK_RELEASE_UNCONFIRMED') {
+                appendInterruption(task, { kind: 'error', reason: 'REPOSITORY_LOCK_RELEASE_UNCONFIRMED', at: evidence.observedAt, by: 'execution_controller' });
+              }
+            }, cleanup?.token, cleanupMatches ? { runId, operationId, generation } : undefined);
+          } catch (error) {
+            console.error('[ExecutionController] Could not persist repository release evidence for ' + threadId + ':', error);
+          }
+        }
+      }
       // V2 session exclusivity is the static binding plus the unique run and
       // its durable process subtree. Native maintenance is serialized by the v2 run.
 
       if (unconfirmedStop) {
         try {
+          if (!persistedRun || latest?.execution?.operationId !== operationId ||
+              latest.execution.generation !== generation || latest.execution.round !== round) throw new Error('Unconfirmed result belongs to a stale run.');
           const rev = this.taskStore.getTask(threadId)?.execution?.revision ?? 0;
           await this.taskStore.transitionExecution(threadId, rev, (t) => {
-            if (t.execution?.run?.id === runId) {
+            if (t.execution?.run?.id === runId && t.execution.operationId === operationId &&
+                t.execution.generation === generation && t.execution.round === round) {
               t.execution.run.state = 'stopping';
               t.execution.run.unconfirmed = true;
               for (const subtree of t.execution.run.subtrees || []) {
@@ -1828,19 +1917,36 @@ export class ExecutionController {
                   subtree.enumerationUnconfirmed = true;
                 }
               }
-              if (unconfirmedMergeHelper) {
+              if (repositoryUnconfirmed && repositoryUnconfirmed.identity.runId === runId &&
+                  repositoryUnconfirmed.identity.operationId === operationId && repositoryUnconfirmed.identity.generation === generation &&
+                  repositoryUnconfirmed.identity.round === round) {
+                const evidence = { ...repositoryUnconfirmed.helper, reason: repositoryUnconfirmed.reason, observedAt: new Date().toISOString() };
+                t.execution.run.step = 'repository_lock_release_unconfirmed';
+                if (targetMergeReleaseConfirmed) {
+                  t.execution.run.mergeLockHelper = evidence;
+                  t.execution.run.repositoryLockHelper = undefined;
+                  t.execution.run.settlementPending = undefined;
+                } else {
+                  t.execution.run.repositoryLockHelper = evidence;
+                  t.execution.run.settlementPending = true;
+                  if (unconfirmedMergeHelper) t.execution.run.mergeLockHelper = { ...unconfirmedMergeHelper, reason: unconfirmedMergeHelper.reason || 'Target lock exit unconfirmed.', observedAt: evidence.observedAt };
+                }
+              }
+              if (unconfirmedMergeHelper && !repositoryUnconfirmed) {
                 t.execution.run.mergeLockHelper = {
                   ...unconfirmedMergeHelper,
                   reason: unconfirmedMergeHelper.reason || 'Merge helper release acknowledgement was not confirmed after phase execution.',
                   observedAt: new Date().toISOString(),
                 };
               }
-              appendInterruption(t, {
-                kind: 'error',
-                reason: 'PROCESS_STOP_UNCONFIRMED',
-                at: new Date().toISOString(),
-                by: 'execution_controller',
-              });
+              if (!repositoryUnconfirmed || (t.status !== 'paused' && !t.cleanup && t.interruption?.reason !== 'REPOSITORY_LOCK_RELEASE_UNCONFIRMED')) {
+                appendInterruption(t, {
+                  kind: 'error',
+                  reason: repositoryUnconfirmed ? 'REPOSITORY_LOCK_RELEASE_UNCONFIRMED' : 'PROCESS_STOP_UNCONFIRMED',
+                  at: new Date().toISOString(),
+                  by: 'execution_controller',
+                });
+              }
             }
           });
         } catch {}
@@ -1979,577 +2085,16 @@ export class ExecutionController {
     return true;
   }
 
-  private async executeDevelopAdapter(
-    threadId: string,
-    runId: string,
-    onChildPid: (pid: number | undefined, childProcess?: ChildProcess, childBirthId?: string) => void | Promise<void>,
-    identity?: { runId?: string; operationId?: string; generation?: number; round?: number },
-  ): Promise<
-    | { ok: true }
-    | { ok: false; code: string; reason: string; stage?: FailureStage; quotaResetsAt?: string; transient?: boolean }
-  > {
-    this.taskStore.ensureUpToDate();
-    const thread = this.taskStore.getTask(threadId);
-    if (!thread) return { ok: false, code: 'NOT_FOUND', reason: 'Task not found' };
-
-    // Pre-spawn invalidation check: pause, cleanup, cancellation, stopping, or identity replacement
-    if (thread.execution?.version === 2 && identity) {
-      if (
-        !thread.execution?.run ||
-        thread.execution.run.id !== runId ||
-        thread.execution.run.state === 'stopping' ||
-        thread.execution.run.unconfirmed ||
-        thread.status === 'paused' ||
-        thread.status === 'completed' ||
-        thread.status === 'failed' ||
-        Boolean(thread.cleanup) ||
-        (identity?.generation !== undefined && thread.execution.generation !== identity.generation) ||
-        (identity?.operationId !== undefined && thread.execution.operationId !== identity.operationId) ||
-        (identity?.round !== undefined && thread.execution.round !== identity.round)
-      ) {
-        return {
-          ok: false,
-          code: 'INVALIDATED_BEFORE_SPAWN',
-          reason: thread.cleanup
-            ? `Task reserved for cleanup (${thread.cleanup.action})`
-            : thread.status === 'paused'
-              ? 'Task was paused before spawn'
-              : 'Execution identity invalidated before spawn',
-        };
-      }
-    }
-
-    const round = findInFlightRound(thread) || thread.rounds[thread.rounds.length - 1];
-    if (!round) return { ok: false, code: 'NO_ROUND', reason: 'No round to execute' };
-
-    const isRework = shouldResumeNativeSession(thread, round);
-    const promptText = round.prompt;
-
-    const limitMs = thread.execution?.budget?.limitMs ?? this.defaultBudgetLimitMs;
-    const spentActiveMs = thread.execution?.budget?.spentActiveMs ?? 0;
-    const remainingMs = Math.max(1000, limitMs - spentActiveMs);
-
-    const logPath = roundExecutionLogPath(threadId, round.round, path.dirname(this.taskStore.getStoragePath()), thread.artifactDir);
-    try {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    } catch {}
-    const appendLog = (chunk: string) => {
-      try {
-        fs.appendFileSync(logPath, chunk, 'utf8');
-      } catch {}
-    };
-
-    // Run execution with runner maxRetries = 0 (controller owns retries)
-    const result = await this.runner.execute({
-      taskThreadId: threadId,
-      agent: thread.targetAgent,
-      prompt: promptText,
-      receiverSessionId: thread.receiverSessionId || '',
-      isRework,
-      cwd: thread.workspace?.executionPath,
-      artifactDir: thread.artifactDir,
-      model: thread.targetModel,
-      taskRound: round.round,
-      executionIdentity: thread.execution?.version === 2 ? {
-        runId,
-        operationId: identity?.operationId || thread.execution.operationId,
-        generation: identity?.generation ?? thread.execution.generation,
-        phase: 'develop',
-        round: identity?.round ?? round.round,
-        role: 'developer',
-      } : undefined,
-      timeoutMs: remainingMs,
-      previousTokenUsage: round.tokenUsage,
-      maxRetries: 0,
-      onStdoutChunk: appendLog,
-      onStderrChunk: appendLog,
-      onChildPid: (pid, childProc, childBirthId) => {
-        return onChildPid(pid, childProc, childBirthId);
-      },
-      onProcessScopeReserved: async (scope: ProcessScopeRef) => {
-        await this.reserveProcessScope(scope, { phase: 'develop', round: identity?.round ?? round.round });
-      },
-      preSpawnGuard: () => {
-        this.taskStore.ensureUpToDate();
-        const t = this.taskStore.getTask(threadId);
-        if (!t || !t.execution?.run || t.execution.run.id !== runId) {
-          return { ok: false, reason: 'Execution run invalidated before spawn' };
-        }
-        if (
-          t.status !== 'running' ||
-          Boolean(t.cleanup) ||
-          t.execution.run.state === 'stopping' ||
-          t.execution.run.unconfirmed ||
-          (identity?.generation !== undefined && t.execution.generation !== identity.generation) ||
-          (identity?.operationId !== undefined && t.execution.operationId !== identity.operationId) ||
-          (identity?.round !== undefined && t.execution.round !== identity.round)
-        ) {
-          return {
-            ok: false,
-            reason: t.cleanup
-              ? `Task reserved for cleanup (${t.cleanup.action})`
-              : t.status === 'paused'
-                ? 'Task was paused before spawn'
-                : t.status === 'wait_decision'
-                  ? 'Task entered wait_decision before spawn'
-                  : 'Execution identity invalidated before spawn',
-          };
-        }
-        return { ok: true };
-      },
-    });
-
-    let ownershipFailure: { code: 'SESSION_OWNERSHIP_CONFLICT' | 'SESSION_OWNERSHIP_UNVERIFIED'; reason: string } | undefined;
-    // Static session ownership only applies to v2 tasks. Legacy dedicated/v1
-    // tasks must keep their historical first-turn ID capture semantics.
-    if (thread.execution?.version === 2 && result.actualSessionId && result.actualSessionId !== thread.receiverSessionId) {
-      const ownership = await this.claimSessionForRun(thread, 'developer', thread.targetAgent, result.actualSessionId);
-      if (!ownership.ok) {
-        ownershipFailure = ownership;
-        result.actualSessionId = undefined;
-      }
-    }
-
-    // Check assessment
-    const assessment = result.assessment;
-    const actualOutput = result.extractedOutput || '';
-    const success = !ownershipFailure && Boolean(assessment?.success && assessment.stream?.hasActualOutput);
-
-    // Save outputs on task
-    await this.transitionTask(threadId, (t) => {
-      if (!t.execution?.run || t.execution.run.id !== runId) {
-        throw new Error(`Stale develop run write rejected: expected run ${t.execution?.run?.id}, got ${runId}`);
-      }
-      if (t.execution.run.state === 'stopping' || t.execution.run.unconfirmed) {
-        throw new Error(`Stopping develop run write rejected for ${runId}`);
-      }
-      if (identity?.generation !== undefined && t.execution.generation !== identity.generation) {
-        throw new Error(`Stale develop generation write rejected: expected ${t.execution.generation}, got ${identity.generation}`);
-      }
-      if (identity?.operationId !== undefined && t.execution.operationId !== identity.operationId) {
-        throw new Error(`Stale develop operationId write rejected: expected ${t.execution.operationId}, got ${identity.operationId}`);
-      }
-      if (identity?.round !== undefined && t.execution.round !== identity.round) {
-        throw new Error(`Stale develop round write rejected: expected ${t.execution.round}, got ${identity.round}`);
-      }
-      const activeRound = t.rounds.find((r) => r.round === round.round) || t.rounds[t.rounds.length - 1];
-      if (activeRound) {
-        activeRound.output = actualOutput;
-        activeRound.durationMs = result.durationMs || 0;
-        activeRound.status = success ? 'completed' : 'failed';
-        if (ownershipFailure) activeRound.error = `${ownershipFailure.code}: ${ownershipFailure.reason}`;
-        activeRound.assessment = assessment;
-        activeRound.tokenUsage = result.tokenUsage;
-        activeRound.executorAgent = t.targetAgent;
-        activeRound.executorModel = t.targetModel;
-      }
-      if (result.actualSessionId) {
-        t.receiverSessionId = result.actualSessionId;
-        t.receiverSessionCaptured = true;
-      }
-      if (t.execution?.run?.id === runId) {
-        t.execution.lastOutcome = {
-          code: ownershipFailure?.code || assessment?.errorCode || (success ? 'OK' : 'EXECUTION_FAILED'),
-          reason: ownershipFailure?.reason || result.error || (success ? 'Success' : 'Execution failed'),
-          at: new Date().toISOString(),
-        };
-      }
-    });
-
-    if (success) {
-      return { ok: true };
-    }
-
-    const errorText = `${result.error || ''}\n${result.stderr || ''}`;
-    let quotaResetsAt: string | undefined;
-    const isRateLimit =
-      (typeof this.runner.isRateLimitOrQuotaError === 'function' && this.runner.isRateLimitOrQuotaError(errorText)) ||
-      assessment?.errorCode === 'RATE_LIMITED';
-    if (isRateLimit) {
-      const info = (this.runner as any).detector?.getRateLimitTracker?.()?.getRateLimit?.(thread.targetAgent);
-      if (info?.resetsAt) {
-        quotaResetsAt = info.resetsAt;
-      }
-    }
-
-    const errorCode = ownershipFailure?.code || assessment?.errorCode || (result.exitCode !== 0 ? 'NONZERO_EXIT' : 'EMPTY_OUTPUT');
-    const isTransient = !ownershipFailure && (typeof this.runner.isTransientError === 'function' ? this.runner.isTransientError(result) : false);
-    const nonTransientCodes = new Set(['EMPTY_OUTPUT', 'TIMEOUT', 'UNKNOWN']);
-
-    return {
-      ok: false,
-      code: errorCode,
-      reason: ownershipFailure?.reason || result.error || `Execution failed with ${errorCode}`,
-      stage: 'execution',
-      quotaResetsAt,
-      transient: isTransient && !nonTransientCodes.has(errorCode),
-    };
+  private executeDevelopAdapter(...args: Parameters<DevelopReviewAdapters['executeDevelopAdapter']>) {
+    return this.developReviewAdapters.executeDevelopAdapter(...args);
   }
 
-  /**
-   * Adapter for phase: review
-   */
-  private async executeReviewAdapter(
-    threadId: string,
-    runId: string,
-    purpose?: 'bootstrap' | 'merge_resolution',
-    onChildPid?: (pid: number | undefined, childProcess?: ChildProcess, childBirthId?: string) => void | Promise<void>,
-    identity?: { runId?: string; operationId?: string; generation?: number; round?: number },
-  ): Promise<
-    | { ok: true; verdict?: 'bootstrap' | 'approve' | 'rework' | 'wait_decision' | 'completed' }
-    | { ok: false; code: string; reason: string; stage?: FailureStage; quotaResetsAt?: string; transient?: boolean }
-  > {
-    this.taskStore.ensureUpToDate();
-    const thread = this.taskStore.getTask(threadId);
-    if (!thread) return { ok: false, code: 'NOT_FOUND', reason: 'Task not found' };
-
-    // Pre-spawn invalidation check
-    if (thread.execution?.version === 2 && identity) {
-      if (
-        !thread.execution?.run ||
-        thread.execution.run.id !== runId ||
-        thread.execution.run.state === 'stopping' ||
-        thread.execution.run.unconfirmed ||
-        thread.status === 'paused' ||
-        thread.status === 'completed' ||
-        thread.status === 'failed' ||
-        Boolean(thread.cleanup) ||
-        (identity?.generation !== undefined && thread.execution.generation !== identity.generation) ||
-        (identity?.operationId !== undefined && thread.execution.operationId !== identity.operationId) ||
-        (identity?.round !== undefined && thread.execution.round !== identity.round)
-      ) {
-        return {
-          ok: false,
-          code: 'INVALIDATED_BEFORE_SPAWN',
-          reason: thread.cleanup
-            ? `Task reserved for cleanup (${thread.cleanup.action})`
-            : thread.status === 'paused'
-              ? 'Task was paused before spawn'
-              : 'Execution identity invalidated before spawn',
-        };
-      }
-    }
-
-    // Check if dedicated reviewer bootstrap
-    if (purpose === 'bootstrap' || (thread.reviewFlow === 'dedicated' && thread.reviewBootstrap?.phase !== 'confirmed')) {
-      const bootstrapOutcome = await this.callbackManager.launchReviewerBootstrap(thread, onChildPid,
-        thread.execution?.version === 2 ? {
-          runId: identity?.runId || thread.execution.run?.id || runId,
-          operationId: identity?.operationId || thread.execution.operationId,
-          generation: identity?.generation ?? thread.execution.generation,
-          phase: 'review',
-          round: identity?.round ?? thread.execution.round,
-          role: 'reviewer',
-        } : undefined);
-      if (bootstrapOutcome.confirmed) {
-        return { ok: true, verdict: 'bootstrap' };
-      }
-      return {
-        ok: false,
-        code: 'BOOTSTRAP_FAILED',
-        reason: bootstrapOutcome.error || 'Reviewer bootstrap failed to confirm dispatch_task',
-        stage: 'bootstrap',
-        transient: bootstrapOutcome.transient,
-      };
-    }
-
-    // Normal review turn
-    const baselineApprovedCommit = thread.worktree?.approvedCommit;
-    const baselineRoundsCount = thread.rounds.length;
-    const baselineDecisionsCount = thread.decisions?.length || 0;
-
-    const reviewRound = [...(thread.rounds || [])].reverse().find((r) => r.type !== 'approval') || thread.rounds[0];
-    const reviewerIdentity = thread.execution?.version === 2 ? {
-      runId,
-      operationId: identity?.operationId || thread.execution.operationId,
-      generation: identity?.generation ?? thread.execution.generation,
-      phase: 'review' as const,
-      round: identity?.round ?? thread.execution.round,
-      role: 'reviewer' as const,
-    } : undefined;
-    const wakeResult = await this.callbackManager.launchReviewer(thread, reviewRound, onChildPid, reviewerIdentity);
-
-    // Re-read task to observe durable verdict
-    const freshThread = this.taskStore.getTask(threadId);
-    if (!freshThread) return { ok: false, code: 'NOT_FOUND', reason: 'Task disappeared' };
-
-    if (freshThread.worktree?.approvedCommit && freshThread.worktree.approvedCommit !== baselineApprovedCommit) {
-      return { ok: true, verdict: 'approve' };
-    }
-    if (freshThread.rounds.length > baselineRoundsCount || freshThread.status === 'running') {
-      return { ok: true, verdict: 'rework' };
-    }
-    if ((freshThread.decisions?.length || 0) > baselineDecisionsCount || freshThread.status === 'wait_decision') {
-      return { ok: true, verdict: 'wait_decision' };
-    }
-    if (freshThread.status === 'merging' || (freshThread.status === 'queued' && freshThread.queuePhase === 'merge')) {
-      return { ok: true, verdict: 'approve' };
-    }
-    if (freshThread.status === 'completed') {
-      return { ok: true, verdict: 'completed' };
-    }
-    if (freshThread.reviewBlocked !== undefined) {
-      return {
-        ok: false,
-        code: 'REVIEW_BLOCKED',
-        reason: 'Reviewer blocked task',
-        stage: 'review',
-        transient: false,
-      };
-    }
-
-    // A rejected MCP call can leave no durable verdict even after a clean CLI exit.
-    if (thread.initiatorAgent === 'codex' && wakeResult.exitCode === 0 && wakeResult.assessment?.success !== false) {
-      const startupBlock = readCodexReviewStartupBlock(wakeResult.output);
-      if (startupBlock) return { ok: false, code: 'V2_STARTUP_BLOCKED', reason: startupBlock, stage: 'review' };
-    }
-    return {
-      ok: false,
-      code: wakeResult.assessment && !wakeResult.assessment.success
-        ? wakeResult.assessment.errorCode || 'REVIEW_FAILED'
-        : wakeResult.exitCode !== undefined && wakeResult.exitCode !== 0 ? 'NONZERO_EXIT' : 'NO_VERDICT',
-      reason:
-        wakeResult.error ||
-        'Reviewer turn ended without recording a review verdict',
-      stage: 'review',
-      quotaResetsAt: wakeResult.quotaResetsAt,
-      transient: wakeResult.assessment?.errorCode !== 'RATE_LIMITED' && wakeResult.transient === true &&
-        wakeResult.assessment?.errorCode !== 'EMPTY_OUTPUT' &&
-        wakeResult.assessment?.errorCode !== 'TIMEOUT' && wakeResult.assessment?.errorCode !== 'UNKNOWN',
-    };
+  private executeReviewAdapter(...args: Parameters<DevelopReviewAdapters['executeReviewAdapter']>) {
+    return this.developReviewAdapters.executeReviewAdapter(...args);
   }
 
-  /**
-   * Adapter for phase: merge
-   */
-  private async executeMergeAdapter(
-    threadId: string,
-    runId: string,
-    purpose?: 'bootstrap' | 'merge_resolution',
-    onChildPid?: (pid: number | undefined, childProcess?: ChildProcess, childBirthId?: string) => void | Promise<void>,
-    mergeRelease?: () => void,
-    identity?: { operationId?: string; generation?: number; round?: number },
-    runMergeLock?: MeshFileLock,
-  ): Promise<PhaseResult> {
-    this.taskStore.ensureUpToDate();
-    const thread = this.taskStore.getTask(threadId);
-    if (!thread) return { ok: false, code: 'NOT_FOUND', reason: 'Task not found' };
-
-    // Pre-spawn invalidation check
-    if (thread.execution?.version === 2 && identity) {
-      if (
-        !thread.execution?.run ||
-        thread.execution.run.id !== runId ||
-        thread.execution.run.state === 'stopping' ||
-        thread.execution.run.unconfirmed ||
-        thread.status === 'paused' ||
-        thread.status === 'completed' ||
-        thread.status === 'failed' ||
-        Boolean(thread.cleanup) ||
-        (identity?.generation !== undefined && thread.execution.generation !== identity.generation) ||
-        (identity?.operationId !== undefined && thread.execution.operationId !== identity.operationId) ||
-        (identity?.round !== undefined && thread.execution.round !== identity.round)
-      ) {
-        return {
-          ok: false,
-          code: 'INVALIDATED_BEFORE_SPAWN',
-          reason: thread.cleanup
-            ? `Task reserved for cleanup (${thread.cleanup.action})`
-            : thread.status === 'paused'
-              ? 'Task was paused before spawn'
-              : 'Execution identity invalidated before spawn',
-        };
-      }
-    }
-
-    try {
-      const mergeResult = await this.mergeCoordinator.mergeApprovedAttempt(threadId, onChildPid, mergeRelease, false, runMergeLock);
-      if (mergeResult.status === 'merged' || mergeResult.status === 'no_changes') {
-        if (this.taskStore.getTask(threadId)?.worktree?.integration?.stashRecoveryPending) {
-          return { ok: true, recoveryPending: 'stash_metadata' };
-        }
-        return { ok: true };
-      }
-
-      if (mergeResult.review) {
-        return { ok: false, code: mergeResult.status.toUpperCase(), reason: mergeResult.message, stage: 'merge', mergeReview: mergeResult.review };
-      }
-      if (mergeResult.status === 'stale' || mergeResult.status === 'conflict') {
-        return {
-          ok: false,
-          code: 'CAS_CONFLICT',
-          reason: mergeResult.message || 'Target advanced or conflict detected',
-          stage: 'merge',
-          transient: true,
-        };
-      }
-
-      return {
-        ok: false,
-        code: mergeResult.status.toUpperCase(),
-        reason: mergeResult.message || `Merge failed with status ${mergeResult.status}`,
-        stage: 'merge',
-        transient: false,
-      };
-    } catch (err: any) {
-      const hasPendingStashJournal = this.mergeCoordinator.hasPendingStashCleanupJournal(threadId);
-      const stashRecovery = hasPendingStashJournal
-        ? this.mergeCoordinator.getLandedPendingStashRecovery(threadId)
-        : undefined;
-      if (hasPendingStashJournal && !stashRecovery) {
-        return {
-          ok: false, code: 'STASH_RECOVERY_JOURNAL_UNVERIFIED',
-          reason: `A durable stash cleanup journal remains pending, but its landed commit and pinned target could not be verified. Cause: ${err?.message || String(err)}`,
-          stage: 'merge', transient: false,
-        };
-      }
-      if (stashRecovery) {
-        const expectedOperationId = identity?.operationId || thread.execution?.operationId;
-        const expectedGeneration = identity?.generation ?? thread.execution?.generation;
-        const expectedRound = identity?.round ?? thread.execution?.round;
-        const pinnedTarget = thread.worktree?.deliveryTarget;
-        const transactionIdentity = stashRecovery.executionIdentity;
-        const transactionMatchesRun = thread.execution?.version !== 2 || Boolean(
-          transactionIdentity && transactionIdentity.runId === runId &&
-          transactionIdentity.operationId === expectedOperationId &&
-          transactionIdentity.generation === expectedGeneration &&
-          transactionIdentity.round === expectedRound,
-        );
-        if (thread.execution?.version === 2 && expectedOperationId && expectedGeneration !== undefined &&
-            expectedRound !== undefined && pinnedTarget?.ref === stashRecovery.targetRef && transactionMatchesRun) {
-          const hasLandingStash = Boolean(stashRecovery.stashSha);
-          const latest = this.taskStore.reloadTask(threadId);
-          const interrupted = Boolean(latest && (
-            latest.status === 'paused' || latest.cleanup || latest.execution?.run?.id !== runId ||
-            latest.execution.run.state === 'stopping' || latest.execution.run.unconfirmed
-          ));
-          if (interrupted) {
-            // A pause/delete owns the state transition now. Record the exact
-            // landed/stash recovery facts without changing its status, cleanup
-            // intent, or run identity; the matching native Job exit receipt is
-            // still required before a later resume may recover the worktree.
-            if (latest && latest.status === 'paused' && !latest.cleanup &&
-                latest.execution?.run?.id === runId && latest.execution.operationId === expectedOperationId &&
-                latest.execution.generation === expectedGeneration && latest.execution.round === expectedRound) {
-              try {
-                await this.transitionTask(threadId, (current) => {
-                  const control = current.execution;
-                  if (control?.version !== 2 || control.run?.id !== runId ||
-                      control.operationId !== expectedOperationId || control.generation !== expectedGeneration ||
-                      control.round !== expectedRound || current.status !== 'paused' || current.cleanup) {
-                    throw new Error('Pause identity changed while preserving landed stash recovery evidence.');
-                  }
-                  const pendingMessage = `Stash metadata cleanup remains pending (${stashRecovery.phase}): ${stashRecovery.error}`;
-                  current.worktree!.integration = {
-                    ...current.worktree!.integration, phase: 'blocked', sourceCommit: stashRecovery.sourceCommit,
-                    candidateCommit: stashRecovery.candidateCommit, targetOldCommit: stashRecovery.targetOldCommit,
-                    targetCommit: stashRecovery.targetCommit, targetPath: stashRecovery.checkoutPath,
-                    mergedCommit: stashRecovery.candidateCommit, stashRecoveryPending: true,
-                    stashRecoveryLockHeld: stashRecovery.stashRecoveryLockHeld,
-                    stashRestore: { status: 'stash_cleanup_uncertain', sha: stashRecovery.stashSha, error: pendingMessage },
-                    error: pendingMessage, updatedAt: new Date().toISOString(),
-                  };
-                  current.summary.lastOutputSnippet = pendingMessage;
-                });
-              } catch (recordError) {
-                return { ok: false, code: 'STASH_RECOVERY_LEDGER_PENDING',
-                  reason: `Pause intent was preserved, but landed stash recovery evidence remains only in its transaction journal: ${(recordError as Error).message}`,
-                  stage: 'merge', transient: false };
-              }
-            }
-            return { ok: false, code: 'MERGE_INTERRUPTED_STASH_RECOVERY_PENDING',
-              reason: 'The merge was interrupted by pause, deletion, or run invalidation. Its landed target and stash transaction are retained for exact-identity recovery after Job exit confirmation.',
-              stage: 'merge', transient: false };
-          }
-          try {
-            await this.transitionTask(threadId, (current) => {
-              const control = current.execution;
-              if (control?.version !== 2 || control.phase !== 'merge' || control.operationId !== expectedOperationId ||
-                  control.generation !== expectedGeneration || control.round !== expectedRound || control.run?.id !== runId ||
-                  control.run.state === 'stopping' || control.run.unconfirmed || current.status !== 'merging' || current.cleanup ||
-                  current.worktree?.approvedCommit !== stashRecovery.sourceCommit ||
-                  current.worktree.deliveryTarget?.ref !== pinnedTarget.ref ||
-                  current.worktree.deliveryTarget.branch !== pinnedTarget.branch ||
-                  current.worktree.deliveryTarget.repositoryPath !== pinnedTarget.repositoryPath ||
-                  current.worktree.deliveryTarget.ref !== stashRecovery.targetRef) {
-                throw new Error('The V2 merge identity or pinned delivery target changed before stash recovery was recorded.');
-              }
-              const pendingMessage = `${hasLandingStash ? 'Stash metadata cleanup' : 'Landed merge transaction'} remains pending (${stashRecovery.phase}): ${stashRecovery.error}`;
-              current.worktree.integration = {
-                ...current.worktree.integration, phase: 'blocked', sourceCommit: stashRecovery.sourceCommit,
-                candidateCommit: stashRecovery.candidateCommit, targetOldCommit: stashRecovery.targetOldCommit,
-                targetCommit: stashRecovery.targetCommit, targetPath: stashRecovery.checkoutPath,
-                mergedCommit: stashRecovery.candidateCommit, stashRecoveryPending: hasLandingStash, landingRecoveryPending: !hasLandingStash,
-                stashRecoveryLockHeld: stashRecovery.stashRecoveryLockHeld,
-                stashRestore: { status: 'stash_cleanup_uncertain', sha: stashRecovery.stashSha, error: pendingMessage },
-                error: pendingMessage, updatedAt: new Date().toISOString(),
-              };
-              const hasPendingEntry = (current.mergeHistory || []).some((entry) =>
-                entry.phase === 'stash_cleanup' && entry.result === 'pending' && entry.candidateCommit === stashRecovery.candidateCommit);
-              if (!hasPendingEntry) {
-                current.mergeHistory = [...(current.mergeHistory || []), {
-                  id: crypto.randomUUID(), number: (current.mergeHistory?.length || 0) + 1,
-                  at: new Date().toISOString(), phase: 'stash_cleanup', result: 'pending',
-                  error: pendingMessage, errorCode: 'STASH_CLEANUP_PENDING',
-                }];
-              }
-              current.summary.lastOutputSnippet = pendingMessage;
-            });
-            return { ok: true, recoveryPending: hasLandingStash ? 'stash_metadata' : 'landing_transaction' };
-          } catch (recordError: any) {
-            return {
-              ok: false, code: 'STASH_RECOVERY_LEDGER_PENDING',
-              reason: `The landed commit is preserved, but stash recovery evidence could not be committed: ${(recordError as Error)?.message || recordError}`,
-              stage: 'merge', transient: false,
-            };
-          }
-        }
-        return {
-          ok: false, code: 'STASH_RECOVERY_IDENTITY_MISMATCH',
-          reason: 'The durable stash cleanup journal is pending, but its V2 run or pinned delivery target could not be verified.',
-          stage: 'merge', transient: false,
-        };
-      }
-      const currentBeforeFallback = this.taskStore.reloadTask(threadId);
-      const fallbackIdentityMatches = Boolean(currentBeforeFallback && currentBeforeFallback.execution?.version === 2 &&
-        currentBeforeFallback.execution.run?.id === runId &&
-        currentBeforeFallback.execution.operationId === (identity?.operationId || thread.execution?.operationId) &&
-        currentBeforeFallback.execution.generation === (identity?.generation ?? thread.execution?.generation) &&
-        currentBeforeFallback.execution.round === (identity?.round ?? thread.execution?.round) &&
-        currentBeforeFallback.execution.phase === 'merge' && currentBeforeFallback.status === 'merging' &&
-        currentBeforeFallback.execution.run.state !== 'stopping' && !currentBeforeFallback.execution.run.unconfirmed &&
-        !currentBeforeFallback.cleanup);
-      if (fallbackIdentityMatches && await this.mergeCoordinator.hasLandedCandidate(threadId)) {
-        for (let retry = 0; retry < 3; retry++) {
-          try {
-            await this.transitionTask(threadId, (t) => {
-              const control = t.execution;
-              if (control?.version !== 2 || control.run?.id !== runId ||
-                  control.operationId !== (identity?.operationId || thread.execution?.operationId) ||
-                  control.generation !== (identity?.generation ?? thread.execution?.generation) ||
-                  control.round !== (identity?.round ?? thread.execution?.round) || control.phase !== 'merge' ||
-                  control.run.state === 'stopping' || control.run.unconfirmed || t.status !== 'merging' || t.cleanup) {
-                throw new Error('The merge run was interrupted or changed before landed-candidate settlement.');
-              }
-              t.status = 'completed';
-              if (t.worktree?.integration) {
-                t.worktree.integration.phase = 'merged';
-              }
-            });
-            return { ok: true };
-          } catch {
-            await new Promise((r) => setTimeout(r, 100));
-          }
-        }
-      }
-      return {
-        ok: false,
-        code: 'MERGE_ERROR',
-        reason: (err as Error)?.message || String(err),
-        stage: 'merge',
-        transient: false,
-      };
-    }
+  private executeMergeAdapter(...args: Parameters<MergeAdapter['executeMergeAdapter']>) {
+    return this.mergeAdapter.executeMergeAdapter(...args);
   }
 
   /**
@@ -2565,6 +2110,7 @@ export class ExecutionController {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
     if (thread?.execution?.version !== 2) return;
+    if (phase === 'merge' && this.matchingRepositoryRelease(thread)) return;
 
     // Check anti-stale protection: must strictly match current runId, generation, and operationId
     if (!thread.execution.run || thread.execution.run.id !== runId) {
@@ -2606,6 +2152,9 @@ export class ExecutionController {
       }
       if (t.cleanup) {
         throw new Error(`Task is marked for cleanup (${t.cleanup.action})`);
+      }
+      if (phase === 'merge' && this.matchingRepositoryRelease(t)) {
+        throw new Error('Repository lock release remains unconfirmed for this run.');
       }
       const finalizedMerge = phase === 'merge' && result.ok && t.status === 'completed' &&
         (t.worktree?.integration?.phase === 'merged' || t.worktree?.integration?.phase === 'no_changes');
@@ -2710,6 +2259,22 @@ export class ExecutionController {
         // Merge succeeded -> completed!
         await this.transitionTask(threadId, (t) => {
           validateRunMatch(t);
+          const worktree = t.worktree;
+          const evidence = result.landedEvidence;
+          if (evidence) {
+            if (!worktree || worktree.approvedCommit !== evidence.sourceCommit ||
+                worktree.deliveryTarget?.ref !== evidence.targetRef ||
+                worktree.deliveryTarget.repositoryPath !== evidence.repositoryPath ||
+                worktree.integration?.stashRecoveryPending || worktree.integration?.landingRecoveryPending) {
+              throw new Error('Landed transaction identity changed before merge settlement.');
+            }
+            worktree.integration = { ...worktree.integration, phase: 'merged', sourceCommit: evidence.sourceCommit,
+              mergedCommit: evidence.mergedCommit, targetOldCommit: evidence.targetOldCommit,
+              targetCommit: evidence.targetCommit, targetPath: evidence.targetPath, updatedAt: new Date().toISOString() };
+          } else if (worktree?.integration?.phase === 'merging' && worktree.integration.mergedCommit) {
+            worktree.integration.phase = 'merged';
+          }
+          if (worktree) worktree.mergePending = false;
           t.status = 'completed';
           t.execution!.run = undefined;
         });
@@ -2718,7 +2283,7 @@ export class ExecutionController {
     }
 
     // FAILURE in this phase:
-    const { code, reason, stage, quotaResetsAt, transient, mergeReview } = result;
+    const { code, reason, stage, mergeReview } = result;
     if (phase === 'merge' && (mergeReview || thread.status === 'reviewing') &&
         !thread.worktree?.integration?.stashRecoveryPending) {
       await this.transitionTask(threadId, (t) => {
@@ -2750,19 +2315,12 @@ export class ExecutionController {
       await this.startExecution(threadId, 'review');
       return;
     }
-    const autoRetriesUsed = thread.execution.autoRetriesUsed || 0;
-    const hasAutomaticRestartBudget =
-      autoRetriesUsed < thread.execution.budget.maxAutoRetries &&
-      thread.execution.budget.spentActiveMs < thread.execution.budget.limitMs;
-    const canRetry =
-      code !== 'RATE_LIMITED' &&
-      Boolean(transient) &&
-      hasAutomaticRestartBudget;
+    const disposition = classifyPhaseFailure(result, thread.execution);
 
-    if (quotaResetsAt && hasAutomaticRestartBudget) {
+    if (disposition.kind === 'quota') {
       // Known quota reset time: queue until reset without consuming retry count,
       // but only if the controller is still allowed to automatically restart.
-      const resetTime = Date.parse(quotaResetsAt);
+      const resetTime = Date.parse(disposition.quotaResetsAt);
       const notBefore = new Date(Math.max(this.wallClockNow() + 30_000, resetTime + 20_000)).toISOString();
       await this.setQueuedState(threadId, phase, 'quota', notBefore, { code, reason }, {
         runId,
@@ -2773,8 +2331,8 @@ export class ExecutionController {
       return;
     }
 
-    if (canRetry) {
-      const nextUsed = autoRetriesUsed + 1;
+    if (disposition.kind === 'retry') {
+      const nextUsed = disposition.nextUsed;
       const backoffMs = this.retryBackoffsMs[Math.min(nextUsed - 1, this.retryBackoffsMs.length - 1)];
       const notBefore = new Date(this.wallClockNow() + backoffMs).toISOString();
       let dependencyParked = false;
@@ -2834,11 +2392,12 @@ export class ExecutionController {
         t.status = 'reviewing';
         return;
       }
+      const at = new Date().toISOString();
       enterTaskFailure(t, {
         stage: failureStage,
         reason: reason || code,
         code,
-        at: new Date().toISOString(),
+        at,
         round: t.currentRound || 1,
       });
       if (failureStage === 'execution') {
@@ -2855,7 +2414,7 @@ export class ExecutionController {
       }
       if (t.execution) {
         t.execution.run = undefined;
-        t.execution.lastOutcome = { code, reason, at: new Date().toISOString() };
+        t.execution.lastOutcome = { code, reason, at };
       }
       t.status = 'failed';
     });
@@ -2874,7 +2433,7 @@ export class ExecutionController {
       conflictFiles?: string[];
       logPath?: string;
     },
-    reviewerRunId?: string,
+    reviewerRunId?: ReviewerRunEvidence,
   ): Promise<TaskDecisionRecord> {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -2882,7 +2441,7 @@ export class ExecutionController {
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
 
     requireV2ExecutionEligibility(thread, 'request a decision for this task');
-    if (reviewerRunId) assertCurrentReviewerRun(thread, reviewerRunId);
+    if (reviewerRunId) assertReviewerActionRun(thread, reviewerRunId, 'decision');
 
     const decisionId = crypto.randomUUID();
     const phase: ExecutionPhase = thread.execution?.phase || 'develop';
@@ -2910,7 +2469,7 @@ export class ExecutionController {
 
     // CAS FIRST: Persist decision and wait_decision before stopping any process
     await this.transitionTask(threadId, (t) => {
-      if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
+      if (reviewerRunId) assertReviewerActionRun(t, reviewerRunId, 'decision');
       if (capturedV2) {
         if (t.cleanup || t.execution?.version !== 2 || t.execution.operationId !== capturedV2.operationId ||
             t.execution.generation !== capturedV2.generation || t.execution.phase !== capturedV2.phase ||
@@ -3119,7 +2678,7 @@ export class ExecutionController {
    * Manual retry: creates a new generation, resets autoRetriesUsed and spentActiveMs.
    * Executor changes can wait for approval before the guarded retry transition.
    */
-  public async retryOperation(threadId: string, prepare?: () => Promise<void>): Promise<DelegationThread> {
+  public async retryOperation(threadId: string, prepare?: () => Promise<void>, planRetry?: PlanRetryGuard): Promise<DelegationThread> {
     if (!this.admissionEnabled) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
@@ -3127,7 +2686,27 @@ export class ExecutionController {
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
     requireV2ExecutionEligibility(thread, 'retry this task');
 
+    if (planRetry) {
+      const prior = thread.planRetryReceipts?.find(r => r.intentId === planRetry.intentId);
+      if (prior) {
+        if (prior.failureRevision !== planRetry.failureRevision || !samePlanRetryRetarget(prior.retarget, planRetry.retarget) || (prior.stage || 'execution') !== (planRetry.stage || 'execution') || prior.planRef.planId !== planRetry.planRef.planId || prior.planRef.nodeId !== planRetry.planRef.nodeId || prior.planRef.attemptNo !== planRetry.planRef.attemptNo || prior.planRef.intentId !== planRetry.planRef.intentId) throw new Error('PLAN_RETRY_IDENTITY_CONFLICT');
+        return thread;
+      }
+      const stage = planRetry.stage || 'execution';
+      if (prepare || thread.failure?.stage !== stage || (stage === 'execution' && thread.execution.phase !== 'develop') || (['review', 'bootstrap'].includes(stage) && thread.execution.phase !== 'review') || (stage === 'merge' && (thread.execution.phase !== 'merge' || thread.failure.code !== 'VALIDATION_FAILED'))) throw new Error('PLAN_RETRY_STAGE_UNSUPPORTED');
+    }
+
     const captured = thread.execution;
+    if (isConfirmedBootstrapHandoffFailure(thread)) {
+      if (prepare) {
+        await recoverConfirmedBootstrapHandoff(this.taskStore, threadId, undefined, true);
+        await prepare();
+      }
+      const recovered = await recoverConfirmedBootstrapHandoff(this.taskStore, threadId, undefined, false, planRetry);
+      if (!this.ownsRuns) return recovered;
+      await this.startExecution(threadId);
+      return this.taskStore.getTask(threadId) || recovered;
+    }
     const assertRetryable = (t: DelegationThread, e: ExecutionControl) => {
       if (t.cleanup || e.next) throw new Error(`Cannot retry task ${threadId}: cleanup or handoff is pending`);
       if (t.status !== 'failed' && t.status !== 'queued') throw new Error(`Cannot retry task ${threadId}: state ${t.status} is not retryable`);
@@ -3160,6 +2739,11 @@ export class ExecutionController {
         throw new Error(`Cannot retry task ${threadId}: execution identity changed`);
       }
       assertRetryable(t, e);
+      if (planRetry) {
+        const stage = planRetry.stage || 'execution';
+        if (!planRetryRetargetIsCurrent(t, planRetry)) throw new Error('PLAN_RETARGET_SUPERSEDED');
+        if (!planRetry.intentId || t.status !== 'failed' || t.failure?.stage !== stage || t.failureRevision !== planRetry.failureRevision || t.reviewBlocked || (t.decision && !t.decision.answer) || (stage === 'execution' && e.phase !== 'develop') || (['review', 'bootstrap'].includes(stage) && e.phase !== 'review') || (stage === 'merge' && (e.phase !== 'merge' || t.failure.code !== 'VALIDATION_FAILED')) || e.run || e.next || e.queue || t.planRef?.planId !== planRetry.planRef.planId || t.planRef.nodeId !== planRetry.planRef.nodeId || t.planRef.attemptNo !== planRetry.planRef.attemptNo || t.planRef.intentId !== planRetry.planRef.intentId || t.planRetryReceipts?.some(r => r.intentId === planRetry.intentId)) throw new Error('PLAN_RETRY_STALE_OR_INELIGIBLE');
+      }
       if (e.phase === 'develop') {
         const round = t.rounds.find(entry => entry.round === e.round && entry.type !== 'approval');
         if (!round) throw new Error('Cannot retry execution: current work round is missing.');
@@ -3191,12 +2775,13 @@ export class ExecutionController {
       }
       clearTaskFailure(t);
       e.generation += 1;
+      if (planRetry) (t.planRetryReceipts ??= []).push({ ...structuredClone(planRetry), generation: e.generation, acceptedAt: new Date().toISOString() });
       e.attempt = 0;
       e.autoRetriesUsed = 0;
       e.budget.spentActiveMs = 0;
       e.run = undefined;
       e.queue = undefined;
-      if (retryBootstrap || !this.ownsRuns) t.status = 'queued';
+      if (retryBootstrap || !this.ownsRuns || planRetry) t.status = 'queued';
     });
     const nextGen = updated.execution?.generation ?? captured.generation + 1;
     await this.startExecution(threadId, captured.phase, { allowStates: ['failed', 'queued'], generation: nextGen });
@@ -3209,10 +2794,18 @@ export class ExecutionController {
   public async resumeOperation(threadId: string, by = 'user'): Promise<DelegationThread> {
     if (!this.admissionEnabled) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed.');
     this.taskStore.ensureUpToDate();
-    const thread = this.taskStore.getTask(threadId);
+    let thread = this.taskStore.getTask(threadId);
     if (thread) assertDedicatedTask(thread);
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
     requireV2ExecutionEligibility(thread, 'resume this task');
+    if (this.matchingRepositoryRelease(thread) || thread.execution?.run?.repositoryLockHelper ||
+        (thread.execution?.phase === 'merge' && thread.execution.run?.mergeLockHelper)) {
+      const recovery = await this.settleMergeLockRun(thread);
+      if (recovery?.reason !== 'merge_lock_error_requires_intervention') throw new Error('Cannot resume: repository lock or process exit is unconfirmed.');
+      thread = this.taskStore.reloadTask(threadId);
+      if (!thread) throw new Error(`Task thread not found: ${threadId}`);
+      requireV2ExecutionEligibility(thread, 'resume this task');
+    }
 
     const captured = thread.execution;
     const updated = await this.transitionTask(threadId, (t) => {
@@ -3260,6 +2853,19 @@ export class ExecutionController {
     const cancellations = new CancellationRegistry(this.storageDir);
     cancellations.clear(threadId);
     if (cancellations.peek(threadId)) throw new Error(`Cannot resume task ${threadId}: cancellation request could not be cleared.`);
+    const reviewBlock = updated.execution!.phase === 'review' ? updated.reviewBlocked : undefined;
+    if (reviewBlock) {
+      const parked = await this.taskStore.transitionExecution(threadId, updated.execution!.revision, task => {
+        if (task.cleanup || task.execution?.run || cancellations.peek(threadId)) {
+          throw new Error('Task changed while preparing to restore its parked review.');
+        }
+        task.status = 'reviewing';
+        task.execution!.queue = { reason: 'dependency', enteredAt: reviewBlock.at };
+      });
+      this.wakeQueuedTasks();
+      return parked;
+    }
+    if (!this.ownsRuns && updated.status !== 'paused') return updated;
     if (!this.ownsRuns && updated.status === 'paused') {
       return this.taskStore.transitionExecution(threadId, updated.execution!.revision, (task) => {
         if (task.status !== 'paused' || task.cleanup || task.execution?.run || cancellations.peek(threadId)) {
@@ -3281,11 +2887,13 @@ export class ExecutionController {
     by = 'user',
     cleanupToken?: string,
     expected?: { generation: number; operationId: string },
+    planPause?: PlanPauseGuard,
   ): Promise<DelegationThread> {
     this.taskStore.ensureUpToDate();
     const thread = this.taskStore.getTask(threadId);
     if (!thread) throw new Error(`Task thread not found: ${threadId}`);
 
+    if (planPause && thread.execution?.version !== 2) throw new Error('PLAN_PAUSE_CONTROLLER_UNAVAILABLE');
     if (thread.execution?.version === 2) {
       if (expected && (thread.execution.generation !== expected.generation || thread.execution.operationId !== expected.operationId)) {
         throw new Error(`Cannot pause task ${threadId}: execution generation or operation changed.`);
@@ -3294,6 +2902,17 @@ export class ExecutionController {
         ...run.mergeLockHelper,
       });
       const captured = thread.execution;
+      const recordPlanPause = (task: DelegationThread): void => {
+        if (!planPause) return;
+        const execution = task.execution;
+        if (!planPause.intentId || task.planRef?.planId !== planPause.planRef.planId || task.planRef?.nodeId !== planPause.planRef.nodeId || task.planRef?.attemptNo !== planPause.planRef.attemptNo || task.planRef?.intentId !== planPause.planRef.intentId ||
+            execution?.version !== 2 || execution.operationId !== planPause.operationId || execution.generation !== planPause.generation ||
+            execution.run?.id !== planPause.runId || !['queued', 'running', 'reviewing', 'merging'].includes(task.status) || task.cleanup) {
+          throw new Error('PLAN_PAUSE_STALE_OR_INELIGIBLE');
+        }
+        if (task.planPauseReceipts?.some(r => r.intentId === planPause.intentId)) throw new Error('PLAN_PAUSE_ALREADY_RECORDED');
+        (task.planPauseReceipts ??= []).push({ ...structuredClone(planPause), acceptedAt: new Date().toISOString() });
+      };
       const capturedRun = captured.run ? structuredClone(captured.run) : undefined;
       const cleanupMatches = (task: DelegationThread) => !task.cleanup || Boolean(
         cleanupToken && task.cleanup.token === cleanupToken && task.cleanup.action === 'delete' &&
@@ -3307,6 +2926,7 @@ export class ExecutionController {
               execution.operationId !== captured.operationId || execution.run || !cleanupMatches(task)) {
             throw new Error(`Cannot pause task ${threadId}: execution changed or cleanup is active.`);
           }
+          recordPlanPause(task);
           appendInterruption(task, { kind: 'paused', reason, at: new Date().toISOString(), by });
           task.status = 'paused';
           execution.queue = undefined;
@@ -3324,6 +2944,7 @@ export class ExecutionController {
             JSON.stringify(execution.next) !== JSON.stringify(capturedNext)) {
           throw new Error(`Cannot pause task ${threadId}: run identity changed or cleanup is active.`);
         }
+        recordPlanPause(task);
         for (const scope of execution.run.processScopes || []) {
           if (scope.backend !== 'windows-job' || scope.threadId !== threadId || scope.runId !== capturedRun.id ||
               scope.operationId !== captured.operationId || scope.generation !== captured.generation) continue;
@@ -3482,8 +3103,9 @@ export class ExecutionController {
         }
         const probe = probeProcessIdentity(childPid, expectedBirth);
         if (probe === 'alive') {
-          killPidTree(childPid);
-          const exited = await confirmProcessTreeExit(childPid, PROCESS_STOP_TIMEOUT_MS, expectedBirth);
+          const exited = process.platform === 'win32'
+            ? await stopVerifiedChildTree(childPid, true, undefined, expectedBirth, PROCESS_STOP_TIMEOUT_MS)
+            : (killPidTree(childPid), await confirmProcessTreeExit(childPid, PROCESS_STOP_TIMEOUT_MS, expectedBirth));
           if (!exited) {
             const updated = await this.transitionTask(threadId, (t) => {
               appendInterruption(t, {

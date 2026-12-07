@@ -30,7 +30,7 @@ import { MergeCoordinator, MergeResult } from './merge-coordinator';
 import { assertCanExecute } from './agent-capabilities';
 import { createMergeLog, noteMergeFailure, resetMergeBudget } from './merge-recovery';
 import { ExecutionController } from './execution-controller';
-import { assertCurrentReviewerRun, requireV2ExecutionEligibility } from './execution-gate';
+import { assertReviewerActionRun, requireV2ExecutionEligibility, ReviewerRunEvidence } from './execution-gate';
 import { reviewDependencyIssue } from './review-wake';
 
 function hasPendingLandingRecovery(thread?: DelegationThread): boolean {
@@ -70,8 +70,8 @@ export class ReworkController {
     if (!this.executionAdmission) throw new Error(`V2_STARTUP_BLOCKED: runtime component preflight has not passed; cannot ${action}.`);
   }
 
-  private assertReviewAdmission(action: string, thread: DelegationThread | undefined, reviewerRunId?: string): void {
-    if (thread && reviewerRunId) assertCurrentReviewerRun(thread, reviewerRunId);
+  private assertReviewAdmission(action: string, thread: DelegationThread | undefined, reviewerRunId?: ReviewerRunEvidence): void {
+    if (thread && reviewerRunId) assertReviewerActionRun(thread, reviewerRunId, action === 'submit merge resolution' ? 'merge_resolution' : action === 'request a merge decision' ? 'decision' : 'review');
     else this.assertExecutionAdmission(action);
   }
 
@@ -80,11 +80,11 @@ export class ReworkController {
     this.retargetService.setModelApprovalHandler(handler);
   }
 
-  public retargetTask(threadId: string, overrides: ExecutorOverride, reason: string, by = 'caller') {
+  public retargetTask(threadId: string, overrides: ExecutorOverride, reason: string, by = 'caller', approvalHandler?: ModelApprovalHandler, planRetarget?: import('./types').PlanRetargetGuard) {
     this.assertExecutionAdmission('retarget this task');
     const thread = this.taskStore.getTask(threadId);
     requireV2ExecutionEligibility(thread, 'retarget this task');
-    return this.retargetService.retargetTask({ threadId, ...overrides, reason, by });
+    return planRetarget ? this.retargetService.retargetTask({ threadId, ...overrides, reason, by }, approvalHandler, planRetarget) : this.retargetService.retargetTask({ threadId, ...overrides, reason, by }, approvalHandler);
   }
 
   /**
@@ -114,7 +114,7 @@ export class ReworkController {
    * moves the task to another agent/model, in which case the session cannot
    * follow (see `TaskRetargetService`).
    */
-  public async requestRework(params: RequestReworkParams, reviewerRunId?: string): Promise<RequestReworkResult> {
+  public async requestRework(params: RequestReworkParams, reviewerRunId?: ReviewerRunEvidence): Promise<RequestReworkResult> {
     let thread = this.taskStore.getTask(params.threadId);
     this.assertReviewAdmission('request rework', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
@@ -260,7 +260,7 @@ export class ReworkController {
           await this.taskStore.transitionExecution(thread.threadId, currentRev, (t) => {
             assertDedicatedTask(t);
             requireV2ExecutionEligibility(t, 'commit this rework');
-            if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
+            if (reviewerRunId) assertReviewerActionRun(t, reviewerRunId, 'review');
             if (expectedOperationId && t.execution.operationId !== expectedOperationId) {
               throw new Error(
                 `Cannot request rework: execution operation changed concurrently (expected ${expectedOperationId}, found ${t.execution.operationId})`,
@@ -368,13 +368,13 @@ export class ReworkController {
     };
   }
 
-  public async retryTask(threadId: string, overrides: ExecutorOverride = {}): Promise<DelegationThread> {
+  public async retryTask(threadId: string, overrides: ExecutorOverride = {}, planRetry?: import('./types').PlanRetryGuard): Promise<DelegationThread> {
     this.assertExecutionAdmission('retry this task');
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; retry was not started.');
     const prepare = this.retargetService.hasOverride(overrides)
       ? () => this.applyExecutorOverride(threadId, overrides, 'retry_task: executor switch') : undefined;
-    return controller.retryOperation(threadId, prepare);
+    return planRetry ? controller.retryOperation(threadId, prepare, planRetry) : controller.retryOperation(threadId, prepare);
   }
   /**
    * Apply an approved executor override before resuming the existing operation.
@@ -452,7 +452,7 @@ export class ReworkController {
     reason?: string;
     waitingForThreadId?: string;
     by?: string;
-  }, reviewerRunId?: string): Promise<{ threadId: string; status: ThreadStatus; waitingForThreadId?: string; message: string }> {
+  }, reviewerRunId?: ReviewerRunEvidence): Promise<{ threadId: string; status: ThreadStatus; waitingForThreadId?: string; message: string }> {
     const thread = this.taskStore.getTask(params.threadId);
     this.assertReviewAdmission('change review state', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
@@ -486,7 +486,7 @@ export class ReworkController {
     };
 
     await this.taskStore.transitionExecution(thread.threadId, thread.execution.revision, fresh => {
-      if (reviewerRunId) assertCurrentReviewerRun(fresh, reviewerRunId);
+      if (reviewerRunId) assertReviewerActionRun(fresh, reviewerRunId, 'review');
       const execution = fresh.execution;
       if (execution?.version !== 2 || execution.phase !== 'review' || execution.next || fresh.cleanup ||
           execution.run?.state === 'stopping' || execution.run?.unconfirmed || fresh.status !== 'reviewing') {
@@ -521,7 +521,7 @@ export class ReworkController {
    * marked completed — that leaves the thread "completed" while the agent keeps
    * working, burning tokens on an orphaned round.
    */
-  public async approveTask(params: ApproveTaskParams, reviewerRunId?: string): Promise<ApproveResult> {
+  public async approveTask(params: ApproveTaskParams, reviewerRunId?: ReviewerRunEvidence): Promise<ApproveResult> {
     const thread = this.taskStore.getTask(params.threadId);
     this.assertReviewAdmission('approve this task', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
@@ -578,7 +578,7 @@ export class ReworkController {
         const updated = await this.taskStore.transitionExecution(thread.threadId, thread.execution.revision, (fresh) => {
           assertDedicatedTask(fresh);
           requireV2ExecutionEligibility(fresh, 'record this snapshot failure');
-          if (reviewerRunId) assertCurrentReviewerRun(fresh, reviewerRunId);
+          if (reviewerRunId) assertReviewerActionRun(fresh, reviewerRunId, 'review');
           const current = fresh.worktree;
           if (!current || fresh.execution.operationId !== thread.execution.operationId ||
               fresh.execution.generation !== thread.execution.generation ||
@@ -659,7 +659,7 @@ export class ReworkController {
           return await this.taskStore.transitionExecution(thread.threadId, currentRev, (t) => {
             assertDedicatedTask(t);
             requireV2ExecutionEligibility(t, 'commit this approval');
-            if (reviewerRunId) assertCurrentReviewerRun(t, reviewerRunId);
+            if (reviewerRunId) assertReviewerActionRun(t, reviewerRunId, 'review');
             if (expectedOperationId && t.execution.operationId !== expectedOperationId) {
               throw new Error(
                 `Cannot approve task: execution operation changed concurrently (expected ${expectedOperationId}, found ${t.execution.operationId})`,
@@ -777,7 +777,7 @@ export class ReworkController {
     });
   }
 
-  public async requestMergeDecision(threadId: string, question: string, background: string, suggestion: string, conflictFiles: string[] = [], logPath?: string, reviewerRunId?: string): Promise<{ threadId: string; status: 'wait_decision'; decisionId: string; nextAction: string; message: string }> {
+  public async requestMergeDecision(threadId: string, question: string, background: string, suggestion: string, conflictFiles: string[] = [], logPath?: string, reviewerRunId?: ReviewerRunEvidence): Promise<{ threadId: string; status: 'wait_decision'; decisionId: string; nextAction: string; message: string }> {
     const current = this.taskStore.getTask(threadId);
     this.assertReviewAdmission('request a merge decision', current, reviewerRunId);
     if (current) assertDedicatedTask(current);
@@ -818,7 +818,7 @@ export class ReworkController {
     return { threadId, status: updated.status, decisionId };
   }
 
-  public async retryMerge(threadId: string) {
+  public async retryMerge(threadId: string, planRetry?: import('./types').PlanRetryGuard) {
     this.assertExecutionAdmission('retry merge');
     const task = this.taskStore.getTask(threadId);
     if (task) assertDedicatedTask(task);
@@ -828,11 +828,11 @@ export class ReworkController {
     requireV2ExecutionEligibility(task, 'retry merge for this task');
     const controller = ExecutionController.getInstance();
     if (!controller) throw new Error('V2 execution controller is unavailable; merge retry was not started.');
-    const updated = await controller.retryOperation(threadId);
+    const updated = planRetry ? await controller.retryOperation(threadId, undefined, planRetry) : await controller.retryOperation(threadId);
     return { threadId, status: 'queued' as const, retryGeneration: updated.execution!.generation };
   }
 
-  public async submitMergeResolution(threadId: string, reviewerRunId?: string): Promise<{ threadId: string; status: 'QUEUED'; message: string }> {
+  public async submitMergeResolution(threadId: string, reviewerRunId?: ReviewerRunEvidence): Promise<{ threadId: string; status: 'QUEUED'; message: string }> {
     const thread = this.taskStore.getTask(threadId);
     this.assertReviewAdmission('submit merge resolution', thread, reviewerRunId);
     if (thread) assertDedicatedTask(thread);
@@ -863,7 +863,7 @@ export class ReworkController {
     const execution = thread.execution;
     await this.taskStore.transitionExecution(threadId, execution.revision, fresh => {
       assertDedicatedTask(fresh);
-      if (reviewerRunId) assertCurrentReviewerRun(fresh, reviewerRunId);
+      if (reviewerRunId) assertReviewerActionRun(fresh, reviewerRunId, 'merge_resolution');
       const run = fresh.execution?.run;
       if (fresh.execution?.version !== 2 || fresh.execution.phase !== 'review' || fresh.execution.next ||
           !run || run.id !== execution.run?.id || run.role !== 'reviewer' ||

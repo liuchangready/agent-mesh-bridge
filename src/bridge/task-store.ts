@@ -31,6 +31,8 @@ import {
   removeTaskArtifacts,
 } from './task-summary';
 import { MeshFileLock } from './mesh-file-lock';
+import { normalizeThread, readRawThreadFile, readThreadFile, writeThreadFile, writeAggregateFile, readTombstoneLines, appendTombstoneFile } from './infrastructure/task-ledger';
+export { normalizeThread } from './infrastructure/task-ledger';
 import { WindowsTaskLock } from './windows-process-helper';
 import { probeProcessIdentity } from './platform';
 import {
@@ -105,55 +107,6 @@ function canEvictForCapacity(task: DelegationThread): boolean {
     worktree.integration?.phase !== 'validation_failed' &&
     !!worktree.headCommit && !!worktree.baseCommit && worktree.headCommit === worktree.baseCommit
   );
-}
-
-/**
- * Normalize legacy thread status in-place.
- * Historical ledgers may carry `status: 'reworking'`; normalize it to `'running'`
- * on read while preserving all rounds, sessions, worktree, token usage, and interruptions.
- */
-export function normalizeThread(thread: DelegationThread): DelegationThread {
-  if (!thread) return thread;
-  const oldStatus = thread.status as string;
-  if (oldStatus === 'waiting_review') thread.status = 'reviewing';
-  if (oldStatus === 'waiting_merge') {
-    const phase = thread.worktree?.integration?.phase;
-    if (phase === 'waiting' || phase === 'ready' || !phase) {
-      thread.status = 'queued';
-      thread.queuePhase = 'merge';
-    } else if (['blocked', 'conflict', 'validation_failed'].includes(phase)) {
-      thread.status = 'reviewing';
-      if (thread.worktree) thread.worktree.mergePending = true;
-    } else {
-      thread.status = 'merging';
-    }
-  }
-  if (oldStatus === 'reworking') {
-    thread.status = 'running';
-  }
-  if (thread.status !== 'queued' && thread.status !== 'paused') thread.queuePhase = undefined;
-  // Controller records already carry explicit failure and execution identities.
-  if (thread.execution) return thread;
-  if (oldStatus === 'review_failed' || oldStatus === 'merge_failed' || oldStatus === 'failed') {
-    const validStage = thread.failure?.stage && ['bootstrap', 'execution', 'review', 'merge'].includes(thread.failure.stage)
-      ? thread.failure.stage : undefined;
-    const stage = oldStatus === 'review_failed' ? 'review' : oldStatus === 'merge_failed' ? 'merge' :
-      validStage || (thread.reviewBootstrap?.phase === 'failed' ? 'bootstrap' : 'execution');
-    const work = [...(thread.rounds || [])].reverse().find(r => r.type !== 'approval');
-    const merge = [...(thread.mergeHistory || [])].reverse().find(e => e.result === 'failed');
-    const reason = oldStatus === 'review_failed' ? thread.reviewFailure?.reason : oldStatus === 'merge_failed' ? merge?.error :
-      thread.failure?.reason || (stage === 'bootstrap' ? thread.reviewBootstrap?.lastError : stage === 'review' ? thread.reviewFailure?.reason :
-        stage === 'merge' ? merge?.error : work?.error || work?.interruption?.reason);
-    thread.status = 'failed';
-    thread.failure = { ...(oldStatus === 'failed' ? thread.failure : undefined), stage,
-      reason: reason?.trim() || '旧任务失败，原因未记录',
-      at: (oldStatus === 'failed' && thread.failure?.at) || (stage === 'review' ? thread.reviewFailure?.at : stage === 'merge' ? merge?.at : undefined) || thread.updatedAt || thread.createdAt };
-  }
-  if ((thread.finalSummary?.kind as string) === 'review_failed' && thread.finalSummary) {
-    thread.finalSummary.kind = 'failed';
-    thread.finalSummary.failureStage = 'review';
-  }
-  return thread;
 }
 
 /**
@@ -592,7 +545,7 @@ export class TaskStore extends EventEmitter {
       const id = name.slice(0, -'.json'.length);
       const existed = this.tasks.has(id);
       try {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const parsed = readRawThreadFile(file);
         if (parsed && parsed.threadId && this.isTaskTombstoned(parsed.threadId)) {
           this.tasks.delete(parsed.threadId);
           this.knownMtimes.set(name, mtime);
@@ -644,29 +597,10 @@ export class TaskStore extends EventEmitter {
     }
     this.ensureThreadsDir();
     const file = this.threadFilePath(thread.threadId);
-    const temp = `${file}.tmp.${process.pid}.${Date.now()}`;
     try {
-      const fd = fs.openSync(temp, 'w');
-      try { fs.writeFileSync(fd, JSON.stringify(thread, null, 2), 'utf8'); fs.fsyncSync(fd); }
-      finally { fs.closeSync(fd); }
-      for (let attempt = 0; ; attempt++) {
-        try { fs.renameSync(temp, file); break; }
-        catch (error: any) {
-          // Windows readers/scanners can briefly deny replacement. Preserve the
-          // old file and retry only the same atomic publish, never the mutation.
-          if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 19) throw error;
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-        }
-      }
-      if (process.platform !== 'win32') {
-        const dirFd = fs.openSync(path.dirname(file), 'r');
-        try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
-      }
+      writeThreadFile(file, thread);
       this.knownMtimes.set(path.basename(file), this.fileMtimeMs(file));
     } catch (err) {
-      try {
-        if (fs.existsSync(temp)) fs.unlinkSync(temp);
-      } catch {}
       console.error(`[TaskStore] Failed to persist thread ${thread.threadId}:`, err);
       throw new Error(`Could not durably persist task ${thread.threadId}: ${(err as Error)?.message || err}`, { cause: err });
     }
@@ -718,48 +652,20 @@ export class TaskStore extends EventEmitter {
       return timeB - timeA;
     });
     const truncated = sorted.slice(0, MAX_STORED_TASKS);
-    const tempFile = `${this.storageFile}.tmp.${process.pid}.${Date.now()}`;
     try {
-      fs.writeFileSync(tempFile, JSON.stringify(truncated, null, 2), 'utf8');
-      fs.renameSync(tempFile, this.storageFile);
+      writeAggregateFile(this.storageFile, truncated);
     } catch (err) {
       console.error(`[TaskStore] Failed to write aggregate ${this.storageFile}:`, err);
-      try {
-        if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
-      } catch {}
     }
   }
 
-  /**
-   * Save all tasks to disk atomically with hard 1,000 tasks truncation.
+  /** Refresh and publish the derived snapshot. Task files are authoritative;
+   * synchronous cache flushes cannot participate in the asynchronous task lock.
+   * Mutations must use the task write methods instead.
    */
   public saveToDisk(): void {
-    this.ensureUpToDate();
-    this.ensureThreadsDir();
-    const saved: string[] = [];
-    for (const thread of this.tasks.values()) {
-      if (thread.execution?.version === 2 || thread.cleanup) {
-        // v2 task state is authoritative on disk under the per-task execution lock.
-        // Active cleanups (v1 or v2) must not be overwritten by legacy saveToDisk.
-        continue;
-      }
-      const file = this.threadFilePath(thread.threadId);
-      if (fs.existsSync(file)) {
-        try {
-          const onDisk = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
-          if (onDisk.execution?.version === 2 || onDisk.cleanup) {
-            continue;
-          }
-        } catch (err) {
-          throw new Error(`Corrupted task file on disk for ${thread.threadId}: ${(err as Error)?.message || err}`);
-        }
-      }
-      this.persistThread(thread);
-      saved.push(thread.threadId);
-    }
-    this.enforceCapacity();
+    this.loadFromDisk();
     this.writeAggregate();
-    if (saved.length) this.emit('changed', Array.from(this.tasks.values()), saved);
   }
 
   /**
@@ -838,7 +744,7 @@ export class TaskStore extends EventEmitter {
       return undefined;
     }
     try {
-      const thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')) as DelegationThread);
+      const thread = readThreadFile(file);
       this.tasks.set(threadId, thread);
       this.knownMtimes.set(path.basename(file), this.fileMtimeMs(file));
       return structuredClone(thread);
@@ -916,6 +822,7 @@ export class TaskStore extends EventEmitter {
     change: (thread: DelegationThread) => void,
     cleanupToken?: string,
     runExitProof?: { runId: string; operationId: string; generation: number },
+    replacementToken?: string,
   ): Promise<DelegationThread> {
     return this.withExecutionLock(threadId, async () => {
       if (this.isTaskTombstoned(threadId)) {
@@ -927,7 +834,7 @@ export class TaskStore extends EventEmitter {
       const file = this.threadFilePath(threadId);
       if (fs.existsSync(file)) {
         try {
-          thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+          thread = readThreadFile(file);
         } catch (err) {
           throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
         }
@@ -935,6 +842,8 @@ export class TaskStore extends EventEmitter {
       if (!thread) {
         throw new Error(`Task thread not found: ${threadId}`);
       }
+      const replacement = thread.planReplacementReceipts?.find(r => r.state === 'reserved');
+      if (replacement && replacement.replacementRef.intentId !== replacementToken) throw new Error('PLAN_REPLACEMENT_PENDING');
       if (thread.cleanup && thread.cleanup.stage === 'in_progress' && cleanupToken !== thread.cleanup.token) {
         throw new Error(
           `Cannot transition execution for ${threadId}: task is reserved for cleanup (${thread.cleanup.action}) by token ${thread.cleanup.token}`,
@@ -947,7 +856,9 @@ export class TaskStore extends EventEmitter {
         );
       }
       const priorRun = thread.execution?.run;
+      const priorPlanRef = JSON.stringify(thread.planRef);
       change(thread);
+      if (JSON.stringify(thread.planRef) !== priorPlanRef) throw new Error('Task plan binding cannot be changed');
       if (cleanupToken && priorRun && !thread.execution?.run) {
         const cleanup = thread.cleanup;
         if (!runExitProof || runExitProof.runId !== priorRun.id ||
@@ -972,6 +883,39 @@ export class TaskStore extends EventEmitter {
     });
   }
 
+  /** Short task CAS; no Git or subprocess work is performed while holding the lock. */
+  public async claimPlanReplacement(guard: import('./types').PlanReplacementGuard): Promise<'reserved' | 'created' | 'no_side_effects'> {
+    for (;;) {
+      const current = this.reloadTask(guard.sourceThreadId); if (!current?.execution || current.execution.version !== 2) throw new Error('PLAN_REPLACEMENT_SOURCE_UNKNOWN');
+      let state: 'reserved' | 'created' | 'no_side_effects' = 'reserved';
+      try { await this.transitionExecution(guard.sourceThreadId, current.execution.revision, task => {
+        const same = (a: import('./types').PlanRef | undefined, b: import('./types').PlanRef) => !!a && a.planId === b.planId && a.nodeId === b.nodeId && a.attemptNo === b.attemptNo && a.intentId === b.intentId;
+        const active = task.planReplacementReceipts?.find(r => r.state === 'reserved');
+        const prior = task.planReplacementReceipts?.find(r => r.replacementRef.intentId === guard.replacementRef.intentId);
+        if (active && (!same(active.replacementRef, guard.replacementRef) || !same(active.sourceRef, guard.sourceRef) || active.failureRevision !== guard.failureRevision || active.sourceThreadId !== guard.sourceThreadId)) throw new Error('PLAN_REPLACEMENT_PENDING');
+        if (prior) { if (!same(prior.replacementRef, guard.replacementRef) || !same(prior.sourceRef, guard.sourceRef) || prior.failureRevision !== guard.failureRevision || prior.sourceThreadId !== guard.sourceThreadId) throw new Error('PLAN_REPLACEMENT_IDENTITY_CONFLICT'); state = prior.state; return; }
+        if (!same(task.planRef, guard.sourceRef) || guard.sourceRef.planId !== guard.replacementRef.planId || guard.sourceRef.nodeId !== guard.replacementRef.nodeId || task.status !== 'failed' || task.failureRevision !== guard.failureRevision || !task.failure || task.execution?.run || task.execution?.next || task.execution?.queue || task.cleanup) throw new Error('PLAN_REPLACEMENT_SOURCE_STALE');
+        (task.planReplacementReceipts ??= []).push({ ...structuredClone(guard), state: 'reserved', at: new Date().toISOString() });
+      }, undefined, undefined, guard.replacementRef.intentId); return state; }
+      catch (e) { if (/revision mismatch/i.test(String((e as Error).message))) continue; throw e; }
+    }
+  }
+  public async settlePlanReplacement(guard: import('./types').PlanReplacementGuard, result: 'created' | 'no_side_effects'): Promise<void> {
+    for (;;) {
+      const current = this.reloadTask(guard.sourceThreadId); if (!current?.execution) throw new Error('PLAN_REPLACEMENT_SOURCE_UNKNOWN');
+      const prior = current.planReplacementReceipts?.find(r => r.replacementRef.intentId === guard.replacementRef.intentId);
+      if (!prior) { if (result === 'created') throw new Error('PLAN_REPLACEMENT_RECEIPT_MISSING'); return; }
+      try { await this.transitionExecution(guard.sourceThreadId, current.execution.revision, task => {
+        const receipt = task.planReplacementReceipts?.find(r => r.replacementRef.intentId === guard.replacementRef.intentId);
+        const same = (a: import('./types').PlanRef, b: import('./types').PlanRef) => a.planId === b.planId && a.nodeId === b.nodeId && a.attemptNo === b.attemptNo && a.intentId === b.intentId;
+        if (!receipt || !same(receipt.sourceRef, guard.sourceRef) || !same(receipt.replacementRef, guard.replacementRef) || receipt.failureRevision !== guard.failureRevision || receipt.sourceThreadId !== guard.sourceThreadId) throw new Error('PLAN_REPLACEMENT_IDENTITY_CONFLICT');
+        if (receipt.state !== 'reserved' && receipt.state !== result) throw new Error('PLAN_REPLACEMENT_RESULT_CONFLICT');
+        receipt.state = result;
+      }, undefined, undefined, guard.replacementRef.intentId); return; }
+      catch (e) { if (/revision mismatch/i.test(String((e as Error).message))) continue; throw e; }
+    }
+  }
+
   /**
    * Acquire a cleanup reservation for a task under the task's short OS lock.
    * Sets thread.cleanup with the operation identity and returns the reservation token.
@@ -994,7 +938,7 @@ export class TaskStore extends EventEmitter {
       const file = this.threadFilePath(threadId);
       if (fs.existsSync(file)) {
         try {
-          thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+          thread = readThreadFile(file);
         } catch (err) {
           throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
         }
@@ -1005,6 +949,7 @@ export class TaskStore extends EventEmitter {
       if (this.isTaskTombstoned(threadId)) {
         throw new Error(`Task ${threadId} has already been deleted and cannot be cleaned up`);
       }
+      if (thread.planReplacementReceipts?.some(r => r.state === 'reserved')) throw new Error('PLAN_REPLACEMENT_PENDING');
       if (thread.cleanup) {
         if (action === 'delete' && thread.cleanup.action === 'delete' && thread.cleanup.stage === 'in_progress') {
           return { token: thread.cleanup.token, thread };
@@ -1083,7 +1028,7 @@ export class TaskStore extends EventEmitter {
     const file = this.threadFilePath(threadId);
     if (fs.existsSync(file)) {
       try {
-        thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+        thread = readThreadFile(file);
       } catch (err) {
         throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
       }
@@ -1121,7 +1066,7 @@ export class TaskStore extends EventEmitter {
         let current = this.tasks.get(threadId);
         if (fs.existsSync(file)) {
           try {
-            current = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+            current = readThreadFile(file);
           } catch (err) {
             throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
           }
@@ -1183,9 +1128,10 @@ export class TaskStore extends EventEmitter {
         const postTombstoneWarnings: string[] = [];
         this.ensureUpToDate();
         let current = this.tasks.get(threadId);
-        if (fs.existsSync(file)) {
+        const sourceFileExists = fs.existsSync(file);
+        if (sourceFileExists) {
           try {
-            current = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+            current = readThreadFile(file);
           } catch (err) {
             throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
           }
@@ -1204,6 +1150,7 @@ export class TaskStore extends EventEmitter {
         // resources; it must not keep the task visible in the active ledger.
         const record = {
           threadId: current.threadId,
+          planDispatchEvidence: this.planDeletionEvidence(sourceFileExists ? current : undefined),
           title: current.title,
           initiatorAgent: current.initiatorAgent,
           targetAgent: current.targetAgent,
@@ -1261,7 +1208,7 @@ export class TaskStore extends EventEmitter {
     return this.withExecutionLock(threadId, async () => {
       const file = this.threadFilePath(threadId);
       if (!fs.existsSync(file)) return false;
-      const thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')) as DelegationThread);
+      const thread = readThreadFile(file);
       const run = thread.execution?.run;
       if (!thread.cleanup || !thread.cleanup.operationId || !Number.isSafeInteger(thread.cleanup.generation) ||
           run?.id !== runId || run.state !== 'starting' || run.step === 'spawning' || run.spawnIntentAt) return false;
@@ -1289,7 +1236,7 @@ export class TaskStore extends EventEmitter {
       const file = this.threadFilePath(threadId);
       if (fs.existsSync(file)) {
         try {
-          thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+          thread = readThreadFile(file);
         } catch {}
       }
       if (!thread) return false;
@@ -1319,20 +1266,31 @@ export class TaskStore extends EventEmitter {
    * Check if a task has an entry in deleted_tasks.log.
    */
   public isTaskTombstoned(threadId: string): boolean {
-    const file = path.join(this.storageDir, 'deleted_tasks.log');
-    if (!fs.existsSync(file)) return false;
     try {
-      const content = fs.readFileSync(file, 'utf8');
-      return content.split(/\r?\n/).some((line) => {
-        try {
-          return JSON.parse(line).threadId === threadId;
-        } catch {
-          return false;
-        }
-      });
+      return readTombstoneLines(path.join(this.storageDir, 'deleted_tasks.log'), true)
+        .some((record) => record?.threadId === threadId);
     } catch {
       return false;
     }
+  }
+
+  private planDeletionEvidence(task: DelegationThread | undefined): import('./types').PlanDeletedDispatchEvidence | undefined {
+    const ref = task?.planRef; const workspace = task?.workspace; const worktree = task?.worktree; const target = worktree?.deliveryTarget;
+    if (!task || !ref || !workspace?.id || !workspace.rootPath || !workspace.executionPath || !worktree?.path || workspace.executionPath !== worktree.path || !worktree.commonDir || !target?.ref || !target.repositoryPath) return undefined;
+    return { threadId: task.threadId, planRef: structuredClone(ref), workspaceId: workspace.id, workspaceRoot: workspace.rootPath, executionPath: workspace.executionPath, worktreePath: worktree.path, commonDir: worktree.commonDir, deliveryRef: target.ref, deliveryRepositoryPath: target.repositoryPath };
+  }
+
+  /** Strictly read deletion evidence; malformed or contradictory tombstones remain unknown. */
+  public getDeletedPlanEvidence(threadId: string): import('./types').PlanDeletedDispatchEvidence | undefined {
+    let records: any[]; try { const text = fs.readFileSync(path.join(this.storageDir, 'deleted_tasks.log'), 'utf8'); if (text && !text.endsWith('\n')) throw new Error('Incomplete tombstone log'); records = text.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; }
+    const values = records.filter(r => r?.threadId === threadId && r.planDispatchEvidence !== undefined).map(r => r.planDispatchEvidence as import('./types').PlanDeletedDispatchEvidence);
+    if (!values.length) return undefined;
+    const first = values[0];
+    const valid = (v: import('./types').PlanDeletedDispatchEvidence) => v && v.threadId === threadId && v.planRef && typeof v.planRef.planId === 'string' && !!v.planRef.planId && typeof v.planRef.nodeId === 'string' && !!v.planRef.nodeId && Number.isSafeInteger(v.planRef.attemptNo) && v.planRef.attemptNo > 0 && typeof v.planRef.intentId === 'string' && !!v.planRef.intentId && typeof v.workspaceId === 'string' && !!v.workspaceId && typeof v.workspaceRoot === 'string' && !!v.workspaceRoot && typeof v.executionPath === 'string' && !!v.executionPath && v.executionPath === v.worktreePath && typeof v.commonDir === 'string' && !!v.commonDir && typeof v.deliveryRef === 'string' && !!v.deliveryRef && typeof v.deliveryRepositoryPath === 'string' && !!v.deliveryRepositoryPath;
+    const key = (v: import('./types').PlanDeletedDispatchEvidence) => JSON.stringify([v.threadId, v.planRef.planId, v.planRef.nodeId, v.planRef.attemptNo, v.planRef.intentId, v.workspaceId, v.workspaceRoot, v.executionPath, v.worktreePath, v.commonDir, v.deliveryRef, v.deliveryRepositoryPath]);
+    if (!valid(first) || values.some(v => !valid(v) || key(v) !== key(first))) throw new Error('Conflicting or invalid deleted plan evidence');
+    return structuredClone(first);
   }
 
   /**
@@ -1340,30 +1298,7 @@ export class TaskStore extends EventEmitter {
    * Throws on write or fsync failure to ensure task JSON files are never deleted without durable tombstone.
    */
   public appendTombstone(record: any): void {
-    const file = path.join(this.storageDir, 'deleted_tasks.log');
-    const dir = path.dirname(file);
-    fs.mkdirSync(dir, { recursive: true });
-    const existed = fs.existsSync(file);
-    const fd = fs.openSync(file, 'a');
-    try {
-      const line = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
-      const written = fs.writeSync(fd, line, 0, line.length);
-      if (written !== line.length) throw new Error(`Short tombstone append: wrote ${written}/${line.length} bytes.`);
-      fs.fsyncSync(fd);
-    } finally {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-    if (!existed) {
-      try {
-        const dirFd = fs.openSync(dir, 'r');
-        try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
-      } catch {
-        // Directory fsync is unsupported on some platforms; the file record is
-        // still fsynced and append-only, so no concurrent writer can erase it.
-      }
-    }
+    appendTombstoneFile(path.join(this.storageDir, 'deleted_tasks.log'), record);
   }
 
   /** Atomically claim the physical-cleanup phase of a durable v2 tombstone. */
@@ -1456,10 +1391,8 @@ export class TaskStore extends EventEmitter {
   }
 
   private readCleanupTombstone(threadId: string, token: string): any | undefined {
-    const file = path.join(this.storageDir, 'deleted_tasks.log');
-    if (!fs.existsSync(file)) return undefined;
     try {
-      return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+      return readTombstoneLines(path.join(this.storageDir, 'deleted_tasks.log'), false)
         .filter((record) => record.threadId === threadId && record.cleanupToken === token).slice(-1)[0];
     } catch { return undefined; }
   }
@@ -1487,7 +1420,7 @@ export class TaskStore extends EventEmitter {
       const file = this.threadFilePath(thread.threadId);
       if (fs.existsSync(file)) {
         try {
-          onDisk = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+          onDisk = readThreadFile(file);
         } catch (err) {
           throw new Error(`Corrupted task file on disk for ${thread.threadId}: ${(err as Error)?.message || err}`);
         }
@@ -1533,6 +1466,12 @@ export class TaskStore extends EventEmitter {
                !prior.worktree || fs.existsSync(prior.worktree.path) || !fs.existsSync(thread.worktree.path))) {
             throw new Error('Task execution path cannot be changed');
           }
+        }
+        for (const prior of authority) {
+          if (prior.planRef) {
+            if (thread.planRef && JSON.stringify(thread.planRef) !== JSON.stringify(prior.planRef)) throw new Error('Task plan binding cannot be changed');
+            thread.planRef = structuredClone(prior.planRef);
+          } else if (thread.planRef) throw new Error('Cannot add a plan binding to an existing task');
         }
         for (const prior of authority) preferBinding(thread, prior);
         thread.taskTemplate = structuredClone(onDisk?.taskTemplate || inMemory?.taskTemplate || thread.taskTemplate);
@@ -1809,7 +1748,7 @@ export class TaskStore extends EventEmitter {
     const file = this.threadFilePath(threadId);
     if (fs.existsSync(file)) {
       try {
-        thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+        thread = readThreadFile(file);
       } catch (err) {
         throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
       }
@@ -1892,7 +1831,7 @@ export class TaskStore extends EventEmitter {
         let current = this.tasks.get(threadId);
         if (fs.existsSync(file)) {
           try {
-            current = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+            current = readThreadFile(file);
           } catch (err) {
             throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
           }
@@ -2112,7 +2051,7 @@ export class TaskStore extends EventEmitter {
     const file = this.threadFilePath(threadId);
     if (fs.existsSync(file)) {
       try {
-        cached = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+        cached = readThreadFile(file);
         this.tasks.set(threadId, cached);
       } catch {}
     }
@@ -2141,7 +2080,7 @@ export class TaskStore extends EventEmitter {
       const file = this.threadFilePath(threadId);
       if (fs.existsSync(file)) {
         try {
-          thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+          thread = readThreadFile(file);
         } catch (err) {
           throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
         }
@@ -2323,7 +2262,7 @@ export class TaskStore extends EventEmitter {
     const file = this.threadFilePath(threadId);
     if (!thread && fs.existsSync(file)) {
       try {
-        thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+        thread = readThreadFile(file);
       } catch (err) {
         throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
       }
@@ -2336,7 +2275,7 @@ export class TaskStore extends EventEmitter {
         let current = this.tasks.get(threadId);
         if (fs.existsSync(file)) {
           try {
-            current = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+            current = readThreadFile(file);
           } catch (err) {
             throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
           }
@@ -2421,7 +2360,7 @@ export class TaskStore extends EventEmitter {
     const file = this.threadFilePath(threadId);
     if (!thread && fs.existsSync(file)) {
       try {
-        thread = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+        thread = readThreadFile(file);
       } catch (err) {
         throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
       }
@@ -2436,9 +2375,10 @@ export class TaskStore extends EventEmitter {
       return this.withExecutionLock(threadId, async () => {
         this.ensureUpToDate();
         let current = this.tasks.get(threadId);
-        if (fs.existsSync(file)) {
+        const sourceFileExists = fs.existsSync(file);
+        if (sourceFileExists) {
           try {
-            current = normalizeThread(JSON.parse(fs.readFileSync(file, 'utf8')));
+            current = readThreadFile(file);
           } catch (err) {
             throw new Error(`Corrupted task file on disk for ${threadId}: ${(err as Error)?.message || err}`);
           }
@@ -2447,10 +2387,12 @@ export class TaskStore extends EventEmitter {
           console.warn(`[TaskStore] Refusing deleteTask on ${threadId}: task is reserved for cleanup (${current.cleanup.action}) by ${current.cleanup.token}`);
           return false;
         }
+        if (current?.planReplacementReceipts?.some(r => r.state === 'reserved')) throw new Error('PLAN_REPLACEMENT_PENDING');
         const existed = Boolean(this.tasks.has(threadId) || fs.existsSync(file));
         if (existed) {
           this.appendTombstone({
             threadId,
+            planDispatchEvidence: this.planDeletionEvidence(sourceFileExists ? current : undefined),
             title: current?.title,
             initiatorAgent: current?.initiatorAgent,
             targetAgent: current?.targetAgent,

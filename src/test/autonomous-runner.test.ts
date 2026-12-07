@@ -20,6 +20,134 @@ import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { windowsJobProcessScope } from '../bridge/process-scope';
 
+test('Plan PM auxiliary execution rejects uncertified agents before opening a log or spawning a command', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-pm-agent-'));
+  const runner = new AutonomousRunner(new AgentDetector());
+  try {
+    for (const agent of ['claude_code', 'deepseek_harness'] as const) {
+      const logPath = path.join(dir, agent + '.log');
+      await assert.rejects(runner.executeAuxiliary({
+        ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: agent, agent,
+        prompt: '', cwd: dir, logPath, receiverSessionId: '', isRework: false,
+        onChildPid: () => assert.fail('Unsupported PM spawned a child'),
+        customCommand: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+      }), /PLAN_PM_AGENT_UNSUPPORTED/);
+      assert.equal(fs.existsSync(logPath), false);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('plan auxiliary scrubs inherited and overridden task and reviewer identities', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-env-'));
+  const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+  const parentKeys = ['MESH_REVIEW_SESSION_ID', 'MESH_REVIEW_RUN_ID'];
+  const previous = parentKeys.map(key => process.env[key]);
+  try {
+    for (const key of parentKeys) process.env[key] = 'parent-fixture';
+    const result = await runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'env-1', agent: 'codex',
+      prompt: '', cwd: dir, logPath: path.join(dir, 'env.log'), receiverSessionId: '',
+      isRework: false, onChildPid: () => {},
+      extraEnv: { mesh_review_run_id: 'extra', MeSh_TaSk_RoUnD: '3', MESH_PLAN_TOKEN: 'plan-value' },
+      customCommand: {
+        command: process.execPath,
+        env: { mesh_review_session_id: 'command', MeSh_ReViEw_BoOtStRaP: '1', mesh_caller_agent: 'codex' },
+        args: ['-e', `
+          const names = Object.keys(process.env).filter(k => /^(MESH_TASK_|MESH_REVIEW_|MESH_CALLER_AGENT$)/i.test(k));
+          console.log(JSON.stringify({names, plan: process.env.MESH_PLAN_TOKEN}));
+        `],
+      },
+    });
+    assert.strictEqual(result.result.exitCode, 0);
+    assert.deepStrictEqual(JSON.parse(result.result.stdout.trim()), { names: [], plan: 'plan-value' });
+  } finally {
+    parentKeys.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan auxiliary redacts a secret split across output chunks', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-secret-'));
+  try {
+    const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    const logPath = path.join(dir, 'turn.log');
+    await runner.executeAuxiliary({ ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'secret', agent: 'codex',
+      prompt: '', cwd: dir, logPath, receiverSessionId: '', isRework: false, onChildPid: () => {}, redactStrings: ['secret-token'],
+      customCommand: { command: process.execPath, args: ['-e', "process.stdout.write('secret-'); setTimeout(() => process.stdout.write('token\\n'), 100)"] } });
+    const log = fs.readFileSync(logPath, 'utf8');
+    assert.ok(log.includes('[redacted]')); assert.ok(!log.includes('secret-token')); assert.ok(!log.includes('secret-'));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('plan auxiliary redacts self-overlapping tokens in one chunk, across chunks and at EOF', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-overlap-'));
+  try {
+    const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+    for (const [name, script] of [
+      ['one', "process.stdout.write('a12a');setTimeout(()=>process.stdout.write('\\n'),100)"],
+      ['split', "process.stdout.write('a1');setTimeout(()=>process.stdout.write('2a'),100)"],
+      ['eof', "process.stdout.write('a12a')"],
+    ]) {
+      const logPath = path.join(dir, `${name}.log`);
+      await runner.executeAuxiliary({ ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: name, agent: 'codex', prompt: '', cwd: dir,
+        logPath, receiverSessionId: '', isRework: false, onChildPid: () => {}, redactStrings: ['a12a'],
+        customCommand: { command: process.execPath, args: ['-e', script] } });
+      const log = fs.readFileSync(logPath, 'utf8').replace(/\[(stdout|stderr)\] /g, '');
+      assert.ok(log.includes('[redacted]'), `${name}: ${log}`); assert.ok(!log.includes('a12a'), `${name}: ${log}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('plan auxiliary execution keeps its own identity, log and captured session', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-auxiliary-'));
+  const store = new TaskStore(path.join(dir, 'ledger'));
+  const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }), undefined,
+    new CancellationRegistry(path.join(dir, 'cancellations')), store);
+  const pids: Array<number | undefined> = [];
+  const sessions: string[] = [];
+  const logPath = path.join(dir, 'turn.log');
+  try {
+    const execution = await runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'turn-1', agent: 'codex', prompt: 'test',
+      cwd: dir, logPath, receiverSessionId: '', isRework: false,
+      extraEnv: { MESH_TASK_RECEIVER: '1', MESH_TASK_THREAD_ID: 'wrong', MESH_REVIEW_BOOTSTRAP: '1' },
+      onChildPid: pid => { pids.push(pid); },
+      onNativeSessionId: id => { sessions.push(id); },
+      customCommand: { command: process.execPath, args: ['-e', `
+        if (process.env.MESH_TASK_RECEIVER || process.env.MESH_TASK_THREAD_ID || process.env.MESH_REVIEW_BOOTSTRAP) process.exit(9);
+        process.stdout.write(JSON.stringify({type:'thread.started',thread_id:'session-123'})+'\\n');
+        process.stdout.write(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'done'}})+'\\n');
+      `] },
+    });
+    assert.strictEqual(execution.ownerId, 'plan-1');
+    assert.strictEqual(execution.executionId, 'turn-1');
+    assert.strictEqual(execution.result.assessment?.success, true);
+    assert.strictEqual(execution.result.actualSessionId, 'session-123');
+    assert.strictEqual(execution.result.extractedOutput, 'done');
+    assert.ok(sessions.includes('session-123'));
+    assert.ok(pids.some(pid => typeof pid === 'number'));
+    assert.ok(fs.readFileSync(logPath, 'utf8').includes('session-123'));
+    assert.deepStrictEqual(store.getAllTasks(), []);
+    await assert.rejects(() => runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'turn-2', agent: 'codex', prompt: '', cwd: dir,
+      logPath, receiverSessionId: '', isRework: false, onChildPid: () => {},
+    }), /EEXIST/);
+    const failed = await runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'turn-3', agent: 'codex',
+      prompt: '', cwd: dir, logPath: path.join(dir, 'failed.log'), receiverSessionId: '',
+      isRework: false, onChildPid: () => {},
+      customCommand: { command: process.execPath, args: ['-e', 'process.exit(7)'] },
+    });
+    assert.strictEqual(failed.result.assessment?.errorCode, 'NONZERO_EXIT');
+  } finally {
+    store.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function createManagedRunner(threadId: string, detector: AgentDetector, cancellationRegistry?: CancellationRegistry) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-managed-runner-'));
   const store = new TaskStore(dir);

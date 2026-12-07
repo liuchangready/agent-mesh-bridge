@@ -73,7 +73,7 @@ export class TaskRetargetService {
    * @throws when the task is gone, already completed, or still has a round in
    * flight; also when the user declines the model switch.
    */
-  public async retargetTask(params: RetargetTaskParams): Promise<RetargetTaskResult> {
+  public async retargetTask(params: RetargetTaskParams, approvalHandler?: ModelApprovalHandler, planRetarget?: import('./types').PlanRetargetGuard): Promise<RetargetTaskResult> {
     if (!this.executionAdmission) throw new Error('V2_STARTUP_BLOCKED: runtime component preflight has not passed; cannot retarget this task.');
     this.taskStore.loadFromDisk();
     let thread = this.taskStore.getTask(params.threadId);
@@ -82,6 +82,7 @@ export class TaskRetargetService {
       throw new Error(`Task thread not found: ${params.threadId}`);
     }
     if (this.requireV2Execution) requireV2ExecutionEligibility(thread, 'retarget this task');
+    if (planRetarget && (params.model || params.targetAgent !== planRetarget.targetAgent || params.reason !== planRetarget.reason || !planRetarget.reason.trim() || thread.targetAgent === planRetarget.targetAgent || thread.status !== 'failed' || thread.failureRevision !== planRetarget.failureRevision || thread.failure?.stage !== (planRetarget.stage || 'execution') || thread.execution?.version !== 2 || thread.planRetargetReceipts?.some(r => r.intentId === planRetarget.intentId))) throw new Error('PLAN_RETARGET_STALE_OR_INELIGIBLE');
 
     const inFlight = findInFlightRound(thread);
     if (inFlight) {
@@ -124,7 +125,7 @@ export class TaskRetargetService {
       targetAgent: nextAgent, requestedModel: requested,
       requestedByUser: params.modelRequestedByUser === true,
       initiatorAgent: thread.initiatorAgent, title: thread.title,
-      handler: this.modelApprovalHandler,
+      handler: approvalHandler ?? this.modelApprovalHandler,
     });
     // Model approval is an async boundary. Re-read before writing so an approve,
     // pause, retry, or other executor change during the dialog cannot be replaced
@@ -268,6 +269,7 @@ export class TaskRetargetService {
             fresh.receiverSessionId !== (sessionReset ? previousReceiverSessionId : thread.receiverSessionId)) {
           throw new Error(`Task ${thread.threadId} changed while retargeting; retry against its latest state.`);
         }
+        if (planRetarget && (!planRetarget.intentId || fresh.status !== 'failed' || fresh.failureRevision !== planRetarget.failureRevision || fresh.failure?.stage !== (planRetarget.stage || 'execution') || fresh.reviewBlocked || (fresh.decision && !fresh.decision.answer) || fresh.planRef?.planId !== planRetarget.planRef.planId || fresh.planRef.nodeId !== planRetarget.planRef.nodeId || fresh.planRef.attemptNo !== planRetarget.planRef.attemptNo || fresh.planRef.intentId !== planRetarget.planRef.intentId || fresh.planRetargetReceipts?.some(r => r.intentId === planRetarget.intentId))) throw new Error('PLAN_RETARGET_STALE_OR_INELIGIBLE');
         fresh.targetAgent = nextAgent;
         fresh.targetModel = nextModel;
         fresh.modelNotice = notice;
@@ -278,6 +280,7 @@ export class TaskRetargetService {
           fresh.nativeSessionAssignments = thread.nativeSessionAssignments;
         }
         fresh.retargets = [...(fresh.retargets || []), record];
+        if (planRetarget) (fresh.planRetargetReceipts ??= []).push({ ...structuredClone(planRetarget), acceptedAt: nowIso, receiverSessionId: thread.receiverSessionId, targetModel: nextModel });
         fresh.summary.lastOutputSnippet = thread.summary.lastOutputSnippet;
         fresh.updatedAt = nowIso;
       });

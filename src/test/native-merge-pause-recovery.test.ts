@@ -6,9 +6,10 @@ import { ReworkController } from '../bridge/rework-controller';
 import { TaskControlService } from '../bridge/task-control';
 import { MergeCoordinator } from '../bridge/merge-coordinator';
 import { commitTaskChanges, createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
-import { git, initMultiStashRepo, thread as createGitThread } from './git-worktree-fixture';
+import { git, initRepo, initMultiStashRepo, thread as createGitThread } from './git-worktree-fixture';
 import { createThread, setupFixture } from './unified-execution-fixture';
 import { meshTargetMergeLockPath } from '../bridge/mesh-file-lock';
+import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
 
 async function waitForTask(
   fixture: Awaited<ReturnType<typeof setupFixture>>,
@@ -28,6 +29,67 @@ async function waitForTask(
 }
 
 describe('Native merge pause recovery', () => {
+  test('native validation timeout closes the shell and its pipe-holding descendants before reporting failure',
+    { skip: process.platform !== 'win32', timeout: 65_000 }, async () => {
+      const fixture = await setupFixture();
+      fixture.enableSplitMergeProtocol();
+      const threadId = 'thread_native_validation_timeout';
+      const rework = new ReworkController(fixture.store, fixture.callbackManager);
+      try {
+        const repository = path.join(fixture.dir, 'repo');
+        initRepo(repository);
+        const ready = path.join(fixture.dir, 'validation-processes.json');
+        fs.writeFileSync(path.join(repository, 'package.json'), JSON.stringify({
+          scripts: { compile: 'node -e "process.exit(0)"', test: 'node hold-validation.cjs' },
+        }));
+        fs.writeFileSync(path.join(repository, 'hold-validation.cjs'), [
+          'const { spawn } = require("node:child_process");',
+          'const child = spawn(process.execPath, ["-e","setInterval(()=>{},1000)"], { stdio: "inherit" });',
+          'const observation = { pids: [process.pid, child.pid], workerMarker: process.env.MESH_NATIVE_MERGE_WORKER ?? null };',
+          'require("node:fs").writeFileSync(' + JSON.stringify(ready) + ', JSON.stringify(observation));',
+          'setInterval(()=>{},1000);',
+        ].join('\n'));
+        git(repository, 'add', 'package.json', 'hold-validation.cjs');
+        git(repository, 'commit', '-m', 'add validation fixtures');
+        const target = resolveGitRepository(repository, fixture.dir);
+        const before = git(repository, 'rev-parse', target.targetRef);
+        const worktree = createTaskWorktree(target, threadId, fixture.dir);
+        fs.writeFileSync(path.join(worktree.path, 'approved.txt'), 'approved candidate\n');
+        worktree.headCommit = commitTaskChanges(worktree, 'approved task change');
+        const thread = createGitThread(threadId, worktree);
+        thread.execution = createThread(threadId, 'merge').execution;
+        thread.status = 'queued';
+        thread.queuePhase = 'merge';
+        thread.artifactDir = path.join(fixture.dir, 'task-artifacts', threadId);
+        fixture.store.upsertTask(thread);
+
+        const hookFile = path.join(fixture.dir, 'native-merge-worker-hooks.json');
+        fs.writeFileSync(hookFile, JSON.stringify({ validationTestTimeoutMs: 5_000 }));
+        (fixture.controller as any).mergeCoordinator.__nativeWorkerTestHooksFile = hookFile;
+        assert.equal((await rework.mergeApproved(threadId)).status, 'blocked');
+        await waitForTask(fixture, threadId, () => fs.existsSync(ready), 30_000);
+        const { pids, workerMarker }: { pids: number[]; workerMarker: string | null } =
+          JSON.parse(fs.readFileSync(ready, 'utf8'));
+        assert.equal(workerMarker, null);
+        assert.equal(pids.length, 2);
+        const processes = pids.map(pid => {
+          const birthId = getProcessBirthId(pid);
+          assert.ok(birthId, 'capture the live validation process before it times out');
+          return { pid, birthId };
+        });
+        const failed = await waitForTask(fixture, threadId,
+          task => task.worktree?.integration?.phase === 'validation_failed', 30_000);
+        assert.match(failed.worktree?.integration?.error || '', /npm test timed out/);
+        for (const { pid, birthId } of processes) assert.equal(probeProcessIdentity(pid, birthId), 'exited');
+        assert.equal(git(repository, 'rev-parse', target.targetRef), before);
+      } finally {
+        const current = fixture.store.reloadTask(threadId);
+        if (current?.status === 'merging') await fixture.controller.pauseExecution(threadId, 'validation timeout fixture cleanup');
+        rework.dispose();
+        await fixture.cleanup();
+      }
+    });
+
   test('V2 stash metadata barrier preserves pause intent and resumes the same worktree', { skip: process.platform !== 'win32' }, async () => {
       const fixture = await setupFixture();
       fixture.enableSplitMergeProtocol();

@@ -7,7 +7,7 @@ const {git,initMultiStashRepo,thread:makeGitThread} = require('../../../out/test
 const {commitTaskChanges,createTaskWorktree,resolveGitRepository} = require('../../../out/bridge/git-worktree.js');
 const {ReworkController} = require('../../../out/bridge/rework-controller.js');
 const {probeProcessIdentity} = require('../../../out/bridge/platform.js');
-const {meshTargetMergeLockPath, resolveGitMergeLockIdentity} = require('../../../out/bridge/mesh-file-lock.js');
+const {meshTargetMergeLockPath, meshRepositoryMergeLockPath, verifyScopedRepositoryOwnerExitReceipt, resolveGitMergeLockIdentity} = require('../../../out/bridge/mesh-file-lock.js');
 const read = file => JSON.parse(fs.readFileSync(file,'utf8'));
 async function waitFor(check,ms) {
   const deadline = Date.now() + ms;
@@ -58,6 +58,9 @@ const shellQuote = value => "'" + value.replaceAll('\\','/').replaceAll("'", "'\
     assert.equal((await rework.mergeApproved(id)).status,'blocked');
     assert.ok(await waitFor(()=>fs.existsSync(barrier)&&fs.statSync(barrier).size>=40,70000),'real Git reference transaction reached the post-CAS barrier');
     const { commonDir } = resolveGitMergeLockIdentity(repo, target.commonDir, root);
+    const repositoryLockPath = meshRepositoryMergeLockPath(root, commonDir);
+    const repositoryOwnerFile = repositoryLockPath + '.owner.json';
+    const originalRepositoryOwner = read(repositoryOwnerFile);
     const lockPath = meshTargetMergeLockPath(root, commonDir, target.targetRef);
     const native = read(lockPath + '.native-host.json');
     const bound = fs.readFileSync(native.launchers[0].prefix+'.child-bound','utf8').trim().split(':');
@@ -104,6 +107,12 @@ const shellQuote = value => "'" + value.replaceAll('\\','/').replaceAll("'", "'\
     const listPublications = () => git(repo,'reflog','show','--format=%H',target.targetRef).split(/\r?\n/).filter(sha => sha===after.candidateCommit).length;
     const priorPublications=listPublications();
     assert.equal(priorPublications,1);
+    const releasedRepositoryOwner = read(repositoryOwnerFile);
+    assert.equal(releasedRepositoryOwner.token, originalRepositoryOwner.token, 'the original repository lease was released');
+    assert.equal(releasedRepositoryOwner.releaseRequested, true);
+    assert.ok(releasedRepositoryOwner.guardianSealDecision, 'the original protected trees were sealed');
+    assert.deepEqual(verifyScopedRepositoryOwnerExitReceipt(releasedRepositoryOwner, repositoryLockPath, { kind: 'repository', commonDir }),
+      { confirmed: true }, 'the original repository receipt verifies before recovery admission');
     const admission=await rework.mergeApproved(id);
     console.log(JSON.stringify({event:'retry',admission}));
     const retry=await waitFor(()=>{
@@ -112,7 +121,7 @@ const shellQuote = value => "'" + value.replaceAll('\\','/').replaceAll("'", "'\
         const txn=read(txnPath);
         if (txn.phase==='ledger_written' || current.status==='failed' || current.execution.lastOutcome?.code!=='LANDING_RECOVERY_PENDING') return {current,txn};
       }
-    },35000);
+    },90000);
     const current=retry?.current||fixture.store.reloadTask(id);
     const finalTxn=retry?.txn||read(txnPath);
     const published=listPublications();

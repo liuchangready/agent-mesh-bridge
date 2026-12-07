@@ -5,7 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 
-import { MeshFileLock, MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity } from '../bridge/mesh-file-lock';
+import {
+  MeshFileLock, MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity,
+  verifyScopedRepositoryOwnerExitReceipt,
+} from '../bridge/mesh-file-lock';
 import { windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
 import { ReworkController } from '../bridge/rework-controller';
 import { DEFAULT_EXECUTION_BUDGET_MS, MAX_AUTO_RETRIES, ExecutionController } from '../bridge/execution-controller';
@@ -19,7 +22,6 @@ import {
   setProcessProbeProvider,
 } from '../bridge/platform';
 import { testWorkspace } from './workspace-fixture';
-import { AutonomousRunner } from '../bridge/autonomous-runner';
 import { readRecentTaskLogs, roundExecutionLogPath } from '../bridge/round-log';
 import { SessionOwnershipStore, nativeSessionNamespace } from '../bridge/session-ownership';
 import { commitTaskChanges, createTaskWorktree, resolveGitRepository } from '../bridge/git-worktree';
@@ -72,7 +74,7 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       fixture.store.upsertTask(thread);
 
       const hooksFile = path.join(fixture.dir, 'repository-release-hooks.json');
-      fs.writeFileSync(hooksFile, JSON.stringify({ repositoryReleaseUnconfirmedOnce: true }));
+      fs.writeFileSync(hooksFile, JSON.stringify({ repositoryReleaseUnconfirmedOnce: true, failRepositoryEvidenceCasRemaining: 3 }));
       const coordinator: MergeCoordinator = (fixture.controller as any).mergeCoordinator;
       (coordinator as any).__nativeWorkerTestHooksFile = hooksFile;
       rework = new ReworkController(fixture.store, fixture.callbackManager);
@@ -94,6 +96,9 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
       assert.equal(hooks.repositoryReleaseUnconfirmedInjected, true,
         `the real native worker injected an unconfirmed repository helper release: hooks=${JSON.stringify(hooks)} run=${JSON.stringify(saved.execution?.run)}`);
+      assert.equal(hooks.failedRepositoryEvidenceCas, 3, 'native worker could not persist repository exit evidence');
+      assert.notEqual(saved.status, 'completed');
+      assert.notEqual(saved.worktree?.integration?.phase, 'merged');
       assert.equal(saved.execution?.run?.state, 'stopping');
       assert.equal(saved.execution?.run?.unconfirmed, true);
       assert.equal(saved.execution?.run?.mergeLockHelper?.lockDomain?.kind, 'repository');
@@ -191,6 +196,16 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       const childDeadline = Date.now() + 15_000;
       while (probeProcessIdentity(child.pid, childBirthId) !== 'exited' && Date.now() < childDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(probeProcessIdentity(child.pid, childBirthId), 'exited');
+      if (process.platform === 'win32') {
+        const readOwner = () => JSON.parse(fs.readFileSync(`${blocker.lockPath}.owner.json`, 'utf8'));
+        const receiptDeadline = Date.now() + 15_000;
+        let proof = verifyScopedRepositoryOwnerExitReceipt(readOwner(), blocker.lockPath, domain);
+        while (!proof.confirmed && Date.now() < receiptDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          proof = verifyScopedRepositoryOwnerExitReceipt(readOwner(), blocker.lockPath, domain);
+        }
+        assert.equal(proof.confirmed, true, proof.reason);
+      }
       const recoveryLock = new MeshFileLock(meshRepositoryMergeLockPath(fixture.dir, commonDir), domain);
       const recovered = await recoveryLock.acquire(undefined, undefined, 5_000, true, false,
         { ...runIdentity, runId: 'run_repo_quarantine_recovery', operationId: 'operation_repo_quarantine_recovery', generation: 2 },
@@ -296,7 +311,7 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
   });
 
   test('v2 rework runs through AutonomousRunner with its durable run and fixed session', async () => {
-    const fixture = await setupFixture();
+    const fixture = await setupFixture({ useRealRunner: true });
     let businessCalls = 0;
     const runnerEvents: string[] = [];
     const childIdentities: Array<{ pid: number; birthId: string }> = [];
@@ -324,7 +339,8 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       });
       assert.equal(binding.ok, true);
 
-      const actualRunner = new AutonomousRunner(fixture.detector, undefined, undefined, fixture.store);
+      const { actualRunner } = fixture;
+      assert.ok(actualRunner);
       const realExecute = actualRunner.execute.bind(actualRunner);
       (actualRunner as any).execute = async (options: any) => {
         runnerEvents.push('runner.execute:start');
@@ -369,8 +385,6 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
             stream: { chunkCount: 1, stdoutBytes: 24, stderrBytes: 0, hasActualOutput: true, continuous: true, gapExceeded: false, maxGapMs: 0, gapThresholdMs: 60_000 } },
         };
       };
-      (fixture.controller as any).runner = actualRunner;
-
       const started = await fixture.controller.startExecution(thread.threadId, 'develop');
       assert.equal(started.started, true, JSON.stringify(started));
       const originalRunId = started.run?.id || fixture.store.reloadTask(thread.threadId)?.execution?.run?.id;
@@ -398,7 +412,7 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
   });
 
   test('v2 runner rejects a successful CLI result when its actual session cannot be durably claimed', async () => {
-    const fixture = await setupFixture();
+    const fixture = await setupFixture({ useRealRunner: true });
     let childPid: number | undefined;
     let childBirthId: string | undefined;
     try {
@@ -424,7 +438,8 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
       assert.equal(ownership.claim({ agent: thread.targetAgent, namespace: thread.nativeSessionAssignments!.developer!.namespace,
         sessionId: 'session-owned-by-another-thread', threadId: 'thread_existing_session_owner', role: 'developer', sessionEpoch: 1 }).ok, true);
 
-      const actualRunner = new AutonomousRunner(fixture.detector, undefined, undefined, fixture.store);
+      const { actualRunner } = fixture;
+      assert.ok(actualRunner);
       (actualRunner as any).executeOnce = async (options: any) => {
         const guard = options.preSpawnGuard?.();
         assert.equal(guard?.ok, true);
@@ -451,8 +466,6 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
             stream: { chunkCount: 1, stdoutBytes: 12, stderrBytes: 0, hasActualOutput: true, continuous: true, gapExceeded: false, maxGapMs: 0, gapThresholdMs: 60_000 } },
         };
       };
-      (fixture.controller as any).runner = actualRunner;
-
       const started = await fixture.controller.startExecution(thread.threadId, 'develop');
       assert.equal(started.started, true, JSON.stringify(started));
       const deadline = Date.now() + 10_000;
@@ -475,7 +488,7 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
   });
 
   test('v2 reviewer wake uses AutonomousRunner run identity and fixed reviewer session', async () => {
-    const fixture = await setupFixture();
+    const fixture = await setupFixture({ useRealRunner: true });
     let childIdentity: { pid: number; birthId: string } | undefined;
     const events: string[] = [];
     let resolveReviewerChildClose!: () => void;
@@ -503,13 +516,8 @@ describe('Unified Execution Integration Tests', { concurrency: false }, () => {
         role: 'reviewer',
         sessionEpoch: 7,
       }).ok, true);
-      // Remove the fixture's legacy direct-spawn mock. V2 review must use the
-      // real CallbackManager -> AutonomousRunner path and only replace the
-      // lowest-level CLI adapter with a controlled OS child.
-      delete (fixture.callbackManager as any).launchReviewer;
-      const actualRunner = new AutonomousRunner(fixture.detector, undefined, undefined, fixture.store);
-      fixture.callbackManager.setAutonomousRunner(actualRunner);
-      (fixture.controller as any).runner = actualRunner;
+      const { actualRunner } = fixture;
+      assert.ok(actualRunner);
       (actualRunner as any).executeOnce = async (options: any) => {
         events.push(`executeOnce:${options.nativeSessionRole}:${options.role}`);
         assert.equal(options.nativeSessionRole, 'reviewer');

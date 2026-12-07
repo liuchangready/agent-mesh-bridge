@@ -7,7 +7,7 @@ import { probeProcessIdentity } from './platform';
 import { gitOutput } from './git-worktree';
 import { TASK_DATA_ROOT_DIRNAME } from './task-data-dir';
 import { windowsMeshMutexName } from './windows-process-helper';
-import { meshRepositoryMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef, verifyScopedRepositoryOwnerExitReceipt } from './mesh-file-lock';
+import { meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef, verifyScopedRepositoryOwnerExitReceipt } from './mesh-file-lock';
 import { SessionOwnershipStore } from './session-ownership';
 import { WORKER_LOG_DIRNAME } from './round-log';
 import { inspectWindowsProcessScopeEvidence } from './windows-job';
@@ -65,12 +65,13 @@ export interface RuntimeComponentExpectation {
 }
 
 export interface RuntimeActivationReport {
-  /** General v2 startup readiness. Merge recovery evidence is checked at execution admission. */
+  /** General v2 startup readiness. Git locks check scoped evidence at acquisition. */
   ready: boolean;
   checkedAt: string;
   inventoryPath: string;
   blockers: CutoverBlocker[];
   mergeBlockers: Array<CutoverBlocker & { record: string }>;
+  scopedMergeBlockers: Array<CutoverBlocker & { lockPath: string }>;
   components: RuntimeComponentExpectation[];
 }
 
@@ -86,6 +87,7 @@ interface PreflightOwnerRecord {
   helperChildPids?: number[];
   mergeToken?: string;
   runIdentity?: any;
+  scopedLockPath?: string;
   scopedRepositoryReceipt?: 'confirmed' | 'unresolved';
   repositoryReceiptReason?: string;
   channelHelperPid?: number;
@@ -97,7 +99,22 @@ interface PreflightOwnerRecord {
 
 const NATIVE_MERGE_RECORD = 'merge.lock.native-host.json';
 const NATIVE_MERGE_OWNER = 'native merge host lease without release receipt';
+const SCOPED_NATIVE_MERGE_OWNER = 'unreleased scoped native merge lease ';
 const REVIEWER_BOOTSTRAP_TTL_MS = 30 * 60 * 1000;
+
+function scopedMergeBlocker(owner: PreflightOwnerRecord): RuntimeActivationReport['scopedMergeBlockers'][number] | undefined {
+  const lockPath = owner.scopedLockPath;
+  if (!lockPath) return undefined;
+  if (owner.scopedRepositoryReceipt === 'unresolved') return {
+    code: 'REPOSITORY_LOCK_DOMAIN_QUARANTINED', threadId: owner.threadId, lockPath,
+    evidence: `${owner.source} does not prove complete exit of its exact repository lock domain: ${owner.repositoryReceiptReason || 'receipt is unresolved'}.`,
+  };
+  if (owner.source.startsWith(SCOPED_NATIVE_MERGE_OWNER)) return {
+    code: 'NATIVE_MERGE_LEASE_UNCONFIRMED', threadId: owner.threadId, lockPath,
+    evidence: `${owner.source} has no exact release receipt for its protected Job subtree.`,
+  };
+  return undefined;
+}
 
 function safeThreadName(threadId: string): string {
   return String(threadId || '').replace(/[^A-Za-z0-9_.-]/g, '_');
@@ -373,6 +390,7 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
   // durable owner and helper channel, including unpublished owner windows;
   // cutover must prove both the old global lock and all scoped locks drained.
   const scopedLockRoot = path.join(storageDir, 'merge-locks');
+  const scopedHelperChannels = new Set<string>();
   const scanScopedLocks = (directory: string) => {
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
@@ -394,7 +412,9 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
               throw new Error('repository owner receipt has no absolute, verified common-dir identity');
             }
             const lockPath = meshRepositoryMergeLockPath(storageDir, item.lockDomain.commonDir);
+            if (path.resolve(file) !== `${lockPath}.owner.json`) throw new Error('repository owner receipt is indexed under the wrong lock path');
             const proof = verifyScopedRepositoryOwnerExitReceipt(item, lockPath, item.lockDomain);
+            owner.scopedLockPath = lockPath;
             owner.scopedRepositoryReceipt = proof.confirmed ? 'confirmed' : 'unresolved';
             owner.repositoryReceiptReason = proof.reason;
             owner.threadId = item?.runIdentity?.threadId || item?.ownerContext?.threadId || owner.threadId;
@@ -411,8 +431,16 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
               typeof run?.threadId !== 'string' || typeof run?.runId !== 'string' || typeof run?.operationId !== 'string' ||
               !Number.isSafeInteger(run?.generation) || !target || target.ref !== `refs/heads/${target.branch}` ||
               typeof target.repositoryPath !== 'string' || !path.isAbsolute(target.repositoryPath)) throw new Error('scoped native merge receipt identity is invalid');
-          if (state.state === 'active') owners.push({ pid: state.hostPid, birthId: state.hostBirthId, threadId: run.threadId,
-            source: `unreleased scoped native merge lease ${path.relative(scopedLockRoot, file)}` });
+          const domain = run.lockDomain;
+          let scopedLockPath: string | undefined;
+          if (domain !== undefined) {
+            if (typeof domain?.commonDir !== 'string' || !path.isAbsolute(domain.commonDir)) throw new Error('scoped native merge receipt has no absolute common dir');
+            if (domain.kind === 'repository') scopedLockPath = meshRepositoryMergeLockPath(storageDir, domain.commonDir);
+            if (domain.kind === 'target' && domain.ref === target.ref) scopedLockPath = meshTargetMergeLockPath(storageDir, domain.commonDir, domain.ref);
+            if (scopedLockPath !== path.resolve(lockPath)) throw new Error('scoped native merge receipt is indexed under the wrong lock path');
+          }
+          if (state.state === 'active') owners.push({ pid: state.hostPid, birthId: state.hostBirthId, threadId: run.threadId, scopedLockPath,
+            source: `${SCOPED_NATIVE_MERGE_OWNER}${path.relative(scopedLockRoot, file)}` });
           else if (proof?.token !== state.token || proof?.mutexName !== state.mutexName || proof?.jobName !== state.jobName ||
               proof?.hostPid !== state.hostPid || proof?.hostBirthId !== state.hostBirthId || proof?.subtreeExitConfirmed !== true ||
               proof?.activeProcesses !== 0 || proof?.run?.threadId !== run.threadId || proof?.run?.runId !== run.runId ||
@@ -423,11 +451,17 @@ export function loadShutdownPreflightSnapshot(storageDir: string): {
         } catch (error: any) { if (error?.code !== 'ENOENT') readErrors.push(`${path.relative(storageDir, file)}: ${error?.message || error}`); }
       } else if (/\.lock\.[A-Za-z0-9-]{8,128}\.(?:helper-pid|helper-birth|released|ready|busy|done|error|launch-error|child\.\d+|command\.child\.\d+|command\.exit\.\d+)$/.test(entry.name)) {
         const channelPath = file.replace(/\.(?:helper-pid|helper-birth|released|ready|busy|done|error|launch-error|child\.\d+|command\.child\.\d+|command\.exit\.\d+)$/, '');
-        if (!owners.some((owner) => owner.helperChannelPath === channelPath)) owners.push(readMergeChannel(channelPath, `unpublished scoped merge helper ${path.relative(scopedLockRoot, channelPath).replace(/\\/g, '/')}`));
+        scopedHelperChannels.add(channelPath);
       }
     }
   };
   scanScopedLocks(scopedLockRoot);
+  const publishedChannels = new Set(owners.map((owner) => owner.helperChannelPath));
+  for (const channelPath of scopedHelperChannels) {
+    if (publishedChannels.has(channelPath)) continue;
+    const relativeChannel = path.relative(scopedLockRoot, channelPath).replace(/\\/g, '/');
+    owners.push(readMergeChannel(channelPath, `unpublished scoped merge helper ${relativeChannel}`));
+  }
   const transactionDir = path.join(storageDir, 'merge-transactions');
   let transactionFiles: string[] = [];
   try { transactionFiles = fs.readdirSync(transactionDir).filter((name) => name.endsWith('.json')); }
@@ -528,7 +562,7 @@ export function prepareRuntimePreflightSnapshot(storageDir: string): ReturnType<
   return initialized;
 }
 
-function historicalDeliveryProblem(task: DelegationThread, storageDir?: string): string | undefined {
+function historicalDeliveryProblem(task: DelegationThread, targetCommits: Map<string, string>, storageDir?: string): string | undefined {
   const worktree = task.worktree as any;
   if (!worktree) return undefined;
   const integration = worktree.integration || {};
@@ -543,16 +577,24 @@ function historicalDeliveryProblem(task: DelegationThread, storageDir?: string):
   const repositoryPath = target?.repositoryPath || worktree.repositoryPath || worktree.mainPath;
   const approvedCommit = worktree.approvedCommit || [...(task.mergeHistory || [])].reverse()
     .find((entry: any) => entry?.phase === 'merged' && typeof entry.candidateCommit === 'string')?.candidateCommit;
+  const isCommitId = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value);
   if (typeof ref !== 'string' || !/^refs\/heads\/[A-Za-z0-9._/-]+$/.test(ref) || ref.includes('..') || ref.includes('@{') ||
       typeof repositoryPath !== 'string' || !path.isAbsolute(repositoryPath) ||
-      typeof approvedCommit !== 'string' || !/^[a-f0-9]{40,64}$/i.test(approvedCommit)) {
+      !isCommitId(approvedCommit)) {
     return 'Merged status lacks a pinned local branch, repository path, or approved commit proof.';
   }
+  const ancestors = [approvedCommit, integration.targetCommit, integration.mergedCommit]
+    .filter((value): value is string => typeof value === 'string');
+  if (!ancestors.every(isCommitId)) return 'Merged status has an invalid recorded Git delivery commit.';
+
   try {
     const run = (args: string[]) => gitOutput(repositoryPath, args, storageDir);
-    const targetCommit = run(['rev-parse', '--verify', `${ref}^{commit}`]);
-    const ancestors = [approvedCommit, integration.targetCommit, integration.mergedCommit].filter((value): value is string => typeof value === 'string');
-    for (const commit of ancestors) run(['merge-base', '--is-ancestor', commit, targetCommit]);
+    const key = JSON.stringify([repositoryPath, ref]);
+    const targetCommit = targetCommits.get(key) ?? run(['rev-parse', '--verify', `${ref}^{commit}`]);
+    targetCommits.set(key, targetCommit);
+    // The target is the only independent tip if it contains every recorded commit.
+    const independentTips = run(['merge-base', '--independent', targetCommit, ...new Set(ancestors)]);
+    if (independentTips !== targetCommit) return 'Pinned delivery ref does not prove the approved merge is present.';
   } catch (error: any) {
     return `Pinned delivery ref does not prove the approved merge is present: ${error?.stderr?.toString?.().trim() || error?.message || error}`;
   }
@@ -693,6 +735,7 @@ export function inspectShutdownPreflight(input: {
   const blockers: CutoverBlocker[] = [];
   const preservedMergeHandoffs: PreservedMergeHandoff[] = [];
   const preservedPausedReworks: PreservedPausedRework[] = [];
+  const historicalTargetCommits = new Map<string, string>();
   const components = input.components || [];
   const required = input.requiredComponents || ['extension-host', 'standalone-mcp'];
   for (const name of required) {
@@ -717,6 +760,11 @@ export function inspectShutdownPreflight(input: {
       evidence: `${source} PID ${pid}/${birthId} is ${state}.` });
   };
   for (const owner of input.owners || []) {
+    const scopedBlocker = scopedMergeBlocker(owner);
+    if (scopedBlocker) {
+      blockers.push(scopedBlocker);
+      continue;
+    }
     if (owner.source === 'native cleanup host lease without exact release receipt') {
       // A dead host and a missing tombstone cannot prove that its protected
       // Git subtree exited. Keep shutdown blocked until exact release proof
@@ -770,7 +818,7 @@ export function inspectShutdownPreflight(input: {
       blockers.push({ code: 'UNDELIVERED_APPROVAL', threadId: thread.threadId,
         evidence: `Approved commit ${thread.worktree.approvedCommit} is not recorded as merged or no_changes.` });
     }
-    const deliveryProblem = thread.status === 'completed' ? historicalDeliveryProblem(thread, input.storageDir) : undefined;
+    const deliveryProblem = thread.status === 'completed' ? historicalDeliveryProblem(thread, historicalTargetCommits, input.storageDir) : undefined;
     if (deliveryProblem) blockers.push({ code: 'UNDELIVERED_TASK', threadId: thread.threadId, evidence: deliveryProblem });
     if (!preserved && thread.execution?.next) blockers.push({ code: 'PENDING_HANDOFF', threadId: thread.threadId,
       evidence: `Durable ${thread.execution.next.phase} handoff from ${thread.execution.next.sourceRunId || 'unknown source run'} is unconsumed.` });
@@ -862,6 +910,8 @@ export function inspectV2RuntimeActivation(input: {
   const inventoryPath = path.join(input.storageDir, 'v2-runtime-components.json');
   const blockers: CutoverBlocker[] = [];
   const mergeBlockers: RuntimeActivationReport['mergeBlockers'] = [];
+  const scopedMergeBlockers: RuntimeActivationReport['scopedMergeBlockers'] = [];
+  const historicalTargetCommits = new Map<string, string>();
   const probe = input.probe || probeProcessIdentity;
   let inventory: any;
   try {
@@ -989,15 +1039,21 @@ export function inspectV2RuntimeActivation(input: {
   for (const owner of input.owners || []) {
     const source = owner.source || 'process owner';
     if (protectedV2OwnerSources.has(source)) continue;
-    if (owner.scopedRepositoryReceipt) {
-      if (owner.scopedRepositoryReceipt !== 'confirmed') blockers.push({ code: 'REPOSITORY_LOCK_DOMAIN_QUARANTINED', threadId: owner.threadId,
-        evidence: `${source} does not prove complete exit of its exact repository lock domain: ${owner.repositoryReceiptReason || 'receipt is unresolved'}.` });
-      // A confirmed historical owner receipt is intentionally durable. It is
-      // a release journal, not evidence that the former owner process still
-      // holds a lock; the helper/tree proof above is authoritative.
+    const scopedBlocker = scopedMergeBlocker(owner);
+    if (scopedBlocker) {
+      // The exact lock rechecks this evidence before shared writes. Startup
+      // must also allow merges to validate before taking the repository lock.
+      scopedMergeBlockers.push(scopedBlocker);
       continue;
     }
-    if (source.startsWith('unreleased scoped native merge lease ')) {
+    // A confirmed receipt is a release journal; the former owner may still be running.
+    if (owner.scopedRepositoryReceipt === 'confirmed') continue;
+    if (owner.scopedRepositoryReceipt === 'unresolved') {
+      blockers.push({ code: 'REPOSITORY_LOCK_DOMAIN_QUARANTINED', threadId: owner.threadId,
+        evidence: `${source} has unresolved process-tree exit evidence without an exact lock path.` });
+      continue;
+    }
+    if (source.startsWith(SCOPED_NATIVE_MERGE_OWNER)) {
       blockers.push({ code: 'NATIVE_MERGE_LEASE_UNCONFIRMED', threadId: owner.threadId,
         evidence: `${source} has no exact release receipt for its protected Job subtree.` });
       continue;
@@ -1058,7 +1114,7 @@ export function inspectV2RuntimeActivation(input: {
       evidence: `Historical ${task.execution.next.phase} handoff from ${task.execution.next.sourceRunId || 'unknown source run'} remains unconsumed.` });
     if (task.cleanup) blockers.push({ code: 'CLEANUP_IN_PROGRESS', threadId: task.threadId,
       evidence: `Historical ${task.cleanup.action} cleanup token ${task.cleanup.token} remains active.` });
-    const deliveryProblem = historicalDeliveryProblem(task, input.storageDir);
+    const deliveryProblem = historicalDeliveryProblem(task, historicalTargetCommits, input.storageDir);
     if (task.status !== 'completed' || (task.rounds || []).some((round) => round.status === 'running') ||
         (task.decision && !task.decision.answer) || (task.execution?.queue) ||
         (task.reviewWake && !task.reviewWake.gaveUp) ||
@@ -1110,7 +1166,7 @@ export function inspectV2RuntimeActivation(input: {
     blockers.push({ code: 'DELETED_CLEANUP_PENDING', threadId,
       evidence: `Deleted task cleanup is ${manifest.stage || 'pending'} under token ${manifest.token || tombstone.cleanupToken || 'unknown'}.` });
   }
-  return { ready: blockers.length === 0, checkedAt: new Date().toISOString(), inventoryPath, blockers, mergeBlockers, components: input.components };
+  return { ready: blockers.length === 0, checkedAt: new Date().toISOString(), inventoryPath, blockers, mergeBlockers, scopedMergeBlockers, components: input.components };
 }
 
 /** Recheck the evidence seen at startup before a merge or a start on its owning task. */

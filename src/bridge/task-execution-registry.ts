@@ -3,7 +3,8 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { killPidTree, probeProcessIdentity } from './platform';
+import { killPidTree, probeProcessIdentity, stopWindowsProcessIdentityResult } from './platform';
+import { requestWindowsJobStop, windowsProcessScopeBoundMatches, type WindowsJobBinding } from './windows-job';
 
 /**
  * Observation record for a task execution. These files describe work that was
@@ -15,6 +16,7 @@ export interface TaskExecutionOwner {
   birthId?: string;
   childPid?: number;
   childBirthId?: string;
+  childWindowsScope?: WindowsJobBinding;
   threadId: string;
   round: number;
   /**
@@ -135,11 +137,13 @@ export class TaskExecutionRegistry {
     childPid: number | undefined,
     registration: TaskExecutionRegistration,
     childBirthId?: string,
+    childWindowsScope?: WindowsJobBinding,
   ): void {
     const owner = this.readOwner(registration.recordPath);
     if (!owner || owner.token !== registration.token) return;
     owner.childPid = childPid && childPid > 0 ? childPid : undefined;
     owner.childBirthId = owner.childPid && childBirthId ? childBirthId : undefined;
+    owner.childWindowsScope = owner.childPid && childWindowsScope ? childWindowsScope : undefined;
     owner.updatedAt = Date.now();
     this.writeOwner(owner);
   }
@@ -238,22 +242,39 @@ export class TaskExecutionRegistry {
       .filter((owner): owner is TaskExecutionOwner => !!owner && owner.threadId === threadId);
     let killed = false;
     for (const owner of records) {
-      if (!owner.childPid || !isPidAlive(owner.childPid)) continue;
+      if (!owner.childPid || (process.platform !== 'win32' || !owner.childWindowsScope) && !isPidAlive(owner.childPid)) continue;
       const hostAlive = isPidAlive(owner.pid);
       const heartbeatAt = owner.updatedAt || owner.acquiredAt || 0;
       const age = heartbeatAt ? Math.max(0, Date.now() - heartbeatAt) : Number.POSITIVE_INFINITY;
       if (!force && (hostAlive || age < this.orphanGraceMs)) continue;
 
       try {
-        killPidTree(owner.childPid);
+        if (process.platform === 'win32') {
+          if (owner.childWindowsScope) {
+            const scope = owner.childWindowsScope;
+            if (scope.backend === 'windows-job' && scope.threadId === owner.threadId && scope.runId && scope.operationId &&
+                Number.isSafeInteger(scope.generation) && scope.launchId && owner.childBirthId &&
+                windowsProcessScopeBoundMatches(scope, owner.childPid, owner.childBirthId)) requestWindowsJobStop(scope);
+            // The stop request is asynchronous. The run retains the scope until
+            // its exact terminal receipt is settled by the execution controller.
+            continue;
+          }
+          if (!owner.childBirthId || owner.childPid === process.pid ||
+              stopWindowsProcessIdentityResult(owner.childPid, owner.childBirthId) !== 'stopped') continue;
+        } else killPidTree(owner.childPid);
       } catch (error: any) {
         console.warn(
           `[TaskExecutionRegistry] Could not kill child ${owner.childPid} for ${threadId}: ${error?.message || error}`,
         );
         continue;
       }
-      if (isPidAlive(owner.childPid)) continue;
+      if (process.platform !== 'win32' && isPidAlive(owner.childPid)) continue;
+      const current = this.readOwner(owner.recordPath);
+      if (!current || current.token !== owner.token || current.childPid !== owner.childPid ||
+          current.childBirthId !== owner.childBirthId || JSON.stringify(current.childWindowsScope) !== JSON.stringify(owner.childWindowsScope)) continue;
       owner.childPid = undefined;
+      owner.childBirthId = undefined;
+      owner.childWindowsScope = undefined;
       owner.updatedAt = Date.now();
       // Preserve legacy lease files for audit/compatibility; new records can be
       // updated in place because their path is under `executions/`.

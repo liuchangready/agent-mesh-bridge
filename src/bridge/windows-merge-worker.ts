@@ -3,6 +3,7 @@ import { MeshFileLock, NativeMergeRunIdentity } from './mesh-file-lock';
 import { TaskStore } from './task-store';
 import { WindowsMergeJobLease } from './windows-job';
 import * as fs from 'fs';
+import { connectRepositoryLock } from './windows-merge-repository';
 
 interface WorkerRequest {
   storageDir: string;
@@ -27,6 +28,7 @@ function writeHooks(file: string, hooks: any): void {
 /** Runs the existing MergeCoordinator business flow inside the native Job subtree. */
 async function main(): Promise<void> {
   let store: TaskStore | undefined;
+  let closeRepositoryChannel: (() => void) | undefined;
   try {
     const request = JSON.parse(process.argv[2] || '') as WorkerRequest;
     process.env.MESH_NATIVE_MERGE_WORKER = '1';
@@ -48,27 +50,21 @@ async function main(): Promise<void> {
     }
     const lock = new MeshFileLock(request.lockPath);
     lock.adoptNativeJobLease(request.lease);
-    const coordinator = new MergeCoordinator(store, request.storageDir, lock);
+    const repository = connectRepositoryLock();
+    closeRepositoryChannel = repository.close;
+    const coordinator = new MergeCoordinator(store, request.storageDir, lock, undefined, repository.lock);
     if (request.testHooksFile) {
       const hooksFile = request.testHooksFile;
-      const originalReleaseAndConfirm = MeshFileLock.prototype.releaseAndConfirm;
-      MeshFileLock.prototype.releaseAndConfirm = async function(release, timeoutMs) {
-        const hooks = readHooks(hooksFile) || {};
-        if (this.lockPath.toLowerCase().includes(`${require('path').sep}merge-locks${require('path').sep}repository${require('path').sep}`) &&
-            hooks.repositoryReleaseUnconfirmedOnce) {
-          hooks.repositoryReleaseUnconfirmedOnce = false;
-          hooks.repositoryReleaseUnconfirmedInjected = true;
-          writeHooks(hooksFile, hooks);
-          // Signal release, but deliberately withhold the helper acknowledgement.
-          // The controller must preserve the run and exact repository domain.
-          release?.();
-          return false;
-        }
-        return originalReleaseAndConfirm.call(this, release, timeoutMs);
-      };
       const originalTransition = store.transitionExecution.bind(store);
       (store as any).transitionExecution = (threadId: string, ...args: any[]) => {
         const hooks = readHooks(hooksFile);
+        if (threadId === request.threadId && hooks?.failRepositoryEvidenceCasRemaining > 0 &&
+            String(args[1]).includes('repository_lock_release_unconfirmed')) {
+          hooks.failRepositoryEvidenceCasRemaining--;
+          hooks.failedRepositoryEvidenceCas = (hooks.failedRepositoryEvidenceCas || 0) + 1;
+          writeHooks(hooksFile, hooks);
+          return Promise.reject(new Error('Execution revision mismatch: injected repository evidence CAS failure'));
+        }
         if (threadId === request.threadId && /finishStashRecoveryPending/.test(new Error().stack || '') && hooks?.failPendingEvidenceCasRemaining > 0) {
           hooks.failPendingEvidenceCasRemaining--;
           hooks.failedPendingEvidenceCas = (hooks.failedPendingEvidenceCas || 0) + 1;
@@ -78,6 +74,8 @@ async function main(): Promise<void> {
         return (originalTransition as any)(threadId, ...args);
       };
       const internals = coordinator as any;
+      const testTimeout = readHooks(hooksFile)?.validationTestTimeoutMs;
+      if (Number.isSafeInteger(testTimeout) && testTimeout > 0) internals.validationTestTimeoutMs = testTimeout;
       const originalLoggedGit = internals.loggedGit.bind(coordinator);
       internals.loggedGit = async (threadId: string, cwd: string, args: string[], ...rest: any[]) => {
         const hooks = readHooks(hooksFile) || {};
@@ -112,6 +110,7 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify({ error: { message: (error as Error)?.message || String(error), stack: (error as Error)?.stack } })}\n`);
     process.exitCode = 1;
   } finally {
+    closeRepositoryChannel?.();
     store?.dispose();
   }
 }

@@ -10,10 +10,10 @@ import { buildPosixLockHelperCommand, MergeCoordinator, MeshFileLock, type Merge
 import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { TaskControlService } from '../bridge/task-control';
-import { MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, type MeshLockHelperEvidence } from '../bridge/mesh-file-lock';
+import { MeshLockAcquisitionError, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, verifyScopedRepositoryOwnerExitReceipt, type MeshLockHelperEvidence } from '../bridge/mesh-file-lock';
 import { windowsMeshMutexName } from '../bridge/windows-process-helper';
 import { TaskExecutionRegistry } from '../bridge/task-execution-registry';
-import { collectDescendantsAsync, getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
+import { collectDescendantsAsync, getProcessBirthId, probeProcessIdentity, sampleWindowsDescendantIdentities, setProcessProbeProvider, setWindowsDescendantSnapshotProvider, stopWindowsProcessIdentity, type ProcessProbeProvider } from '../bridge/platform';
 import { killPidTree } from '../bridge/platform';
 import { bindWindowsMergeJob, openWindowsMergeJob, spawnWindowsMergeJob } from '../bridge/windows-job';
 import { requestWindowsMergeHost, windowsMergeHostStartupCount } from '../bridge/windows-merge-host';
@@ -151,6 +151,1014 @@ test('repository owner evidence quarantines takeover until owner helper and prot
     'the final confirmed repository owner remains as durable domain/recovery evidence');
 });
 
+for (const unknownRole of ['descendant', 'guardian', 'helper'] as const) test(`Windows repository takeover retains witnessed ${unknownRole} exit after its PID becomes unknown`, { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-witness-takeover-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const storage = path.join(root, 'bridge');
+  const domain = { kind: 'repository' as const, commonDir };
+  const lockPath = meshRepositoryMergeLockPath(storage, commonDir);
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_witness', runId: 'run_witness', operationId: 'op_witness', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const gate = path.join(root, 'gate'); const descendantFile = path.join(root, 'descendant.pid');
+  const script = `const fs=require('fs'),{spawn}=require('child_process');const t=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(gate)}))return;clearInterval(t);const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(descendantFile)},String(c.pid));},10);`;
+  const child = spawn(process.execPath, ['-e', script], { windowsHide: true, stdio: 'ignore' });
+  const owner = new MeshFileLock(lockPath, domain); const successor = new MeshFileLock(lockPath, domain);
+  let release: (() => void) | undefined; let next: (() => void) | undefined;
+  let descendantPid = 0; let descendantBirth: string | undefined;
+  t.after(async () => {
+    setProcessProbeProvider(undefined);
+    if (descendantPid && descendantBirth) stopWindowsProcessIdentity(descendantPid, descendantBirth);
+    if (child.exitCode === null) child.kill();
+    if (release) await owner.releaseAndConfirm(release, 1_000).catch(() => false);
+    if (next) await successor.releaseAndConfirm(next, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  assert.ok(child.pid); const rootBirth = getProcessBirthId(child.pid); assert.ok(rootBirth);
+  release = await owner.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await owner.attachChildPid(child.pid, undefined, rootBirth);
+  fs.writeFileSync(gate, 'start'); await waitFor(descendantFile, 300);
+  descendantPid = Number(fs.readFileSync(descendantFile, 'utf8')); descendantBirth = getProcessBirthId(descendantPid); assert.ok(descendantBirth);
+  const ownerFile = `${lockPath}.owner.json`; const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && !JSON.parse(fs.readFileSync(ownerFile, 'utf8')).protectedChildren.some((item: any) => item.pid === descendantPid && item.birthId === descendantBirth)) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).protectedChildren.some((item: any) => item.pid === descendantPid && item.birthId === descendantBirth));
+  const registeredOwner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  const registeredChild = registeredOwner.protectedChildren.find((item: any) => item.pid === descendantPid && item.birthId === descendantBirth);
+  assert.equal(registeredChild?.witnessedBy?.guardianPid, registeredOwner.protectedTrees[0].guardianPid);
+  assert.equal(registeredChild?.witnessedBy?.guardianBirthId, registeredOwner.protectedTrees[0].guardianBirthId);
+  assert.equal(registeredChild?.witnessedBy?.jobName, registeredOwner.protectedTrees[0].jobName);
+  const originalHelper = owner.getActiveHelperEvidence(); assert.ok(originalHelper);
+  const releasing = owner.releaseAndConfirm(release, 20_000);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(stopWindowsProcessIdentity(descendantPid, descendantBirth), true);
+  child.kill(); await waitForExit(child);
+  assert.equal(await releasing, true, fs.readFileSync(ownerFile, 'utf8')); release = undefined;
+  const proofNames = fs.readdirSync(path.dirname(lockPath)).filter(name => name.startsWith('guardian-') && name.endsWith('.proof'));
+  assert.ok(proofNames.length > 0, 'the production guardian must publish a durable exit proof');
+  const releasedOwner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  const targetPid = unknownRole === 'guardian' ? registeredOwner.protectedTrees[0].guardianPid : unknownRole === 'helper' ? originalHelper.pid : descendantPid;
+  const targetBirth = unknownRole === 'guardian' ? registeredOwner.protectedTrees[0].guardianBirthId : unknownRole === 'helper' ? originalHelper.birthId : descendantBirth;
+  const provider: ProcessProbeProvider = (pid, birthId) => {
+    if (pid === targetPid && birthId === targetBirth) return 'unknown';
+    setProcessProbeProvider(undefined);
+    try { return probeProcessIdentity(pid, birthId); } finally { setProcessProbeProvider(provider); }
+  };
+  setProcessProbeProvider(provider);
+  assert.equal(verifyScopedRepositoryOwnerExitReceipt(releasedOwner, lockPath, domain).confirmed, true,
+    `confirmed ${unknownRole} exit remains valid when its PID later becomes unknown`);
+  if (unknownRole !== 'descendant') {
+    const witnessName = fs.readdirSync(path.dirname(lockPath)).find(name => name.startsWith('exit-witness-') && name.endsWith('.exited') &&
+      fs.readFileSync(path.join(path.dirname(lockPath), name), 'utf8').startsWith(`${targetPid}:${targetBirth}|`));
+    assert.ok(witnessName, 'the independently observed exact exit is durable');
+    const witnessPath = path.join(path.dirname(lockPath), witnessName);
+    const witnessText = fs.readFileSync(witnessPath, 'utf8');
+    fs.unlinkSync(witnessPath);
+    assert.equal(verifyScopedRepositoryOwnerExitReceipt(releasedOwner, lockPath, domain).confirmed, false, 'missing process exit evidence is rejected');
+    fs.writeFileSync(witnessPath, witnessText + 'mismatched');
+    assert.equal(verifyScopedRepositoryOwnerExitReceipt(releasedOwner, lockPath, domain).confirmed, false, 'mismatched process exit evidence is rejected');
+    fs.writeFileSync(witnessPath, witnessText);
+  }
+  const proofPath = path.join(path.dirname(lockPath), proofNames[0]);
+  const proofText = fs.readFileSync(proofPath, 'utf8');
+  fs.unlinkSync(proofPath);
+  await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'missing_proof', operationId: 'missing_proof_op', generation: 2 },
+    { ...context, runId: 'missing_proof', operationId: 'missing_proof_op', generation: 2 }), /proof|receipt|quarantined/i);
+  fs.writeFileSync(proofPath, proofText);
+  const wrongProof = JSON.parse(proofText); wrongProof.seal = '{}'; fs.writeFileSync(proofPath, JSON.stringify(wrongProof));
+  await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'mismatched_proof', operationId: 'mismatched_proof_op', generation: 2 },
+    { ...context, runId: 'mismatched_proof', operationId: 'mismatched_proof_op', generation: 2 }), /proof|receipt|quarantined/i);
+  fs.writeFileSync(proofPath, proofText);
+  const originalOwnerText = fs.readFileSync(ownerFile, 'utf8');
+  const missingChild = JSON.parse(originalOwnerText);
+  missingChild.protectedChildren = missingChild.protectedChildren.filter((item: any) => item.pid !== descendantPid);
+  fs.writeFileSync(ownerFile, JSON.stringify(missingChild));
+  await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'missing_child', operationId: 'missing_child_op', generation: 2 },
+    { ...context, runId: 'missing_child', operationId: 'missing_child_op', generation: 2 }), /proof|receipt|quarantined/i);
+  fs.writeFileSync(ownerFile, originalOwnerText);
+  next = await successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'successor_run', operationId: 'successor_op', generation: 2 },
+    { ...context, runId: 'successor_run', operationId: 'successor_op', generation: 2 });
+  assert.ok(next, 'a durable exact-process exit witness must survive later PID reuse');
+  assert.equal(owner.confirmHelperExit(originalHelper), true, 'the predecessor proof remains usable after the successor acquires');
+  const successorRecord = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  assert.ok(successorRecord.predecessorReceipt);
+  assert.equal(verifyScopedRepositoryOwnerExitReceipt({ ...successorRecord.predecessorReceipt, version: 1, lockPath }, lockPath, domain).confirmed, true,
+    'the read-only shared verifier accepts the same predecessor proof');
+  for (const name of proofNames) assert.ok(fs.existsSync(path.join(path.dirname(lockPath), name)), 'helper cleanup and successor acquisition retain the proof');
+});
+
+test('Windows repository registers a late Job descendant while release drains', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-late-descendant-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const target = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_late_child', runId: 'run_late_child', operationId: 'op_late_child', generation: 1, deliveryTarget: target, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget: target, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const gate = path.join(root, 'spawn'); const childFile = path.join(root, 'child.pid');
+  const script = `const fs=require('fs'),{spawn}=require('child_process');const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(gate)}))return;clearInterval(timer);const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(childFile)},String(c.pid));},10);`;
+  const parent = spawn(process.execPath, ['-e', script], { windowsHide: true, stdio: 'ignore' });
+  const owner = new MeshFileLock(lockPath, domain); const successor = new MeshFileLock(lockPath, domain);
+  let release: (() => void) | undefined; let childPid = 0; let childBirth: string | undefined;
+  t.after(async () => {
+    if (childPid && childBirth) stopWindowsProcessIdentity(childPid, childBirth);
+    if (parent.exitCode === null) parent.kill();
+    if (release) await owner.releaseAndConfirm(release, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  assert.ok(parent.pid); const birth = getProcessBirthId(parent.pid); assert.ok(birth);
+  release = await owner.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await owner.attachChildPid(parent.pid, undefined, birth);
+  const helper = owner.getActiveHelperEvidence(); assert.ok(helper);
+  const releasing = owner.releaseAndConfirm(release, 20_000);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  fs.writeFileSync(gate, 'spawn during drain'); await waitFor(childFile, 300);
+  childPid = Number(fs.readFileSync(childFile, 'utf8')); childBirth = getProcessBirthId(childPid); assert.ok(childBirth);
+  const deadline = Date.now() + 10_000;
+  let record = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  while (!record.protectedChildren.some((child: any) => child.pid === childPid && child.birthId === childBirth && child.witnessedBy) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    record = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  }
+  assert.equal(record.runIdentity.runId, identity.runId);
+  assert.equal(record.runIdentity.operationId, identity.operationId);
+  const jobName = record.protectedTrees[0].jobName;
+  const host = path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  assert.equal(spawnSync(host, ['--query-tree-member', jobName, String(childPid), childBirth], { windowsHide: true }).status, 0,
+    'the late child is a member of this exact repository Job');
+  assert.ok(record.protectedChildren.some((child: any) => child.pid === childPid && child.birthId === childBirth && child.witnessedBy),
+    'the guardian acknowledged the late child before the final scan');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(probeProcessIdentity(childPid, childBirth), 'alive', 'the late child remains alive during the sealed release');
+  assert.equal(spawnSync(host, ['--query-tree', jobName], { windowsHide: true }).status, 3, 'the Job remains nonempty while the late child lives');
+  assert.equal(fs.readdirSync(path.dirname(lockPath)).some(name => name.startsWith('guardian-') && name.endsWith('.proof')), false,
+    'the late Job member must exit before the guardian publishes its handle receipt');
+  assert.equal(stopWindowsProcessIdentity(childPid, childBirth), true);
+  parent.kill(); await waitForExit(parent);
+  assert.equal(await releasing, true, `release completes only after the late child exits and is sealed: ${fs.readFileSync(lockPath + '.owner.json', 'utf8')}`); release = undefined;
+  const next = await successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'successor', operationId: 'successor_op', generation: 2 },
+    { ...context, runId: 'successor', operationId: 'successor_op', generation: 2 });
+  assert.ok(next);
+  assert.equal(await successor.releaseAndConfirm(next), true);
+});
+
+test('Windows repository guardian remains available after root exit until owner release', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-late-repository-release-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_late_release', runId: 'run_late_release', operationId: 'op_late_release', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const ready = path.join(root, 'root-ready');
+  const child = spawn(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(ready)},'ready');setInterval(()=>{},1000)`], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const birth = getProcessBirthId(child.pid); assert.ok(birth);
+  let release: (() => void) | undefined;
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    if (release) await lock.releaseAndConfirm(release, 2_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await waitFor(ready, 300);
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await lock.attachChildPid(child.pid, undefined, birth);
+  const helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const ownerFile = lockPath + '.owner.json';
+  const initial = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  const tree = initial.protectedTrees[0]; assert.ok(tree?.guardianPid && tree?.guardianBirthId);
+  const lease = (lock as any).activeLease;
+  (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).pendingProtectedChildren.length, 0);
+  child.kill(); await waitForExit(child);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  const beforeRelease = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  assert.equal(beforeRelease.releaseRequested, false);
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false);
+  assert.equal(probeProcessIdentity(tree.guardianPid, tree.guardianBirthId), 'alive', 'the exact guardian must retain its process handles until the owner seals the tree');
+  assert.equal(await lock.releaseAndConfirm(release, 20_000), true, fs.readFileSync(ownerFile, 'utf8')); release = undefined;
+});
+
+test('Windows repository owner exit before seal drains its guardian without creating proof', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-owner-gone-before-seal-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const storage = path.join(root, 'bridge'); const domain = { kind: 'repository' as const, commonDir };
+  const lockPath = meshRepositoryMergeLockPath(storage, commonDir); const ready = path.join(root, 'owner.ready');
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_owner_gone', runId: 'run_owner_gone', operationId: 'op_owner_gone', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const birth = getProcessBirthId(child.pid); assert.ok(birth);
+  const source = `const fs=require('fs');const {MeshFileLock}=require(process.argv[1]);const a=JSON.parse(process.argv[2]);const lock=new MeshFileLock(a.lockPath,a.domain);(async()=>{const release=await lock.acquire(undefined,undefined,10000,true,false,a.identity,a.context);if(!release)throw Error('no lock');await lock.attachChildPid(a.pid,undefined,a.birth);fs.writeFileSync(a.ready,JSON.stringify({helper:lock.getActiveHelperEvidence()}));setInterval(()=>{},1000)})().catch(e=>{fs.writeFileSync(a.ready,JSON.stringify({error:String(e)}));process.exitCode=1})`;
+  const owner = spawn(process.execPath, ['-e', source, require.resolve('../bridge/mesh-file-lock'), JSON.stringify({ lockPath, domain, identity, context, pid: child.pid, birth, ready })], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(owner.pid); const ownerBirth = getProcessBirthId(owner.pid); assert.ok(ownerBirth);
+  let tree: any; let helper: MeshLockHelperEvidence | undefined;
+  t.after(async () => {
+    if (owner.exitCode === null) stopWindowsProcessIdentity(owner.pid!, ownerBirth!);
+    if (child.exitCode === null) child.kill();
+    if (tree?.guardianPid && tree?.guardianBirthId && probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) === 'alive') stopWindowsProcessIdentity(tree.guardianPid, tree.guardianBirthId);
+    if (helper?.pid && helper.birthId && probeProcessIdentity(helper.pid, helper.birthId) === 'alive') stopWindowsProcessIdentity(helper.pid, helper.birthId);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await waitFor(ready, 1000);
+  const info = JSON.parse(fs.readFileSync(ready, 'utf8')); assert.equal(info.error, undefined); helper = info.helper; assert.ok(helper?.pid && helper.birthId);
+  const record = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8')); tree = record.protectedTrees[0];
+  assert.ok(tree?.guardianPid && tree.guardianBirthId);
+  assert.equal(stopWindowsProcessIdentity(owner.pid, ownerBirth), true);
+  assert.equal(probeProcessIdentity(tree.guardianPid, tree.guardianBirthId), 'alive', 'guardian retains the live root after owner exit');
+  child.kill(); await waitForExit(child);
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && (probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'exited' || probeProcessIdentity(helper.pid!, helper.birthId!) !== 'exited')) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(tree.guardianPid, tree.guardianBirthId), 'exited');
+  assert.equal(probeProcessIdentity(helper.pid, helper.birthId), 'exited', 'helper must not wait permanently for an unsealed guardian');
+  assert.equal(fs.readdirSync(path.dirname(lockPath)).some(name => name.startsWith('guardian-') && name.endsWith('.proof')), false);
+  const successor = new MeshFileLock(lockPath, domain);
+  await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+    { ...identity, runId: 'next_run', operationId: 'next_op', generation: 2 },
+    { ...context, runId: 'next_run', operationId: 'next_op', generation: 2 }), /proof|receipt|quarantined/i);
+});
+
+test('Windows repository guardian crash cannot authorize takeover without its exit proof', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-required-guardian-proof-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_required_proof', runId: 'run_required_proof', operationId: 'op_required_proof', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const birth = getProcessBirthId(child.pid); assert.ok(birth);
+  let release: (() => void) | undefined;
+  t.after(async () => {
+    setProcessProbeProvider(undefined);
+    if (child.exitCode === null) child.kill();
+    if (release) await lock.releaseAndConfirm(release, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await lock.attachChildPid(child.pid, undefined, birth);
+  const ownerFile = lockPath + '.owner.json';
+  const admitted = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  assert.equal(admitted.guardianExitProofProtocol, 'guardian-exit-v1', 'the requirement is durable before the start gate can be opened');
+  const tree = admitted.protectedTrees[0];
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(stopWindowsProcessIdentity(tree.guardianPid, tree.guardianBirthId), true, 'the exact guardian is stopped before sealing');
+  assert.equal(probeProcessIdentity(child.pid, birth), 'alive', 'the root is still live when the guardian is stopped');
+  child.kill(); await waitForExit(child);
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && probeProcessIdentity(tree.guardianPid, tree.guardianBirthId) !== 'exited') await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(tree.guardianPid, tree.guardianBirthId), 'exited');
+  const query = spawnSync(path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'), ['--query-tree', tree.jobName], { windowsHide: true });
+  assert.ok(query.status === 0 || query.status === 2, 'the real Job is empty or absent');
+  const captured = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  captured.releaseRequested = true;
+  delete captured.protectedTreeScanError;
+  delete captured.protectedTreeScanFailureScope;
+  delete captured.protectedTreeScanGaps;
+  delete captured.protectedTreeUnscopedScanError;
+  delete captured.protectedTreeProbeFailure;
+  captured.pendingProtectedChildren = [];
+  setProcessProbeProvider(() => 'exited');
+  const historical = { ...captured }; delete historical.guardianExitProofProtocol; delete historical.processExitWitnessProtocol;
+  assert.equal(verifyScopedRepositoryOwnerExitReceipt(historical, lockPath, domain).confirmed, true, 'the old rule would accept these exited probes');
+  const result = verifyScopedRepositoryOwnerExitReceipt(captured, lockPath, domain);
+  assert.equal(result.confirmed, false);
+  assert.match(result.reason || '', /guardian exit proof/i);
+  setProcessProbeProvider(undefined);
+  assert.equal(await lock.releaseAndConfirm(release, 15_000), false, 'the exact lease cannot report a confirmed release without the proof');
+  const successor = new MeshFileLock(lockPath, domain);
+  try {
+    const next = await successor.acquire(undefined, undefined, 5_000, true, false,
+      { ...identity, runId: 'next_run', operationId: 'next_op', generation: 2 },
+      { ...context, runId: 'next_run', operationId: 'next_op', generation: 2 });
+    assert.equal(next, undefined, 'the still-held lock must not admit a successor');
+  } catch (error) { assert.match(String((error as Error)?.message || error), /guardian exit proof|quarantined/i); }
+});
+
+test('Windows repository release waits for an admitted registration and rejects late attachment', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-registration-close-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_registration_close', runId: 'run_registration_close', operationId: 'op_registration_close', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lock = new MeshFileLock(meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir), domain);
+  const ready = path.join(root, 'root-ready');
+  const child = spawn(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(ready)},'ready');setInterval(()=>{},1000)`], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const birth = getProcessBirthId(child.pid); assert.ok(birth);
+  let release: (() => void) | undefined;
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    if (release) await lock.releaseAndConfirm(release, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await waitFor(ready, 300);
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  const evidence = lock.getActiveHelperEvidence(); assert.ok(evidence);
+  let resume!: () => void;
+  const barrier = new Promise<void>(resolve => { resume = resolve; });
+  const internal = lock as any;
+  const original = internal.attachChildPidInLease.bind(lock);
+  internal.attachChildPidInLease = async (...args: any[]) => { await barrier; return original(...args); };
+  const registering = lock.attachChildPid(child.pid, undefined, birth);
+  const releasing = lock.releaseAndConfirm(release, 20_000); release = undefined;
+  await assert.rejects(lock.attachChildPid(child.pid, undefined, birth), /closing.*not admitted/i);
+  assert.equal(fs.existsSync(evidence.channelPath + '.release'), false, 'helper release is not signalled while an admitted registration is pending');
+  resume();
+  assert.equal(await registering, birth);
+  const lease = (lock as any).closingRepositoryLease;
+  (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8')).pendingProtectedChildren.length, 0);
+  child.kill(); await waitForExit(child);
+  assert.equal(await releasing, true, fs.readFileSync(meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir) + '.owner.json', 'utf8'));
+});
+
+test('Windows repository release waits for a scan already committing its owner record', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-scan-close-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_scan_close', runId: 'run_scan_close', operationId: 'op_scan_close', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  let release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  t.after(async () => {
+    if (release) await lock.releaseAndConfirm(release, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const internal = lock as any; const lease = internal.activeLease;
+  internal.stopProtectedTreeWatcher(lease);
+  lease.protectedTreeScanActive = true;
+  const helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const releasing = lock.releaseAndConfirm(release, 15_000); release = undefined;
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false, 'helper stays locked while the current scan is unfinished');
+  const ownerFile = lockPath + '.owner.json';
+  const pending = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); pending.testScanCommitted = true;
+  fs.writeFileSync(ownerFile, JSON.stringify(pending));
+  lease.protectedTreeScanActive = false;
+  assert.equal(await releasing, true);
+  const settled = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  assert.equal(settled.testScanCommitted, true);
+  assert.equal(settled.releaseRequested, true);
+});
+
+test('Windows repository release retries the exact closing lease after a transient scan error', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-release-retry-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_release_retry', runId: 'run_release_retry', operationId: 'op_release_retry', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const childBirth = getProcessBirthId(child.pid); assert.ok(childBirth);
+  const release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  let successorRelease: (() => void) | undefined;
+  t.after(async () => {
+    setProcessProbeProvider(undefined);
+    if (child.exitCode === null) child.kill();
+    if (successorRelease) await lock.releaseAndConfirm(successorRelease, 5_000).catch(() => false);
+    await lock.releaseAndConfirm(release, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await lock.attachChildPid(child.pid, undefined, childBirth);
+  const retryLease = (lock as any).activeLease;
+  (lock as any).stopProtectedTreeWatcher(retryLease);
+  while (retryLease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  const helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const ownerFile = lockPath + '.owner.json';
+  const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); owner.protectedTreeScanError = 'injected transient scan error';
+  fs.writeFileSync(ownerFile, JSON.stringify(owner));
+  const provider: ProcessProbeProvider = (pid, birthId) => {
+    if (pid === child.pid && birthId === childBirth) return 'unknown';
+    setProcessProbeProvider(undefined);
+    try { return probeProcessIdentity(pid, birthId); } finally { setProcessProbeProvider(provider); }
+  };
+  setProcessProbeProvider(provider);
+  assert.equal(await lock.releaseAndConfirm(release, 10_000), false);
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false);
+  assert.equal(await lock.releaseAndConfirm(release, 10_000), false, 'a repeated unconfirmed scan remains isolated');
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false);
+  const blocked = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); assert.equal(blocked.releaseRequested, true);
+  assert.ok(blocked.protectedTreeScanError);
+  setProcessProbeProvider(undefined);
+  const retry = lock.releaseAndConfirm(release, 20_000);
+  const rescanDeadline = Date.now() + 12_000;
+  while (JSON.parse(fs.readFileSync(ownerFile, 'utf8')).protectedTreeScanError && Date.now() < rescanDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).protectedTreeScanError, undefined, 'the successful scan clears the error');
+  child.kill(); await waitForExit(child);
+  assert.equal(await retry, true, `the original release handle retries the same lease: ${fs.readFileSync(ownerFile, 'utf8')}`);
+  assert.ok(fs.readdirSync(path.dirname(lockPath)).some(name => name.startsWith('guardian-') && name.endsWith('.proof')));
+  successorRelease = await lock.acquire(undefined, undefined, 10_000, true, false,
+    { ...identity, runId: 'run_successor', operationId: 'op_successor', generation: 2 },
+    { ...context, runId: 'run_successor', operationId: 'op_successor', generation: 2 });
+  assert.ok(successorRelease);
+  const successor = lock.getActiveHelperEvidence(); assert.ok(successor);
+  await lock.releaseAndConfirm(release, 1_000);
+  assert.equal(fs.existsSync(successor.channelPath + '.release'), false, 'retrying the predecessor cannot release its successor');
+  assert.equal(await lock.releaseAndConfirm(successorRelease, 10_000), true); successorRelease = undefined;
+});
+
+test('Windows repository rescan cannot erase a failed root enumeration after another root exits', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-two-roots-scan-retry-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_two_roots', runId: 'run_two_roots', operationId: 'op_two_roots', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lock = new MeshFileLock(meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir), domain);
+  const first = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  const second = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(first.pid && second.pid); const firstBirth = getProcessBirthId(first.pid); const secondBirth = getProcessBirthId(second.pid);
+  assert.ok(firstBirth && secondBirth);
+  let release: (() => void) | undefined; let helper: MeshLockHelperEvidence | undefined;
+  t.after(async () => {
+    setWindowsDescendantSnapshotProvider(undefined);
+    if (first.exitCode === null) first.kill();
+    if (second.exitCode === null) second.kill();
+    if (release) await lock.releaseAndConfirm(release, 1_000).catch(() => false);
+    if (helper) {
+      try { fs.writeFileSync(helper.channelPath + '.cancel', 'cancel'); } catch {}
+      if (helper.pid && helper.birthId) {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline && probeProcessIdentity(helper.pid, helper.birthId) !== 'exited') await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await lock.attachChildPid(first.pid, undefined, firstBirth);
+  await lock.attachChildPid(second.pid, undefined, secondBirth);
+  helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  let injected = false;
+  setWindowsDescendantSnapshotProvider(async pid => {
+    if (pid === second.pid) { injected = true; throw new Error('injected second-root enumeration failure'); }
+    return [];
+  });
+  assert.equal(await lock.releaseAndConfirm(release, 15_000), false);
+  assert.equal(injected, true);
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false);
+  const failedOwner = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+  assert.deepEqual(failedOwner.protectedTreeScanFailureScope, { pid: second.pid, birthId: secondBirth });
+  first.kill(); await waitForExit(first);
+  let rescannedSecond = false;
+  const provider = async (pid: number, birthId: string) => {
+    if (pid !== second.pid) return [];
+    setWindowsDescendantSnapshotProvider(undefined);
+    try { const descendants = await sampleWindowsDescendantIdentities(pid, birthId); rescannedSecond = true; return descendants; }
+    finally { setWindowsDescendantSnapshotProvider(provider); }
+  };
+  setWindowsDescendantSnapshotProvider(provider);
+  let result: boolean | undefined;
+  const retry = lock.releaseAndConfirm(release, 20_000).then(value => { result = value; return value; });
+  const deadline = Date.now() + 18_000;
+  while (result === undefined && !rescannedSecond && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  if (rescannedSecond) { second.kill(); await waitForExit(second); }
+  const confirmed = await retry;
+  assert.equal(rescannedSecond, true, 'the failed live root must actually be rescanned');
+  if (!confirmed) {
+    const unresolved = JSON.parse(fs.readFileSync(lease.ownerFile, 'utf8'));
+    assert.deepEqual(unresolved.protectedTreeScanFailureScope, { pid: second.pid, birthId: secondBirth });
+    assert.equal(fs.existsSync(helper.channelPath + '.release'), false, 'an unresolved scan gap does not release the helper');
+  }
+  assert.equal(confirmed, false, 'a successful later scan cannot erase a genuine earlier enumeration gap');
+});
+
+test('Windows repository retains the exact failed scan scope after its root exits', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-exited-scan-gap-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_exited_scan_gap', runId: 'run_exited_scan_gap', operationId: 'op_exited_scan_gap', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const birth = getProcessBirthId(child.pid); assert.ok(birth);
+  let helper: MeshLockHelperEvidence | undefined;
+  t.after(async () => {
+    setWindowsDescendantSnapshotProvider(undefined);
+    if (child.exitCode === null) child.kill();
+    if (helper) {
+      try { fs.writeFileSync(helper.channelPath + '.cancel', 'cancel'); } catch {}
+      if (helper.pid && helper.birthId) {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline && probeProcessIdentity(helper.pid, helper.birthId) !== 'exited') await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await lock.attachChildPid(child.pid, undefined, birth);
+  helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  setWindowsDescendantSnapshotProvider(async pid => {
+    if (pid === child.pid) throw new Error('injected root enumeration failure');
+    return [];
+  });
+  assert.equal(await lock.releaseAndConfirm(release, 15_000), false);
+  const before = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.deepEqual(before.protectedTreeScanFailureScope, { pid: child.pid, birthId: birth });
+  child.kill(); await waitForExit(child);
+  setWindowsDescendantSnapshotProvider(async () => []);
+  assert.equal(await lock.releaseAndConfirm(release, 15_000), false);
+  const after = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.deepEqual(after.protectedTreeScanFailureScope, { pid: child.pid, birthId: birth });
+  assert.ok(after.protectedTreeScanError);
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false);
+});
+
+test('Windows repository retains independently bound probe failures across roots', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-probe-roots-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const target = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'probe_roots', runId: 'probe_run', operationId: 'probe_op', generation: 1, deliveryTarget: target, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget: target, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const children = [0, 1].map(() => spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' }));
+  const births = children.map(child => child.pid ? getProcessBirthId(child.pid) : undefined);
+  assert.ok(children[0].pid && children[1].pid && births[0] && births[1]);
+  let release: (() => void) | undefined;
+  t.after(async () => {
+    setProcessProbeProvider(undefined);
+    for (const child of children) if (child.exitCode === null) child.kill();
+    if (release) await lock.releaseAndConfirm(release, 2_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  for (let i = 0; i < 2; i++) await lock.attachChildPid(children[i].pid!, undefined, births[i]!);
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  for (let i = 0; i < 2; i++) {
+    const provider: ProcessProbeProvider = (pid, birth) => {
+      if (pid === children[i].pid && birth === births[i]) return 'unknown';
+      setProcessProbeProvider(undefined);
+      try { return probeProcessIdentity(pid, birth); } finally { setProcessProbeProvider(provider); }
+    };
+    setProcessProbeProvider(provider);
+    assert.equal(await (lock as any).scanProtectedTrees(lease, true), false);
+  }
+  setProcessProbeProvider(undefined);
+  const owner = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.equal(owner.protectedTreeUnscopedScanError, undefined);
+  const failures = [owner.protectedTreeProbeFailure, ...(owner.protectedTreeProbeFailures || [])].filter(Boolean);
+  assert.ok(failures.some((entry: any) => entry.pid === children[0].pid && entry.birthId === births[0]));
+  assert.ok(failures.some((entry: any) => entry.pid === children[1].pid && entry.birthId === births[1]));
+  for (const failure of owner.protectedTreeProbeFailures) assert.ok(owner.protectedTrees.some((tree: any) => tree.pid === failure.rootPid && tree.birthId === failure.rootBirthId && tree.guardianPid === failure.guardianPid && tree.guardianBirthId === failure.guardianBirthId && tree.jobName === failure.jobName));
+  assert.equal(verifyScopedRepositoryOwnerExitReceipt(owner, lockPath, domain).confirmed, false);
+  for (const child of children) { child.kill(); await waitForExit(child); }
+  assert.equal(await lock.releaseAndConfirm(release, 25_000), true, 'the same lease closes after both exact roots are witnessed');
+  release = undefined;
+  const successor = new MeshFileLock(lockPath, domain);
+  const next = await successor.acquire(undefined, undefined, 10_000, true, false,
+    { ...identity, runId: 'next', operationId: 'next', generation: 2 }, { ...context, runId: 'next', operationId: 'next', generation: 2 });
+  assert.ok(next); assert.equal(await successor.releaseAndConfirm(next), true);
+});
+
+test('Windows repository preserves successive scan gaps across roots and blocks restart takeover', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-multiple-scan-gaps-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_scan_gaps', runId: 'run_scan_gaps', operationId: 'op_scan_gaps', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const first = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  const second = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(first.pid && second.pid); const firstBirth = getProcessBirthId(first.pid); const secondBirth = getProcessBirthId(second.pid);
+  assert.ok(firstBirth && secondBirth);
+  const ready = path.join(root, 'owner-ready.json');
+  const ownerScript = `const fs=require('fs');const {MeshFileLock}=require(process.argv[1]);const {setWindowsDescendantSnapshotProvider}=require(process.argv[2]);const a=JSON.parse(process.argv[3]);(async()=>{setWindowsDescendantSnapshotProvider(async()=>[]);const lock=new MeshFileLock(a.lockPath,a.domain);const release=await lock.acquire(undefined,undefined,10000,true,false,a.identity,a.context);if(!release)throw Error('owner lock unavailable');await lock.attachChildPid(a.first.pid,undefined,a.first.birth);await lock.attachChildPid(a.second.pid,undefined,a.second.birth);const lease=lock.activeLease;lock.stopProtectedTreeWatcher(lease);while(lease.protectedTreeScanActive)await new Promise(r=>setTimeout(r,25));const captures=[];for(const phase of [1,2,3]){setWindowsDescendantSnapshotProvider(async pid=>{if(phase===1&&pid===a.first.pid)throw Error('injected first-root scan failure');if(phase===2&&pid===a.second.pid)throw Error('injected second-root scan failure');if(phase===3&&pid===a.second.pid)return [{pid:a.second.pid,birthId:''}];return []});if(await lock.scanProtectedTrees(lease,false))throw Error('injected scan unexpectedly succeeded');captures.push(JSON.parse(fs.readFileSync(a.ownerFile,'utf8')))}setWindowsDescendantSnapshotProvider(undefined);fs.writeFileSync(a.ready,JSON.stringify({captures,helper:lock.getActiveHelperEvidence()}));setInterval(()=>{},1000)})().catch(e=>{fs.writeFileSync(a.ready,JSON.stringify({error:String(e&&e.stack||e)}));process.exitCode=1});`;
+  const owner = spawn(process.execPath, ['-e', ownerScript, require.resolve('../bridge/mesh-file-lock'), require.resolve('../bridge/platform'), JSON.stringify({
+    lockPath, domain, identity, context, ownerFile: lockPath + '.owner.json', ready,
+    first: { pid: first.pid, birth: firstBirth }, second: { pid: second.pid, birth: secondBirth },
+  })], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(owner.pid); const ownerBirth = getProcessBirthId(owner.pid); assert.ok(ownerBirth);
+  let helper: MeshLockHelperEvidence | undefined; let trees: Array<{ guardianPid: number; guardianBirthId: string }> = [];
+  const waitExact = async (pid: number, birth: string, timeoutMs: number): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (probeProcessIdentity(pid, birth) === 'exited') return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(`Exact test process ${pid}/${birth} did not exit; fixture retained at ${root}`);
+  };
+  t.after(async () => {
+    if (!trees.length || !helper) {
+      try {
+        const current = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+        trees = (current.protectedTrees || []).filter((tree: any) => tree.guardianPid && tree.guardianBirthId)
+          .map((tree: any) => ({ guardianPid: tree.guardianPid, guardianBirthId: tree.guardianBirthId }));
+        if (current.helperPid && current.helperBirthId) helper = { pid: current.helperPid, birthId: current.helperBirthId, channelPath: current.channelPath };
+      } catch {}
+    }
+    if (probeProcessIdentity(owner.pid!, ownerBirth) === 'alive') stopWindowsProcessIdentity(owner.pid!, ownerBirth);
+    if (probeProcessIdentity(first.pid!, firstBirth) === 'alive') stopWindowsProcessIdentity(first.pid!, firstBirth);
+    if (probeProcessIdentity(second.pid!, secondBirth) === 'alive') stopWindowsProcessIdentity(second.pid!, secondBirth);
+    await Promise.all([waitExact(owner.pid!, ownerBirth, 10_000), waitExact(first.pid!, firstBirth, 10_000), waitExact(second.pid!, secondBirth, 10_000)]);
+    await Promise.all(trees.map(tree => waitExact(tree.guardianPid, tree.guardianBirthId, 15_000)));
+    if (helper?.pid && helper.birthId) await waitExact(helper.pid, helper.birthId, 15_000);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await waitFor(ready, 1500);
+  const ownerResult = JSON.parse(fs.readFileSync(ready, 'utf8'));
+  assert.equal(ownerResult.error, undefined);
+  const [firstRecord, secondRecord, unscoped] = ownerResult.captures;
+  helper = ownerResult.helper; assert.ok(helper?.pid && helper.birthId);
+  trees = unscoped.protectedTrees.map((tree: any) => ({ guardianPid: tree.guardianPid, guardianBirthId: tree.guardianBirthId }));
+  assert.equal(trees.length, 2);
+  for (const tree of trees) assert.ok(tree.guardianPid && tree.guardianBirthId);
+  assert.deepEqual(firstRecord.protectedTreeScanGaps.map((gap: any) => [gap.pid, gap.birthId]), [[first.pid, firstBirth]]);
+  assert.deepEqual(secondRecord.protectedTreeScanGaps.map((gap: any) => [gap.pid, gap.birthId]), [[first.pid, firstBirth], [second.pid, secondBirth]]);
+  for (const gap of secondRecord.protectedTreeScanGaps) {
+    const tree = secondRecord.protectedTrees.find((item: any) => item.pid === gap.rootPid && item.birthId === gap.rootBirthId);
+    assert.ok(tree); assert.equal(gap.jobName, tree.jobName); assert.equal(gap.guardianPid, tree.guardianPid); assert.equal(gap.guardianBirthId, tree.guardianBirthId);
+  }
+  assert.deepEqual(unscoped.protectedTreeScanGaps, secondRecord.protectedTreeScanGaps);
+  assert.ok(unscoped.protectedTreeUnscopedScanError);
+  assert.equal(stopWindowsProcessIdentity(owner.pid, ownerBirth), true);
+  assert.equal(stopWindowsProcessIdentity(first.pid, firstBirth), true);
+  assert.equal(stopWindowsProcessIdentity(second.pid, secondBirth), true);
+  await Promise.all([waitExact(owner.pid, ownerBirth, 10_000), waitExact(first.pid, firstBirth, 10_000), waitExact(second.pid, secondBirth, 10_000)]);
+  await Promise.all(trees.map(tree => waitExact(tree.guardianPid, tree.guardianBirthId, 15_000)));
+  await waitExact(helper.pid, helper.birthId, 15_000);
+  const restartScript = `const {MeshFileLock}=require(process.argv[1]);const a=JSON.parse(process.argv[2]);const l=new MeshFileLock(a.path,a.domain);const keep=setInterval(()=>{},1000);(async()=>{try{const r=await l.acquire(undefined,undefined,10000,true,false,a.identity,a.context);if(r)await l.releaseAndConfirm(r,5000);process.stdout.write('unexpected admission');process.exitCode=2}catch(e){process.stdout.write(String(e.message||e));process.exitCode=/repository (scoped scan gap|scan gaps) remains? unresolved/i.test(String(e.message||e))?0:3}finally{clearInterval(keep)}})()`;
+  const restartedProcess = spawnSync(process.execPath, ['-e', restartScript, require.resolve('../bridge/mesh-file-lock'), JSON.stringify({
+    path: lockPath, domain, identity: { ...identity, runId: 'restart_process', operationId: 'restart_process_op', generation: 3 },
+    context: { ...context, runId: 'restart_process', operationId: 'restart_process_op', generation: 3 },
+  })], { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  assert.equal(restartedProcess.status, 0, String(restartedProcess.stderr || restartedProcess.stdout || restartedProcess.error));
+  assert.match(restartedProcess.stdout, /repository (scoped scan gap|scan gaps) remains? unresolved/i);
+  const retained = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.equal(retained.token, unscoped.token);
+  assert.equal(retained.protectedTreeScanFailureScope.pid, first.pid);
+  assert.equal(retained.protectedTreeScanFailureScope.birthId, firstBirth);
+  assert.deepEqual(retained.protectedTreeScanGaps, secondRecord.protectedTreeScanGaps);
+  assert.equal(retained.protectedTreeUnscopedScanError, unscoped.protectedTreeUnscopedScanError);
+});
+
+test('Windows repository owner replacement during close publication does not overwrite successor', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-owner-replace-race-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const target = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'close_race', runId: 'close_race', operationId: 'close_race', generation: 1, deliveryTarget: target, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget: target, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir); const lock = new MeshFileLock(lockPath, domain);
+  const nativeFs = require('fs') as typeof import('fs'); const rename = nativeFs.renameSync;
+  let helper: MeshLockHelperEvidence | undefined;
+  t.after(async () => {
+    (nativeFs as any).renameSync = rename;
+    if (helper) { try { fs.writeFileSync(helper.channelPath + '.cancel', 'cancel'); } catch {} }
+    if (helper?.pid && helper.birthId) { const deadline = Date.now() + 10_000; while (Date.now() < deadline && probeProcessIdentity(helper.pid, helper.birthId) !== 'exited') await new Promise(resolve => setTimeout(resolve, 25)); }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const ownerFile = lockPath + '.owner.json'; const prior = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+  const replacement = { ...prior, token: 'replacement-token', channelPath: lockPath + '.replacement-token' };
+  let injected = false;
+  (nativeFs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    if (!injected && String(to) === ownerFile) {
+      injected = true; const alternate = ownerFile + '.replacement-test'; fs.writeFileSync(alternate, JSON.stringify(replacement)); rename(alternate, ownerFile);
+      const error = new Error('owner changed during retry') as NodeJS.ErrnoException; error.code = 'EPERM'; throw error;
+    }
+    return rename(from, to);
+  };
+  assert.equal(await lock.releaseAndConfirm(release, 2_000), false); assert.equal(injected, true);
+  (nativeFs as any).renameSync = rename;
+  assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).token, replacement.token);
+  assert.equal(fs.existsSync(replacement.channelPath + '.release'), false);
+  assert.equal(await lock.releaseAndConfirm(release, 2_000), false);
+  assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).token, replacement.token);
+});
+
+test('Windows repository retries a partially published multi-tree seal without losing its first proof', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-seal-retry-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_seal_retry', runId: 'run_seal_retry', operationId: 'op_seal_retry', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain); const successor = new MeshFileLock(lockPath, domain);
+  const children = [0, 1].map(i => spawn(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(path.join(root, 'ready' + i))},'ready');setInterval(()=>{},1000)`], { windowsHide: true, stdio: 'ignore' }));
+  const births = children.map(child => child.pid ? getProcessBirthId(child.pid) : undefined);
+  assert.ok(children[0].pid && children[1].pid && births[0] && births[1]);
+  let release: (() => void) | undefined; let next: (() => void) | undefined;
+  const nativeFs = require('fs') as typeof import('fs'); const rename = nativeFs.renameSync;
+  t.after(async () => {
+    (nativeFs as any).renameSync = rename;
+    for (const child of children) if (child.exitCode === null) child.kill();
+    if (release) await lock.releaseAndConfirm(release, 2_000).catch(() => false);
+    if (next) await successor.releaseAndConfirm(next, 2_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await Promise.all([0, 1].map(i => waitFor(path.join(root, 'ready' + i), 300)));
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  for (let i = 0; i < 2; i++) await lock.attachChildPid(children[i].pid, undefined, births[i]);
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  const before = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.equal(before.pendingProtectedChildren.length, 0);
+  const originalOwner = fs.readFileSync(lockPath + '.owner.json', 'utf8');
+  (nativeFs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === lockPath + '.owner.json') { const error = new Error('persistent owner publish failure') as NodeJS.ErrnoException; error.code = 'EPERM'; throw error; }
+    return rename(from, to);
+  };
+  assert.throws(() => (lock as any).writeOwnerRecord(lockPath + '.owner.json', before), /persistent owner publish failure/);
+  assert.equal(fs.readFileSync(lockPath + '.owner.json', 'utf8'), originalOwner, 'persistent failure preserves the previous owner');
+  (nativeFs as any).renameSync = rename;
+  for (const child of children) { child.kill(); await waitForExit(child); }
+  const oldHelper = lock.getActiveHelperEvidence(); assert.ok(oldHelper);
+  (nativeFs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === lockPath + '.owner.json') { const error = new Error('persistent close decision failure') as NodeJS.ErrnoException; error.code = 'EPERM'; throw error; }
+    return rename(from, to);
+  };
+  assert.equal(await lock.releaseAndConfirm(release, 20_000), false);
+  assert.equal(JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8')).releaseRequested, false);
+  assert.equal(fs.existsSync(oldHelper.channelPath + '.release'), false);
+  (nativeFs as any).renameSync = rename;
+  let seals = 0; let injected = false; let ownerPublishFailed = false;
+  (nativeFs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    if (!ownerPublishFailed && String(to) === lockPath + '.owner.json' && lease.repositoryReleaseStage === 'final scan and registration') {
+      ownerPublishFailed = true; const error = new Error('injected transient owner publish failure') as NodeJS.ErrnoException; error.code = 'EPERM'; throw error;
+    }
+    if (String(to).endsWith('.seal') && ++seals === 2) { injected = true; const error = new Error('injected second seal failure') as NodeJS.ErrnoException; error.code = 'EPERM'; throw error; }
+    return rename(from, to);
+  };
+  assert.equal(await lock.releaseAndConfirm(release, 20_000), false); assert.equal(injected, true); assert.equal(ownerPublishFailed, true, 'the final scan retried the original atomic owner publication');
+  (nativeFs as any).renameSync = rename;
+  const owner = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.equal(owner.guardianSealDecision?.seals.length, 2);
+  const deadline = Date.now() + 10_000;
+  let proofNames: string[] = [];
+  while (Date.now() < deadline) {
+    proofNames = fs.readdirSync(path.dirname(lockPath)).filter(name => name.startsWith('guardian-') && name.endsWith('.proof'));
+    if (proofNames.length === 1) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(proofNames.length, 1);
+  const firstProof = fs.readFileSync(path.join(path.dirname(lockPath), proofNames[0]), 'utf8');
+  try {
+    const denied = await successor.acquire(undefined, undefined, 1_000, true, false,
+      { ...identity, runId: 'blocked', operationId: 'blocked_op', generation: 2 }, { ...context, runId: 'blocked', operationId: 'blocked_op', generation: 2 });
+    assert.equal(denied, undefined);
+  } catch (error) { assert.match(String((error as Error)?.message || error), /proof|receipt|quarantined/i); }
+  const ownerText = fs.readFileSync(lockPath + '.owner.json', 'utf8');
+  const mismatch = JSON.parse(ownerText); mismatch.guardianSealDecision.seals.pop();
+  fs.writeFileSync(lockPath + '.owner.json', JSON.stringify(mismatch));
+  assert.equal(await lock.releaseAndConfirm(release, 2_000), false, 'a changed frozen tree set cannot be resumed');
+  assert.equal(fs.readFileSync(path.join(path.dirname(lockPath), proofNames[0]), 'utf8'), firstProof);
+  fs.writeFileSync(lockPath + '.owner.json', ownerText);
+  const brokenProof = JSON.parse(firstProof); brokenProof.seal = '{}';
+  fs.writeFileSync(path.join(path.dirname(lockPath), proofNames[0]), JSON.stringify(brokenProof));
+  assert.equal(await lock.releaseAndConfirm(release, 2_000), false, 'a mismatched completed tree proof cannot be resumed');
+  fs.writeFileSync(path.join(path.dirname(lockPath), proofNames[0]), firstProof);
+  assert.equal(await lock.releaseAndConfirm(release, 20_000), true);
+  assert.equal(fs.readFileSync(path.join(path.dirname(lockPath), proofNames[0]), 'utf8'), firstProof);
+  const completedProofs = fs.readdirSync(path.dirname(lockPath)).filter(name => name.startsWith('guardian-') && name.endsWith('.proof'));
+  assert.equal(completedProofs.length, 2);
+  const sealHashes = completedProofs.map(name => JSON.parse(JSON.parse(fs.readFileSync(path.join(path.dirname(lockPath), name), 'utf8')).seal).decisionHash);
+  assert.match(sealHashes[0], /^[0-9a-f]{64}$/); assert.equal(sealHashes[0], sealHashes[1]);
+  next = await successor.acquire(undefined, undefined, 10_000, true, false,
+    { ...identity, runId: 'next', operationId: 'next_op', generation: 2 }, { ...context, runId: 'next', operationId: 'next_op', generation: 2 });
+  assert.ok(next);
+  assert.deepEqual(JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8')).predecessorReceipt.guardianSealDecision, owner.guardianSealDecision);
+  const nextHelper = successor.getActiveHelperEvidence(); assert.ok(nextHelper);
+  await lock.releaseAndConfirm(release, 1_000);
+  assert.equal(fs.existsSync(nextHelper.channelPath + '.release'), false);
+  release = undefined;
+  assert.equal(await successor.releaseAndConfirm(next), true); next = undefined;
+});
+
+for (const sealCount of [1, 2]) test(`Windows repository owner crash after ${sealCount} of two seals ${sealCount === 2 ? 'retains recoverable proof' : 'remains quarantined'}`, { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-owner-seal-crash-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_seal_crash', runId: 'run_seal_crash', operationId: 'op_seal_crash', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const ready = path.join(root, 'owner-ready'), go = path.join(root, 'release-go'), sealed = path.join(root, 'seal-barrier');
+  const children = [0, 1].map(i => spawn(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(path.join(root, 'ready' + i))},'ready');setInterval(()=>{},1000)`], { windowsHide: true, stdio: 'ignore' }));
+  const births = children.map(child => child.pid ? getProcessBirthId(child.pid) : undefined);
+  assert.ok(children[0].pid && children[1].pid && births[0] && births[1]);
+  await Promise.all([0, 1].map(i => waitFor(path.join(root, 'ready' + i), 300)));
+  const script = `const fs=require('fs');const {MeshFileLock}=require(process.argv[1]);const a=JSON.parse(process.argv[2]);(async()=>{const l=new MeshFileLock(a.lockPath,a.domain);const r=await l.acquire(undefined,undefined,10000,true,false,a.identity,a.context);for(const c of a.children)await l.attachChildPid(c.pid,undefined,c.birth);fs.writeFileSync(a.ready,JSON.stringify({pid:process.pid,helper:l.getActiveHelperEvidence()}));const timer=setInterval(()=>{if(!fs.existsSync(a.go))return;clearInterval(timer);const original=fs.renameSync;let n=0;fs.renameSync=(from,to)=>{original(from,to);if(String(to).endsWith('.seal')&&++n===a.count){fs.writeFileSync(a.sealed,'sealed');const cell=new Int32Array(new SharedArrayBuffer(4));for(;;)Atomics.wait(cell,0,0,1000)}};void l.releaseAndConfirm(r,30000)},10)})().catch(e=>{fs.writeFileSync(a.ready,JSON.stringify({error:String(e)}));process.exit(1)});`;
+  const owner = spawn(process.execPath, ['-e', script, require.resolve('../bridge/mesh-file-lock'), JSON.stringify({ lockPath, domain, identity, context, ready, go, sealed, count: sealCount, children: children.map((child, i) => ({ pid: child.pid, birth: births[i] })) })], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(owner.pid); const ownerBirth = getProcessBirthId(owner.pid); assert.ok(ownerBirth);
+  let successorRelease: (() => void) | undefined;
+  const successor = new MeshFileLock(lockPath, domain);
+  t.after(async () => {
+    for (const child of children) if (child.exitCode === null) child.kill();
+    if (owner.exitCode === null) stopWindowsProcessIdentity(owner.pid!, ownerBirth);
+    if (successorRelease) await successor.releaseAndConfirm(successorRelease, 2_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  await waitFor(ready, 600); const info = JSON.parse(fs.readFileSync(ready, 'utf8')); assert.equal(info.error, undefined);
+  for (const child of children) { child.kill(); await waitForExit(child); }
+  fs.writeFileSync(go, 'release'); await waitFor(sealed, 1200);
+  const before = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.equal(before.guardianSealDecision?.seals.length, 2);
+  assert.equal(stopWindowsProcessIdentity(owner.pid, ownerBirth), true);
+  const helperDeadline = Date.now() + 20_000;
+  while (probeProcessIdentity(info.helper.pid, info.helper.birthId) !== 'exited' && Date.now() < helperDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(info.helper.pid, info.helper.birthId), 'exited');
+  const nextIdentity = { ...identity, runId: 'successor', operationId: 'successor_op', generation: 2 };
+  const nextContext = { ...context, runId: 'successor', operationId: 'successor_op', generation: 2 };
+  if (sealCount === 1) {
+    await assert.rejects(successor.acquire(undefined, undefined, 10_000, true, false, nextIdentity, nextContext), /proof|receipt|quarantined/i);
+  } else {
+    successorRelease = await successor.acquire(undefined, undefined, 10_000, true, false, nextIdentity, nextContext);
+    assert.ok(successorRelease);
+    assert.deepEqual(JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8')).predecessorReceipt.guardianSealDecision, before.guardianSealDecision);
+    assert.equal(await successor.releaseAndConfirm(successorRelease), true); successorRelease = undefined;
+  }
+});
+
+test('Windows repository replays guardian commit after owner write and a transient rename failure', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-guardian-commit-retry-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_commit_retry', runId: 'run_commit_retry', operationId: 'op_commit_retry', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const gate = path.join(root, 'gate'); const childFile = path.join(root, 'child.pid');
+  const script = `const fs=require('fs'),{spawn}=require('child_process');const t=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(gate)}))return;clearInterval(t);const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(childFile)},String(c.pid));},10);`;
+  const parent = spawn(process.execPath, ['-e', script], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(parent.pid); const parentBirth = getProcessBirthId(parent.pid); assert.ok(parentBirth);
+  const lock = new MeshFileLock(lockPath, domain); let release: (() => void) | undefined;
+  let childPid = 0; let childBirth: string | undefined;
+  const nativeFs = require('fs') as typeof import('fs'); const originalRename = nativeFs.renameSync;
+  t.after(async () => {
+    (nativeFs as any).renameSync = originalRename;
+    if (childPid && childBirth) stopWindowsProcessIdentity(childPid, childBirth);
+    if (parent.exitCode === null) parent.kill();
+    if (release) await lock.releaseAndConfirm(release, 2_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  await lock.attachChildPid(parent.pid, undefined, parentBirth);
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  fs.writeFileSync(gate, 'start'); await waitFor(childFile, 300);
+  childPid = Number(fs.readFileSync(childFile, 'utf8')); childBirth = getProcessBirthId(childPid); assert.ok(childBirth);
+  let injected = false;
+  (nativeFs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    if (!injected && String(to).endsWith(`.committed.${childPid}.${childBirth}`)) {
+      injected = true; const error = new Error('injected commit rename failure') as NodeJS.ErrnoException; error.code = 'EPERM'; throw error;
+    }
+    return originalRename(from, to);
+  };
+  assert.equal(await (lock as any).scanProtectedTrees(lease, false), false);
+  assert.equal(injected, true);
+  const interrupted = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.ok(interrupted.protectedChildren.some((entry: any) => entry.pid === childPid && entry.birthId === childBirth && entry.witnessedBy));
+  assert.equal(interrupted.pendingProtectedChildren.some((entry: any) => entry.pid === childPid && entry.birthId === childBirth), false);
+  assert.ok(interrupted.guardianCommitError);
+  (nativeFs as any).renameSync = originalRename;
+  const ackName = fs.readdirSync(path.dirname(lockPath)).find(name => name.endsWith(`.accepted.${childPid}.${childBirth}`));
+  assert.ok(ackName);
+  const ackPath = path.join(path.dirname(lockPath), ackName); const ack = fs.readFileSync(ackPath, 'utf8');
+  fs.writeFileSync(ackPath, 'mismatched-ack');
+  assert.equal(await (lock as any).scanProtectedTrees(lease, false), false, 'a mismatched ACK cannot authorize replay');
+  assert.equal(fs.readdirSync(path.dirname(lockPath)).some(name => name.endsWith(`.committed.${childPid}.${childBirth}`)), false);
+  fs.unlinkSync(ackPath);
+  assert.equal(await (lock as any).scanProtectedTrees(lease, false), false, 'a missing ACK cannot authorize replay');
+  fs.writeFileSync(ackPath, ack);
+  assert.equal(await (lock as any).scanProtectedTrees(lease, false), true, 'the same guardian acknowledgement is replayed');
+  const recovered = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.equal(recovered.guardianCommitError, undefined);
+  assert.ok(fs.readdirSync(path.dirname(lockPath)).some(name => name.endsWith(`.committed.${childPid}.${childBirth}`)));
+  assert.equal(stopWindowsProcessIdentity(childPid, childBirth), true);
+  parent.kill(); await waitForExit(parent);
+  assert.equal(await lock.releaseAndConfirm(release, 20_000), true); release = undefined;
+});
+
+test('Windows repository registers a live candidate behind an unconfirmed candidate', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-fair-register-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_fair', runId: 'run_fair', operationId: 'op_fair', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const parent = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  const live = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(parent.pid && live.pid); const parentBirth = getProcessBirthId(parent.pid), liveBirth = getProcessBirthId(live.pid);
+  assert.ok(parentBirth && liveBirth);
+  let release: (() => void) | undefined;
+  t.after(async () => {
+    setWindowsDescendantSnapshotProvider(undefined);
+    if (parent.exitCode === null) parent.kill();
+    if (live.exitCode === null) live.kill();
+    try {
+      const owner = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+      for (const tree of owner.protectedTrees || []) if (tree.guardianPid && tree.guardianBirthId) stopWindowsProcessIdentity(tree.guardianPid, tree.guardianBirthId);
+    } catch {}
+    if (release) await lock.releaseAndConfirm(release, 1_000).catch(() => false);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  setWindowsDescendantSnapshotProvider(async () => []);
+  await lock.attachChildPid(parent.pid, undefined, parentBirth);
+  const lease = (lock as any).activeLease; (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  const missing = { pid: 2147483000, birthId: '134400000000000001' };
+  setWindowsDescendantSnapshotProvider(async pid => pid === parent.pid ? [missing, { pid: live.pid!, birthId: liveBirth }] : []);
+  assert.equal(await (lock as any).scanProtectedTrees(lease, false), false);
+  const owner = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.ok(owner.pendingProtectedChildren.some((item: any) => item.pid === missing.pid && item.birthId === missing.birthId));
+  const registered = owner.protectedChildren.find((item: any) => item.pid === live.pid && item.birthId === liveBirth);
+  assert.equal(registered?.witnessedBy?.guardianPid, owner.protectedTrees[0].guardianPid);
+  assert.equal(registered?.witnessedBy?.jobName, owner.protectedTrees[0].jobName);
+  const host = path.resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  assert.equal(spawnSync(host, ['--query-tree-member', owner.protectedTrees[0].jobName, String(live.pid), liveBirth], { windowsHide: true }).status, 3);
+  assert.equal(await lock.releaseAndConfirm(release, 1_000), false, 'the unconfirmed first identity blocks release');
+});
+
+for (const finalScan of [false, true]) test(`Windows repository retains an unacknowledged ${finalScan ? 'final' : 'ordinary'} scan identity after it disappears from later scans`, { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-pending-child-'));
+  const commonDir = path.join(root, 'common'); fs.mkdirSync(commonDir);
+  const domain = { kind: 'repository' as const, commonDir };
+  const deliveryTarget = { branch: 'main', ref: 'refs/heads/main', repositoryPath: commonDir };
+  const identity = { threadId: 'thread_pending_child', runId: 'run_pending_child', operationId: 'op_pending_child', generation: 1, deliveryTarget, lockDomain: domain };
+  const context = { threadId: identity.threadId, runId: identity.runId, operationId: identity.operationId, generation: 1, deliveryTarget, purpose: 'merge' as const };
+  const lockPath = meshRepositoryMergeLockPath(path.join(root, 'bridge'), commonDir);
+  const lock = new MeshFileLock(lockPath, domain);
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid); const birth = getProcessBirthId(child.pid); assert.ok(birth);
+  let helper: MeshLockHelperEvidence | undefined;
+  t.after(async () => {
+    setWindowsDescendantSnapshotProvider(undefined);
+    if (child.exitCode === null) child.kill();
+    try {
+      const record = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+      for (const tree of record.protectedTrees || []) if (tree.guardianPid && tree.guardianBirthId) stopWindowsProcessIdentity(tree.guardianPid, tree.guardianBirthId);
+    } catch {}
+    if (helper) {
+      try { fs.writeFileSync(helper.channelPath + '.cancel', 'cancel'); } catch {}
+      if (helper.pid && helper.birthId) {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline && probeProcessIdentity(helper.pid, helper.birthId) !== 'exited') await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const release = await lock.acquire(undefined, undefined, 10_000, true, false, identity, context); assert.ok(release);
+  setWindowsDescendantSnapshotProvider(async () => []);
+  await lock.attachChildPid(child.pid, undefined, birth);
+  helper = lock.getActiveHelperEvidence(); assert.ok(helper);
+  const lease = (lock as any).activeLease;
+  (lock as any).stopProtectedTreeWatcher(lease);
+  while (lease.protectedTreeScanActive) await new Promise(resolve => setTimeout(resolve, 25));
+  const candidate = { pid: 2147483000, birthId: '134400000000000001' };
+  let emitted = false;
+  setWindowsDescendantSnapshotProvider(async pid => {
+    if (pid === child.pid && !emitted) { emitted = true; return [candidate]; }
+    return [];
+  });
+  if (finalScan) assert.equal(await lock.releaseAndConfirm(release, 10_000), false);
+  else assert.equal(await (lock as any).scanProtectedTrees(lease, false), false);
+  const first = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.deepEqual(first.pendingProtectedChildren.map((entry: any) => [entry.pid, entry.birthId]), [[candidate.pid, candidate.birthId]]);
+  assert.equal(first.pendingProtectedChildren[0].sourcePid, child.pid);
+  assert.equal(first.pendingProtectedChildren[0].jobName, first.protectedTrees[0].jobName);
+  assert.equal(await lock.releaseAndConfirm(release, 10_000), false);
+  const second = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.deepEqual(second.pendingProtectedChildren, first.pendingProtectedChildren);
+  assert.equal(fs.existsSync(helper.channelPath + '.release'), false);
+  setWindowsDescendantSnapshotProvider(undefined);
+  child.kill(); await waitForExit(child);
+  const pendingReceipt = JSON.parse(fs.readFileSync(lockPath + '.owner.json', 'utf8'));
+  assert.match(verifyScopedRepositoryOwnerExitReceipt(pendingReceipt, lockPath, domain).reason || '', /unconfirmed protected process identities/i);
+  const successor = new MeshFileLock(lockPath, domain);
+  try {
+    const next = await successor.acquire(undefined, undefined, 2_000, true, false,
+      { ...identity, runId: 'next_run', operationId: 'next_operation', generation: 2 },
+      { ...context, runId: 'next_run', operationId: 'next_operation', generation: 2 });
+    assert.equal(next, undefined, 'the still-held OS lock cannot admit a successor');
+  } catch (error) { assert.match(String((error as Error)?.message || error), /unconfirmed protected process identities|quarantined/i); }
+});
+
 test('repository tree boundary survives root exit and helper crash, blocks another ref and public cleanup, and recovers only after the full tree exits', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-tree-boundary-'));
   const repo = path.join(root, 'repo'); const otherRepo = path.join(root, 'other-repo');
@@ -252,6 +1260,8 @@ test('repository tree boundary survives root exit and helper crash, blocks anoth
 
   process.kill(descendantPid, 'SIGKILL');
   await waitForProcessExit(descendantPid);
+  if (process.platform === 'win32') assert.equal(await owner.releaseAndConfirm(release, 20_000), true,
+    'the original owner seals and verifies its guardian proof even when the helper has crashed');
   const recovered = await successor.acquire(undefined, undefined, 15_000, true, false,
     { ...identity, runId: 'run_tree_recovery', operationId: 'op_tree_recovery', generation: 3 },
     { ...ownerContext, runId: 'run_tree_recovery', operationId: 'op_tree_recovery', generation: 3, purpose: 'recovery' });
@@ -262,7 +1272,7 @@ test('repository tree boundary survives root exit and helper crash, blocks anoth
   assert.equal(fs.existsSync(taskWorktree.path), false, 'public cleanup succeeds after exact tree exit proof');
 });
 
-test('repository tree receipt survives owner crash after a registered root leaves a live descendant', async (t) => {
+test('repository owner crash before seal retains quarantine for a registered live descendant', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-repository-owner-crash-tree-'));
   const repo = path.join(root, 'repo'); const otherRepo = path.join(root, 'other-repo'); const storage = path.join(root, 'bridge');
   const startRoot = path.join(root, 'start-root'); const exitRoot = path.join(root, 'exit-root');
@@ -331,6 +1341,13 @@ test('repository tree receipt survives owner crash after a registered root leave
   assert.ok(independentRelease, 'owner crash quarantine is scoped to the original repository');
   assert.equal(await independent.releaseAndConfirm(independentRelease), true); independentRelease = undefined;
   process.kill(descendantPid, 'SIGKILL'); await waitForProcessExit(descendantPid);
+  if (process.platform === 'win32') {
+    await assert.rejects(successor.acquire(undefined, undefined, 5_000, true, false,
+      { ...identity, runId: 'run_owner_crash_recovery', operationId: 'op_owner_crash_recovery', generation: 3 },
+      { ...ownerContext, runId: 'run_owner_crash_recovery', operationId: 'op_owner_crash_recovery', generation: 3, purpose: 'recovery' }), /proof|receipt|quarantined/i,
+    'an owner crash before sealing cannot synthesize a guardian proof');
+    return;
+  }
   const recovery = await successor.acquire(undefined, undefined, 5_000, true, false,
     { ...identity, runId: 'run_owner_crash_recovery', operationId: 'op_owner_crash_recovery', generation: 3 },
     { ...ownerContext, runId: 'run_owner_crash_recovery', operationId: 'op_owner_crash_recovery', generation: 3, purpose: 'recovery' });
@@ -371,21 +1388,29 @@ test('public deletion gates its real Git ref transaction behind the repository t
     runtimeActivation: { ready: true, checkedAt: new Date().toISOString(), inventoryPath: path.join(storage, 'components.json'),
       components: [{ component: 'extension-host', version: 'test' }, { component: 'standalone-mcp', version: 'test' }], blockers: [] } });
   process.env.MESH_MERGE_LOCK_PROTOCOL = 'repo-ref-v1';
-  const childScript = `const fs=require('fs');const {TaskStore}=require(${JSON.stringify(path.resolve(__dirname,'../bridge/task-store.js'))});const {TaskControlService}=require(${JSON.stringify(path.resolve(__dirname,'../bridge/task-control.js'))});const a=JSON.parse(process.argv[1]);const s=new TaskStore(a.storage);const c=new TaskControlService(s,undefined,undefined,a.storage);fs.writeFileSync(a.ready,JSON.stringify({pid:process.pid}));c.deleteTask(a.taskId,'public deletion tree gate','test',true).then(r=>{fs.writeFileSync(a.result,JSON.stringify(r));s.dispose();}).catch(e=>{fs.writeFileSync(a.result,JSON.stringify({error:String(e)}));process.exitCode=1;s.dispose()});`;
+  const childScript = `const fs=require('fs');const platform=require(${JSON.stringify(path.resolve(__dirname,'../bridge/platform.js'))});const mesh=require(${JSON.stringify(path.resolve(__dirname,'../bridge/mesh-file-lock.js'))});const {TaskStore}=require(${JSON.stringify(path.resolve(__dirname,'../bridge/task-store.js'))});const {TaskControlService}=require(${JSON.stringify(path.resolve(__dirname,'../bridge/task-control.js'))});const a=JSON.parse(process.argv[1]);let receiptTimer;const timer=setInterval(()=>{if(!fs.existsSync(a.inject))return;clearInterval(timer);const o=JSON.parse(fs.readFileSync(a.snapshot,'utf8'));const provider=(pid,birth)=>{if(pid===o.helperPid&&birth===o.helperBirthId)return 'unknown';platform.setProcessProbeProvider(undefined);try{return platform.probeProcessIdentity(pid,birth)}finally{platform.setProcessProbeProvider(provider)}};platform.setProcessProbeProvider(provider);receiptTimer=setInterval(()=>{try{const current=JSON.parse(fs.readFileSync(o.lockPath+'.owner.json','utf8'));const p=current.predecessorReceipt;if(p&&p.token===o.token){const result=mesh.verifyScopedRepositoryOwnerExitReceipt({...p,version:1,lockPath:o.lockPath},o.lockPath,o.lockDomain);if(result.confirmed){fs.writeFileSync(a.inject+'.receipt',JSON.stringify(p));clearInterval(receiptTimer)}}}catch{}},5);fs.writeFileSync(a.inject+'.ack','ok')},20);const s=new TaskStore(a.storage);const c=new TaskControlService(s,undefined,undefined,a.storage);fs.writeFileSync(a.ready,JSON.stringify({pid:process.pid}));c.deleteTask(a.taskId,'public deletion tree gate','test',true).then(r=>{clearInterval(timer);clearInterval(receiptTimer);fs.writeFileSync(a.result,JSON.stringify(r));s.dispose();}).catch(e=>{clearInterval(timer);clearInterval(receiptTimer);fs.writeFileSync(a.result,JSON.stringify({error:String(e)}));process.exitCode=1;s.dispose()});`;
   process.env.MESH_TEST_REPO_OWNER = `${repoLockPath}.owner.json`;
   process.env.MESH_TEST_OWNER_SNAPSHOT = ownerSnapshot;
   process.env.MESH_TEST_HOOK_ENTERED = hookEntered;
   process.env.MESH_TEST_HOOK_RELEASE = hookRelease;
-  const deletingHost = spawn(process.execPath, ['-e', childScript, JSON.stringify({ storage, taskId, ready: childReady, result: childResult })], {
+  const inject = path.join(root, 'inject-unknown');
+  const deletingHost = spawn(process.execPath, ['-e', childScript, JSON.stringify({ storage, taskId, ready: childReady, result: childResult, inject, snapshot: ownerSnapshot })], {
     env: { ...process.env, MESH_MERGE_LOCK_PROTOCOL: 'repo-ref-v1', MESH_TEST_REPO_OWNER: `${repoLockPath}.owner.json`,
       MESH_TEST_OWNER_SNAPSHOT: ownerSnapshot, MESH_TEST_HOOK_ENTERED: hookEntered, MESH_TEST_HOOK_RELEASE: hookRelease },
     stdio: 'ignore', windowsHide: true,
   });
+  const deletingHostBirth = deletingHost.pid ? getProcessBirthId(deletingHost.pid) : undefined;
   const successor = new MeshFileLock(meshRepositoryMergeLockPath(storage, commonDir), { kind: 'repository', commonDir });
   t.after(async () => {
     if (!fs.existsSync(hookRelease)) fs.writeFileSync(hookRelease, 'release');
-    if (deletingHost.exitCode === null && deletingHost.signalCode === null) killPidTree(deletingHost.pid!);
-    await waitForExit(deletingHost).catch(() => undefined);
+    if (deletingHost.exitCode === null && deletingHost.signalCode === null) {
+      await Promise.race([waitForExit(deletingHost), new Promise<void>(resolve => setTimeout(resolve, 5_000))]);
+      if (deletingHost.exitCode === null && deletingHost.signalCode === null && deletingHost.pid && deletingHostBirth) {
+        if (process.platform === 'win32') stopWindowsProcessIdentity(deletingHost.pid, deletingHostBirth);
+        else killPidTree(deletingHost.pid);
+        await Promise.race([waitForExit(deletingHost), new Promise<void>(resolve => setTimeout(resolve, 5_000))]);
+      }
+    }
     if (previousProtocol === undefined) delete process.env.MESH_MERGE_LOCK_PROTOCOL; else process.env.MESH_MERGE_LOCK_PROTOCOL = previousProtocol;
     if (previousHookEnv.owner === undefined) delete process.env.MESH_TEST_REPO_OWNER; else process.env.MESH_TEST_REPO_OWNER = previousHookEnv.owner;
     if (previousHookEnv.snapshot === undefined) delete process.env.MESH_TEST_OWNER_SNAPSHOT; else process.env.MESH_TEST_OWNER_SNAPSHOT = previousHookEnv.snapshot;
@@ -403,11 +1428,23 @@ test('public deletion gates its real Git ref transaction behind the repository t
   assert.ok(captured.protectedChildren.some((child: any) => child.pid !== captured.ownerPid), 'the gated Git launcher identity is durable before the write');
   const rootTree = captured.protectedTrees[0];
   assert.equal(probeProcessIdentity(rootTree.pid, rootTree.birthId), 'alive', 'the Git launch gate remains alive inside the registered tree while the hook is held');
-  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(captured.helperPid), '/F'], { encoding: 'utf8', windowsHide: true });
+  if (process.platform === 'win32') assert.equal(stopWindowsProcessIdentity(captured.helperPid, captured.helperBirthId), true);
   else process.kill(captured.helperPid, 'SIGKILL');
   const helperExitDeadline = Date.now() + 10_000;
   while (probeProcessIdentity(captured.helperPid, captured.helperBirthId) !== 'exited' && Date.now() < helperExitDeadline) await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(probeProcessIdentity(captured.helperPid, captured.helperBirthId), 'exited', 'the exact old helper is confirmed crashed');
+  if (process.platform === 'win32') {
+    const witnessDir = path.dirname(repoLockPath);
+    const witnessDeadline = Date.now() + 10_000;
+    let found = false;
+    while (!found && Date.now() < witnessDeadline) {
+      found = fs.readdirSync(witnessDir).some(name => name.startsWith('exit-witness-') && name.endsWith('.exited') && fs.readFileSync(path.join(witnessDir, name), 'utf8').startsWith(`${captured.helperPid}:${captured.helperBirthId}|`));
+      if (!found) await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(found, 'the original helper exact exit witness was published');
+    fs.writeFileSync(inject, 'unknown');
+    await waitFor(inject + '.ack', 300);
+  }
   let prematureSuccessor: (() => void) | undefined;
   try { prematureSuccessor = await successor.acquire(undefined, undefined, 1_000, true, false,
     { threadId: taskId, runId: 'cleanup-successor-run', operationId: 'cleanup-successor-op', generation: 2,
@@ -417,8 +1454,26 @@ test('public deletion gates its real Git ref transaction behind the repository t
   if (prematureSuccessor) await successor.releaseAndConfirm(prematureSuccessor).catch(() => false);
   assert.equal(prematureSuccessor, undefined, 'another ref cannot acquire the repo domain while the prepared Git hook subtree is alive');
   fs.writeFileSync(hookRelease, 'release');
-  await waitForExit(deletingHost);
-  await waitForProcessExit(rootTree.pid, 10_000);
+  const resultDeadline = Date.now() + 45_000;
+  while (!fs.existsSync(childResult) && Date.now() < resultDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(fs.existsSync(childResult), 'the public deletion host persisted its result within 45 seconds');
+  const deletionResult = JSON.parse(fs.readFileSync(childResult, 'utf8'));
+  assert.equal(deletionResult.status, 'DELETED', JSON.stringify(deletionResult));
+  assert.doesNotMatch(deletionResult.message || '', /cleanup remains pending|could not be confirmed/i, JSON.stringify(deletionResult));
+  if (process.platform === 'win32') {
+    assert.ok(fs.existsSync(inject + '.receipt'), 'the original predecessor receipt was verified while its helper probe remained unknown');
+    assert.equal(JSON.parse(fs.readFileSync(inject + '.receipt', 'utf8')).token, captured.token);
+  }
+  let hostTimer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([waitForExit(deletingHost), new Promise<never>((_, reject) => { hostTimer = setTimeout(() => reject(new Error('Public deletion host did not exit within 60 seconds.')), 60_000); })]);
+  } finally { if (hostTimer) clearTimeout(hostTimer); }
+  assert.equal(fs.existsSync(worktree.path), false, JSON.stringify(deletionResult));
+  assert.notEqual(spawnSync('git', ['-C', repo, 'show-ref', '--verify', '--quiet', `refs/mesh/candidates/${taskId}`], { windowsHide: true }).status, 0,
+    'the original public deletion transaction removed the candidate ref');
+  const rootExitDeadline = Date.now() + 10_000;
+  while (probeProcessIdentity(rootTree.pid, rootTree.birthId) !== 'exited' && Date.now() < rootExitDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(rootTree.pid, rootTree.birthId), 'exited');
   const recovered = await successor.acquire(undefined, undefined, 15_000, true, false,
     { threadId: taskId, runId: 'cleanup-recovery-run', operationId: 'cleanup-recovery-op', generation: 3,
       deliveryTarget: { branch: worktree.taskBranch || worktree.branch || '', ref: 'refs/heads/master', repositoryPath: repo }, lockDomain: { kind: 'repository', commonDir } },
@@ -679,28 +1734,29 @@ test('Windows host death before a late start gate kills the registered launcher 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-host-loss-gate-'));
   const lock = new MeshFileLock(path.join(root, 'merge.lock'));
   const contender = new MeshFileLock(path.join(root, 'merge.lock'));
-  const hostStartsBefore = windowsMergeHostStartupCount();
   const identity = { threadId: 'host-loss-gate', runId: 'host-loss-gate-run', operationId: 'host-loss-gate-op', generation: 1,
     deliveryTarget: { branch: 'mesh-host-loss-test', ref: 'refs/heads/mesh-host-loss-test', repositoryPath: root, checkoutPath: root, baseCommit: 'a'.repeat(40) } };
   const release = await lock.acquire(undefined, undefined, 5_000, true, true, identity);
   assert.ok(release);
   const lease = lock.getNativeJobLease();
   assert.ok(lease);
+  const hostStartsWithLease = windowsMergeHostStartupCount();
   const workerMarker = path.join(root, 'worker-ran');
   const launcher = await spawnWindowsMergeJob(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(workerMarker)}, 'ran')`],
     { stdio: 'ignore' }, path.join(root, 'launchers'), getProcessBirthId(process.pid!) || '', lease);
   t.after(async () => {
     try { launcher.kill(); } catch { /* already stopped by the kernel Job */ }
-    try { spawnSync('taskkill', ['/PID', String(lease.hostPid), '/F'], { windowsHide: true, stdio: 'ignore' }); } catch { /* host may already be gone */ }
+    try { stopWindowsProcessIdentity(lease.hostPid, lease.hostBirthId); } catch { /* host may already be gone */ }
     lock.dispose(); contender.dispose();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const binding = await bindWindowsMergeJob(launcher, lease);
   assert.equal(binding.pid, launcher.pid, 'launcher registration is complete while the business start gate remains closed');
   assert.equal(fs.existsSync(path.join(root, 'launchers', `bridge-job-${(require('../bridge/windows-job') as any).windowsJobOf(launcher).id}.child-bound`)), false);
-  const killed = spawnSync('taskkill', ['/PID', String(lease.hostPid), '/F'], { windowsHide: true, encoding: 'utf8' });
-  assert.equal(killed.status, 0, `native host termination succeeded: ${killed.stderr || killed.stdout}`);
-  await waitForProcessExit(lease.hostPid);
+  assert.equal(stopWindowsProcessIdentity(lease.hostPid, lease.hostBirthId), true, 'the exact original native host is terminated');
+  const hostExitDeadline = Date.now() + 10_000;
+  while (probeProcessIdentity(lease.hostPid, lease.hostBirthId) !== 'exited' && Date.now() < hostExitDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(probeProcessIdentity(lease.hostPid, lease.hostBirthId), 'exited');
   // This is the delayed controller message from the reported race. It may
   // publish a marker, but the dead host's Job must already have killed the
   // launcher, so no child creation or Resume can occur.
@@ -714,15 +1770,17 @@ test('Windows host death before a late start gate kills the registered launcher 
   await assert.rejects(spawnWindowsMergeJob(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(workerMarker)}, 'ran')`],
     { stdio: 'ignore' }, path.join(root, 'launchers'), getProcessBirthId(process.pid!) || '', lease), /host|channel|replacement/i,
     'a dead lease cannot reserve another launcher through a replacement host');
+  // Check the stale lease in isolation. A fresh contender can start a host
+  // to check the durable predecessor receipt, even when it cannot acquire.
+  lock.dispose();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(windowsMergeHostStartupCount(), hostStartsWithLease,
+    'a stale reserve or disposal cannot launch a replacement host for the dead lease');
   await assert.rejects(contender.acquire(undefined, undefined, 2_000, true, true, identity), (error: any) => {
     assert.ok(error instanceof MeshLockAcquisitionError);
     assert.ok(['not_acquired', 'unconfirmed'].includes(error.certainty), 'host loss must never be reported as an acquired/released lease');
     return true;
   }, 'host loss leaves the prior lease unresolved and blocks a successor lock/cleanup attempt');
-  lock.dispose();
-  await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(windowsMergeHostStartupCount(), hostStartsBefore + 1,
-    'disposing a lease from the dead host does not launch a replacement to replay its stale release');
 });
 
 test('Windows confirmed stop closes empty-Job admission against a delayed same-lease reserve', { skip: process.platform !== 'win32' }, async (t) => {

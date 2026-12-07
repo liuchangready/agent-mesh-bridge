@@ -84,6 +84,10 @@ internal static class WindowsJob
     private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(int informationClass, IntPtr buffer, int length, out int returnLength);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -252,26 +256,37 @@ internal static class WindowsJob
     private static void PublishMarker(string prefix, string suffix, string value)
     {
         string target = prefix + suffix;
-        string temporary = target + ".tmp";
-        using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
-        {
-            writer.Write(value);
-            writer.Flush();
-            stream.Flush(true);
-        }
-        File.Move(temporary, target);
+        string temporary = target + ".tmp." + Guid.NewGuid().ToString("N");
+        try {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                writer.Write(value);
+                writer.Flush();
+                stream.Flush(true);
+            }
+            File.Move(temporary, target);
+        } catch { try { File.Delete(temporary); } catch {} throw; }
     }
 
     private static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--merge-host") return MergeHost();
-        if (args.Length == 5 && args[0] == "--protect-tree") return ProtectTree(args[1], args[2], args[3], args[4]);
+        if (args.Length == 5 && args[0] == "--protect-tree") return ProtectTree(args[1], args[2], args[3], args[4], null);
+        if (args.Length == 6 && args[0] == "--protect-tree-v2") return ProtectTree(args[1], args[2], args[3], args[4], args[5]);
+        if (args.Length == 5 && args[0] == "--protect-tree-witness") return ProtectTreeWitness(args[1], args[2], args[3], args[4]);
         if (args.Length == 2 && args[0] == "--query-tree") return QueryTree(args[1]);
+        if (args.Length == 4 && args[0] == "--query-tree-member") return QueryTreeMember(args[1], args[2], args[3]);
         if (args.Length == 2 && args[0] == "--process-birth") return ProcessBirth(args[1]);
+        if (args.Length == 3 && args[0] == "--stop-process") return StopProcess(args[1], args[2]);
+        if (args.Length == 4 && args[0] == "--witness-process") return WitnessProcess(args[1], args[2], args[3]);
+        if (args.Length == 5 && args[0] == "--witness-process-bound") return WitnessProcess(args[1], args[2], args[3], args[4]);
+        if (args.Length == 1 && args[0] == "--process-snapshot") return ProcessSnapshot();
+        if (args.Length == 4 && args[0] == "--repository-snapshot") return ProcessSnapshot(args[1], args[2], args[3] == "1");
         if (args.Length < 5) return 125;
         string prefix = args[0];
         IntPtr owner = IntPtr.Zero;
+        IntPtr mergeHost = IntPtr.Zero;
         IntPtr job = IntPtr.Zero;
         Child child = new Child();
         Dictionary<string, object> scope = null;
@@ -279,8 +294,21 @@ internal static class WindowsJob
         {
             string mode = args[3];
             bool sharedJob = mode.StartsWith("shared-job:", StringComparison.Ordinal);
-            bool scopedMode = mode == "scope:direct" || mode == "scope:cmd";
+            bool planScope = mode == "scope:pm:direct" || mode == "scope:pm:cmd";
+            bool scopedMode = mode == "scope:direct" || mode == "scope:cmd" || planScope;
             int commandIndex = 4;
+            if (sharedJob && args.Length > 4 && args[4].StartsWith("host:", StringComparison.Ordinal)) {
+                string[] hostIdentity = args[4].Split(':'); uint hostPid;
+                if (hostIdentity.Length != 3 || !UInt32.TryParse(hostIdentity[1], out hostPid) || hostPid == 0 || String.IsNullOrWhiteSpace(hostIdentity[2]))
+                    throw new InvalidOperationException("Invalid merge host identity.");
+                mergeHost = OpenProcess(OwnerAccess, false, hostPid);
+                Check(mergeHost != IntPtr.Zero, "Open exact merge host");
+                long hostCreated, hostExited, hostKernel, hostUser;
+                Check(GetProcessTimes(mergeHost, out hostCreated, out hostExited, out hostKernel, out hostUser), "Read merge host identity");
+                if (hostCreated.ToString(CultureInfo.InvariantCulture) != hostIdentity[2] || Exited(mergeHost, 0))
+                    throw new InvalidOperationException("Merge host identity is changed or exited.");
+                commandIndex = 5;
+            }
             if (scopedMode)
             {
                 try {
@@ -322,13 +350,14 @@ internal static class WindowsJob
                     proof["pid"] = (int)GetCurrentProcessId(); proof["birthId"] = launcherCreated.ToString(CultureInfo.InvariantCulture);
                     sharedBound = new JavaScriptSerializer().Serialize(proof);
                 }
-                PublishMarker(prefix, ".bound", sharedBound);
                 // The launcher is now a member of the host-owned Job. Do not
                 // retain another Job handle across the admission gate: if the
                 // host dies before or during worker creation, KILL_ON_JOB_CLOSE
                 // must kill this launcher before it can honor a late .start.
                 CloseHandle(job);
                 job = IntPtr.Zero;
+                if (mergeHost != IntPtr.Zero && Exited(mergeHost, 0)) throw new InvalidOperationException("Merge host exited before launcher binding.");
+                PublishMarker(prefix, ".bound", sharedBound);
             }
             else
             {
@@ -350,7 +379,7 @@ internal static class WindowsJob
             string gatePath = prefix + (scope == null ? ".start" : ".gate");
             while (!File.Exists(gatePath))
             {
-                if (File.Exists(prefix + ".stop") || Exited(owner, 20) || admission.ElapsedMilliseconds >= 120000)
+                if (File.Exists(prefix + ".stop") || Exited(owner, 20) || (mergeHost != IntPtr.Zero && Exited(mergeHost, 0)) || admission.ElapsedMilliseconds >= 120000)
                 {
                     string gateAtEnd = null;
                     try { if (File.Exists(gatePath)) gateAtEnd = File.ReadAllText(gatePath); } catch (Exception) { }
@@ -360,7 +389,7 @@ internal static class WindowsJob
                     return 125;
                 }
             }
-            if ((scope != null && File.ReadAllText(gatePath) != "allow") || File.Exists(prefix + ".stop") || Exited(owner, 0))
+            if ((scope != null && File.ReadAllText(gatePath) != "allow") || File.Exists(prefix + ".stop") || Exited(owner, 0) || (mergeHost != IntPtr.Zero && Exited(mergeHost, 0)))
             {
                 string gateAtEnd = scope == null ? null : File.ReadAllText(gatePath);
                 string phase = gateAtEnd == "stop" ? "stopped_before_allow" :
@@ -370,11 +399,13 @@ internal static class WindowsJob
             child = Launch(job, args, sharedJob, commandIndex);
             if (sharedJob)
             {
+                if (mergeHost != IntPtr.Zero && Exited(mergeHost, 0)) { TerminateProcess(child.Process, 125); throw new InvalidOperationException("Merge host exited during worker creation."); }
                 bool childInJob;
                 long childCreated, childExited, childKernel, childUser;
                 Check(IsProcessInJob(child.Process, job, out childInJob) && childInJob, "Verify merge worker Job membership");
                 Check(GetProcessTimes(child.Process, out childCreated, out childExited, out childKernel, out childUser), "Read merge worker identity");
                 PublishMarker(prefix, ".child-bound", child.Pid.ToString(CultureInfo.InvariantCulture) + ":" + childCreated.ToString(CultureInfo.InvariantCulture) + ":" + args[3].Substring("shared-job:".Length));
+                if (mergeHost != IntPtr.Zero && Exited(mergeHost, 0)) { TerminateProcess(child.Process, 125); throw new InvalidOperationException("Merge host exited before worker resume."); }
                 Check(ResumeThread(child.Thread) != UInt32.MaxValue, "Open merge worker start gate after Job identity receipt");
                 // The merge host is the sole Job handle guardian. Keeping this
                 // launcher handle open would defeat KILL_ON_JOB_CLOSE when the
@@ -391,13 +422,19 @@ internal static class WindowsJob
             }
 
             // A normal CLI exit can leave background tasks behind too.
-            if (!sharedJob && (cancelled || ActiveProcesses(job) != 0))
+            if (!sharedJob && (cancelled || (!planScope && ActiveProcesses(job) != 0)))
                 Check(TerminateJobObject(job, 125), "Stop Job Object processes");
             if (!Exited(child.Process, 10000)) throw new InvalidOperationException("Job root exit timed out");
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            bool planStopRequested = cancelled;
             while (!sharedJob && ActiveProcesses(job) != 0)
             {
-                if (watch.ElapsedMilliseconds >= 10000) throw new InvalidOperationException("Job descendants did not exit");
+                if (planScope && (File.Exists(prefix + ".stop") || Exited(owner, 0)))
+                {
+                    Check(TerminateJobObject(job, 125), "Stop orphaned plan Job Object processes");
+                    if (!planStopRequested) { planStopRequested = true; watch.Restart(); }
+                }
+                if ((!planScope || planStopRequested) && watch.ElapsedMilliseconds >= 10000) throw new InvalidOperationException("Job descendants did not exit");
                 Thread.Sleep(20);
             }
             uint exitCode;
@@ -420,17 +457,20 @@ internal static class WindowsJob
         {
             if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
             if (job != IntPtr.Zero) CloseHandle(job);
+            if (mergeHost != IntPtr.Zero) CloseHandle(mergeHost);
             if (owner != IntPtr.Zero) CloseHandle(owner);
         }
     }
 
     // Repository scoped locks enroll an already-created root before it is
-    // allowed to spawn. Job membership is inherited by descendants, so the
-    // named Job is the durable tree boundary even if this guardian or Bridge
-    // owner crashes. A later process can reopen it and query ActiveProcesses.
-    private static int ProtectTree(string jobName, string pidText, string birthId, string prefix)
+    // allowed to spawn. The named Job covers processes associated with it and
+    // can be reopened for an active-process query. It does not establish
+    // coverage of processes created outside the Job through an external agent.
+    private static int ProtectTree(string jobName, string pidText, string birthId, string prefix, string bindingText)
     {
-        IntPtr job = IntPtr.Zero, processHandle = IntPtr.Zero;
+        IntPtr job = IntPtr.Zero, processHandle = IntPtr.Zero, ownerHandle = IntPtr.Zero;
+        var registered = new Dictionary<string, IntPtr>();
+        var acknowledgedRegistrations = new HashSet<string>();
         try
         {
             uint pid = UInt32.Parse(pidText, CultureInfo.InvariantCulture);
@@ -439,13 +479,141 @@ internal static class WindowsJob
             processHandle = OpenProcess(OwnerAccess | ProcessAssignQuota | ProcessTerminate, false, pid);
             Check(processHandle != IntPtr.Zero, "Open repository protected process");
             long created, exited, kernel, user;
+            if (bindingText != null)
+            {
+                var binding = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(Convert.FromBase64String(bindingText)));
+                uint ownerPid;
+                if (binding == null || Value(binding, "rootPid") != pidText || Value(binding, "rootBirthId") != birthId || Value(binding, "jobName") != jobName ||
+                    Value(binding, "prefix") != prefix || !UInt32.TryParse(Value(binding, "ownerPid"), out ownerPid) || ownerPid == 0 || String.IsNullOrWhiteSpace(Value(binding, "ownerBirthId")))
+                    throw new InvalidOperationException("Repository guardian startup binding is incomplete.");
+                ownerHandle = OpenProcess(OwnerAccess, false, ownerPid);
+                Check(ownerHandle != IntPtr.Zero, "Open repository owner");
+                Check(GetProcessTimes(ownerHandle, out created, out exited, out kernel, out user), "Read repository owner identity");
+                if (created.ToString(CultureInfo.InvariantCulture) != Value(binding, "ownerBirthId")) throw new InvalidOperationException("Repository owner identity changed.");
+            }
             Check(GetProcessTimes(processHandle, out created, out exited, out kernel, out user), "Read protected process identity");
             if (created.ToString(CultureInfo.InvariantCulture) != birthId)
                 throw new InvalidOperationException("Protected process birth identity changed before Job enrollment.");
             Check(AssignProcessToJobObject(job, processHandle), "Enroll repository process tree in Job");
             PublishMarker(prefix, ".bound", pid.ToString(CultureInfo.InvariantCulture) + ":" + birthId + ":" + jobName);
-            while (ActiveProcesses(job) != 0) Thread.Sleep(20);
-            return 0;
+            long guardianCreated, guardianExited, guardianKernel, guardianUser;
+            Check(GetProcessTimes(GetCurrentProcess(), out guardianCreated, out guardianExited, out guardianKernel, out guardianUser), "Read repository guardian identity");
+            string sealText = null;
+            string drainedText = null;
+            System.Diagnostics.Stopwatch sealReadWait = null;
+            var sealedNames = new HashSet<string>();
+            while (true)
+            {
+                string directory = Path.GetDirectoryName(Path.GetFullPath(prefix));
+                string pattern = Path.GetFileName(prefix) + ".register.*";
+                bool unresolvedRegistration = false;
+                foreach (string request in Directory.GetFiles(directory, pattern))
+                {
+                    string name = request.Substring((prefix + ".register.").Length);
+                    if (registered.ContainsKey(name)) {
+                        string[] acknowledged = name.Split('.');
+                        if (!acknowledgedRegistrations.Contains(name)) {
+                            try {
+                                PublishMarker(prefix, ".accepted." + name, acknowledged[0] + ":" + acknowledged[1] + ":" +
+                                    GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + ":" + guardianCreated.ToString(CultureInfo.InvariantCulture) + ":" + jobName);
+                                acknowledgedRegistrations.Add(name);
+                            } catch (IOException) { unresolvedRegistration = true; }
+                        }
+                        continue;
+                    }
+                    if (sealText != null) throw new InvalidOperationException("Repository guardian received registration after seal.");
+                    if (drainedText != null) { File.Delete(prefix + ".drained"); drainedText = null; }
+                    string[] parts = name.Split('.'); uint childPid; long expected;
+                    if (parts.Length != 2 || !UInt32.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out childPid) || childPid == 0 ||
+                        !Int64.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out expected) || expected <= 0)
+                        throw new InvalidOperationException("Invalid repository guardian registration identity.");
+                    IntPtr child = OpenProcess(OwnerAccess, false, childPid);
+                    string failure = null;
+                    if (child == IntPtr.Zero) failure = "unavailable:" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                    else if (!GetProcessTimes(child, out created, out exited, out kernel, out user)) failure = "identity-unavailable:" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                    else if (created != expected) failure = "identity-mismatch";
+                    if (failure != null) {
+                        if (child != IntPtr.Zero) CloseHandle(child);
+                        unresolvedRegistration = true;
+                        string failedPath = prefix + ".unconfirmed." + name;
+                        if (!File.Exists(failedPath)) PublishMarker(prefix, ".unconfirmed." + name,
+                            (bindingText ?? "legacy") + "|" + name + "|" + jobName + "|" +
+                            GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + "|" +
+                            guardianCreated.ToString(CultureInfo.InvariantCulture) + "|" + failure);
+                        continue;
+                    }
+                    // A matching, already-signalled handle still witnesses this exact
+                    // process; retaining it preserves the exit observation.
+                    registered.Add(name, child);
+                    try {
+                        PublishMarker(prefix, ".accepted." + name, parts[0] + ":" + parts[1] + ":" +
+                            GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + ":" + guardianCreated.ToString(CultureInfo.InvariantCulture) + ":" + jobName);
+                        acknowledgedRegistrations.Add(name);
+                    } catch (IOException) { unresolvedRegistration = true; }
+                }
+                bool registrationsCommitted = true;
+                if (unresolvedRegistration) registrationsCommitted = false;
+                foreach (string name in registered.Keys) if (!File.Exists(prefix + ".committed." + name)) { registrationsCommitted = false; break; }
+                if (bindingText != null) {
+                    string guardianIdentity = GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + "|" + guardianCreated.ToString(CultureInfo.InvariantCulture);
+                    string rootName = pidText + "." + birthId;
+                    if (Exited(processHandle, 0) && !File.Exists(prefix + ".observed-exit." + rootName))
+                        PublishMarker(prefix, ".observed-exit." + rootName, bindingText + "|" + rootName + "|" + guardianIdentity + "|" + jobName);
+                    foreach (var pair in registered) if (Exited(pair.Value, 0) && !File.Exists(prefix + ".observed-exit." + pair.Key))
+                        PublishMarker(prefix, ".observed-exit." + pair.Key, bindingText + "|" + pair.Key + "|" + guardianIdentity + "|" + jobName);
+                }
+                bool ownerExitedWithoutSeal = bindingText != null && sealText == null && Exited(ownerHandle, 0);
+                if (bindingText != null && sealText == null && File.Exists(prefix + ".seal"))
+                {
+                    string candidate;
+                    try { candidate = File.ReadAllText(prefix + ".seal", Encoding.UTF8); }
+                    catch (IOException error)
+                    {
+                        // A published seal can briefly be unavailable while Windows scans the new file.
+                        // Keep the exact process handles until it can be read and validated.
+                        int code = error.HResult & 0xffff;
+                        if (code != 32 && code != 33) throw;
+                        if (sealReadWait == null) sealReadWait = System.Diagnostics.Stopwatch.StartNew();
+                        if (sealReadWait.ElapsedMilliseconds >= 10000) throw;
+                        Thread.Sleep(20);
+                        continue;
+                    }
+                    var seal = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(candidate);
+                    var names = seal != null && seal.ContainsKey("children") ? seal["children"] as IList : null;
+                    if (seal == null || Value(seal, "binding") != bindingText || Value(seal, "guardianPid") != GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) ||
+                        Value(seal, "guardianBirthId") != guardianCreated.ToString(CultureInfo.InvariantCulture) || Value(seal, "finalScan") != "complete" ||
+                        names == null || !registrationsCommitted || drainedText == null)
+                        throw new InvalidOperationException("Repository guardian seal identity or registration state is invalid.");
+                    foreach (object value in names) if (!(value is string) || !sealedNames.Add((string)value)) throw new InvalidOperationException("Repository guardian seal contains an invalid or duplicate identity.");
+                    if (sealedNames.Count != registered.Count) throw new InvalidOperationException("Repository guardian seal registration count differs.");
+                    foreach (string name in registered.Keys) if (!sealedNames.Contains(name)) throw new InvalidOperationException("Repository guardian seal omits a registered identity.");
+                    sealText = candidate;
+                    PublishMarker(prefix, ".sealed", sealText);
+                }
+                if ((registrationsCommitted || ownerExitedWithoutSeal) && ActiveProcesses(job) == 0)
+                {
+                    bool allExited = Exited(processHandle, 0);
+                    foreach (IntPtr child in registered.Values) if (!Exited(child, 0)) { allExited = false; break; }
+                    if (allExited && bindingText == null) return 0;
+                    if (allExited && bindingText != null && sealText == null && !ownerExitedWithoutSeal && drainedText == null)
+                    {
+                        var names = new List<string>(registered.Keys); names.Sort(StringComparer.Ordinal);
+                        drainedText = bindingText + "|" + GetCurrentProcessId().ToString(CultureInfo.InvariantCulture) + "|" +
+                            guardianCreated.ToString(CultureInfo.InvariantCulture) + "|" + String.Join(",", names.ToArray());
+                        PublishMarker(prefix, ".drained", drainedText);
+                    }
+                    if (allExited && bindingText != null && sealText != null)
+                    {
+                        if (drainedText == null) throw new InvalidOperationException("Repository seal was not preceded by a drained handle set.");
+                        var receipt = new Dictionary<string, object> { { "version", 1 }, { "binding", bindingText }, { "seal", sealText },
+                            { "drained", drainedText }, { "result", "exited" }, { "activeProcesses", 0 }, { "completedAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) } };
+                        PublishMarker(prefix, ".proof", new JavaScriptSerializer().Serialize(receipt));
+                        return 0;
+                    }
+                    if (allExited && ownerExitedWithoutSeal && sealText == null) return 0;
+                }
+                Thread.Sleep(20);
+            }
         }
         catch (Exception error)
         {
@@ -454,9 +622,208 @@ internal static class WindowsJob
         }
         finally
         {
+            foreach (IntPtr child in registered.Values) CloseHandle(child);
+            if (ownerHandle != IntPtr.Zero) CloseHandle(ownerHandle);
             if (processHandle != IntPtr.Zero) CloseHandle(processHandle);
             if (job != IntPtr.Zero) CloseHandle(job);
         }
+    }
+
+    // Experimental registration primitive. This does not publish an owner
+    // receipt and is not used to admit repository transactions.
+    private static int ProtectTreeWitness(string jobName, string pidText, string birthId, string prefix)
+    {
+        IntPtr job = IntPtr.Zero;
+        var handles = new Dictionary<string, IntPtr>();
+        try
+        {
+            uint pid;
+            if (!UInt32.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid == 0 || String.IsNullOrWhiteSpace(birthId)) return 125;
+            job = CreateNamedJobObjectW(IntPtr.Zero, jobName);
+            Check(job != IntPtr.Zero, "Create witness Job");
+            IntPtr root = OpenProcess(OwnerAccess | ProcessAssignQuota | ProcessTerminate, false, pid);
+            Check(root != IntPtr.Zero, "Open witness root");
+            handles.Add(pidText + "." + birthId, root);
+            long created, exited, kernel, user;
+            Check(GetProcessTimes(root, out created, out exited, out kernel, out user), "Read witness root identity");
+            if (created.ToString(CultureInfo.InvariantCulture) != birthId || Exited(root, 0)) return 125;
+            Check(AssignProcessToJobObject(job, root), "Enroll witness root");
+            PublishMarker(prefix, ".bound", pidText + ":" + birthId + ":" + jobName);
+            bool closed = false;
+            while (true)
+            {
+                if (!closed)
+                {
+                    string directory = Path.GetDirectoryName(Path.GetFullPath(prefix));
+                    string pattern = Path.GetFileName(prefix) + ".register.*";
+                    foreach (string request in Directory.GetFiles(directory, pattern))
+                    {
+                        string name = request.Substring((prefix + ".register.").Length);
+                        if (handles.ContainsKey(name)) continue;
+                        string[] parts = name.Split('.'); uint childPid; long expected;
+                        if (parts.Length != 2 || !UInt32.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out childPid) || childPid == 0 ||
+                            !Int64.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out expected) || expected <= 0) return 125;
+                        IntPtr child = OpenProcess(OwnerAccess, false, childPid);
+                        if (child == IntPtr.Zero) return 125;
+                        handles.Add(name, child);
+                        Check(GetProcessTimes(child, out created, out exited, out kernel, out user), "Read registered witness identity");
+                        if (created != expected || Exited(child, 0)) return 125;
+                        PublishMarker(prefix, ".accepted." + name, parts[0] + ":" + parts[1]);
+                    }
+                    if (File.Exists(prefix + ".close-registration")) {
+                        closed = true;
+                        PublishMarker(prefix, ".registration-closed", "1");
+                    }
+                }
+                if (closed && ActiveProcesses(job) == 0)
+                {
+                    bool allExited = true;
+                    foreach (IntPtr handle in handles.Values) if (!Exited(handle, 0)) { allExited = false; break; }
+                    if (allExited) { PublishMarker(prefix, ".all-handles-exited", "1"); return 0; }
+                }
+                Thread.Sleep(20);
+            }
+        }
+        catch (Exception error) { Console.Error.WriteLine("Bridge tree witness: " + error.Message); return 125; }
+        finally {
+            foreach (IntPtr handle in handles.Values) CloseHandle(handle);
+            if (job != IntPtr.Zero) CloseHandle(job);
+        }
+    }
+
+    private static int QueryTreeMember(string jobName, string pidText, string birthId)
+    {
+        IntPtr job = IntPtr.Zero, process = IntPtr.Zero;
+        try {
+            uint pid;
+            if (!UInt32.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid == 0) return 125;
+            job = OpenJobObjectW(JobAllAccess, false, jobName);
+            if (job == IntPtr.Zero) return 125;
+            process = OpenProcess(OwnerAccess, false, pid);
+            if (process == IntPtr.Zero) return 125;
+            long created, exited, kernel, user; bool member;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user) ||
+                created.ToString(CultureInfo.InvariantCulture) != birthId || !IsProcessInJob(process, job, out member)) return 125;
+            return member ? 0 : 3;
+        } catch { return 125; }
+        finally { if (process != IntPtr.Zero) CloseHandle(process); if (job != IntPtr.Zero) CloseHandle(job); }
+    }
+
+    // An opt-in primitive for a future repository supervisor. The process
+    // handle stays open from the identity check through the observed exit.
+    // These markers alone are not a repository-tree release receipt.
+    private static int WitnessProcess(string pidText, string birthId, string prefix, string binding = null)
+    {
+        uint pid;
+        if (!UInt32.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid == 0 ||
+            String.IsNullOrWhiteSpace(birthId) || String.IsNullOrWhiteSpace(prefix)) return 125;
+        IntPtr process = OpenProcess(OwnerAccess, false, pid);
+        if (process == IntPtr.Zero) return 125;
+        try
+        {
+            long created, exited, kernel, user;
+            Check(GetProcessTimes(process, out created, out exited, out kernel, out user), "Read witness process identity");
+            if (created.ToString(CultureInfo.InvariantCulture) != birthId || Exited(process, 0)) return 125;
+            string identity = pidText + ":" + birthId + (binding == null ? "" : "|" + binding);
+            PublishMarker(prefix, ".bound", identity);
+            if (!Exited(process, UInt32.MaxValue)) return 125;
+            PublishMarker(prefix, ".exited", identity);
+            return 0;
+        }
+        catch (Exception error) { Console.Error.WriteLine("Bridge process witness: " + error.Message); return 125; }
+        finally { CloseHandle(process); }
+    }
+
+    // Identity validation, termination and waiting all use the same kernel
+    // handle. A recycled numeric PID can never redirect the termination.
+    private static int StopProcess(string pidText, string birthId)
+    {
+        uint pid;
+        if (!UInt32.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid == 0 || String.IsNullOrWhiteSpace(birthId)) return 125;
+        IntPtr process = OpenProcess(OwnerAccess | ProcessTerminate, false, pid);
+        if (process == IntPtr.Zero) return Marshal.GetLastWin32Error() == 87 ? 2 : 125;
+        try
+        {
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) return 125;
+            if (created.ToString(CultureInfo.InvariantCulture) != birthId) return 2;
+            if (Exited(process, 0)) return 0;
+            if (!TerminateProcess(process, 1) && !Exited(process, 0)) return 125;
+            return Exited(process, 5000) ? 0 : 125;
+        }
+        catch { return 125; }
+        finally { CloseHandle(process); }
+    }
+
+    // SystemProcessInformation returns parent PID and the full native creation
+    // FILETIME in the same kernel snapshot, avoiding CIM's truncated dates.
+    private static int ProcessSnapshot(string rootPidText = null, string rootBirthText = null, bool allowExitedRoot = false)
+    {
+        IntPtr buffer = IntPtr.Zero;
+        var witnesses = new List<IntPtr>();
+        try
+        {
+            int size = 1024 * 1024, used = 0, status;
+            while (true)
+            {
+                buffer = Marshal.AllocHGlobal(size);
+                status = NtQuerySystemInformation(5, buffer, size, out used);
+                if (status == 0) break;
+                Marshal.FreeHGlobal(buffer); buffer = IntPtr.Zero;
+                if (status != unchecked((int)0xC0000004) || size >= 268435456) return 125;
+                size = Math.Max(size * 2, used + 65536);
+            }
+            var rows = new List<Dictionary<string, object>>();
+            int offset = 0;
+            int pidOffset = IntPtr.Size == 8 ? 80 : 68;
+            int parentOffset = pidOffset + IntPtr.Size;
+            while (true)
+            {
+                if (offset < 0 || offset + parentOffset + IntPtr.Size > size) return 125;
+                IntPtr entry = IntPtr.Add(buffer, offset);
+                int next = Marshal.ReadInt32(entry, 0);
+                long created = Marshal.ReadInt64(entry, 32);
+                long pid = IntPtr.Size == 8 ? Marshal.ReadInt64(entry, pidOffset) : (uint)Marshal.ReadInt32(entry, pidOffset);
+                long parent = IntPtr.Size == 8 ? Marshal.ReadInt64(entry, parentOffset) : (uint)Marshal.ReadInt32(entry, parentOffset);
+                rows.Add(new Dictionary<string, object> { { "ProcessId", pid }, { "ParentProcessId", parent },
+                    { "Created", created.ToString(CultureInfo.InvariantCulture) } });
+                if (next == 0) break;
+                if (next < parentOffset + IntPtr.Size || offset > size - next) return 125;
+                offset += next;
+            }
+            if (rootPidText != null)
+            {
+                long rootPid, rootBirth;
+                if (!Int64.TryParse(rootPidText, out rootPid) || rootPid <= 0 || !Int64.TryParse(rootBirthText, out rootBirth) || rootBirth <= 0) return 125;
+                var rootRow = rows.Find(row => (long)row["ProcessId"] == rootPid);
+                if (rootRow == null && !allowExitedRoot) return 125;
+                if (rootRow != null && (string)rootRow["Created"] != rootBirthText) return 125;
+                var queue = new Queue<KeyValuePair<long, long>>();
+                var seen = new HashSet<long>(); seen.Add(rootPid); queue.Enqueue(new KeyValuePair<long, long>(rootPid, rootBirth));
+                while (queue.Count > 0)
+                {
+                    var parent = queue.Dequeue();
+                    foreach (var row in rows)
+                    {
+                        long childPid = (long)row["ProcessId"], parentPid = (long)row["ParentProcessId"], childBirth;
+                        if (parentPid != parent.Key || childPid <= 0 || seen.Contains(childPid)) continue;
+                        if (!Int64.TryParse((string)row["Created"], out childBirth) || childBirth <= 0) return 125;
+                        if (childBirth < parent.Value) continue;
+                        IntPtr witness = OpenProcess(OwnerAccess, false, (uint)childPid);
+                        if (witness == IntPtr.Zero) return 125;
+                        witnesses.Add(witness);
+                        long created, exited, kernel, user;
+                        if (!GetProcessTimes(witness, out created, out exited, out kernel, out user) || created != childBirth) return 125;
+                        seen.Add(childPid); queue.Enqueue(new KeyValuePair<long, long>(childPid, childBirth));
+                    }
+                }
+            }
+            Console.WriteLine(new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue }.Serialize(rows));
+            if (rootPidText != null) Console.ReadLine();
+            return 0;
+        }
+        catch (Exception error) { Console.Error.WriteLine(error.Message); return 125; }
+        finally { foreach (IntPtr witness in witnesses) CloseHandle(witness); if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
     }
 
     private static int ProcessBirth(string pidText)

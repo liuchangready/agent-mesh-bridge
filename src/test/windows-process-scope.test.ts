@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { getProcessBirthId, probeProcessIdentity } from '../bridge/platform';
-import { assessRunLaunchEvidence, hasAuthoritativeProcessScopeExit, registerRunChildV2 } from '../bridge/process-binding';
+import { getProcessBirthId, killPidTree, probeProcessIdentity, releaseWindowsRepositorySnapshot, sampleWindowsDescendantIdentities, sampleWindowsRepositoryDescendantIdentities, stopWindowsProcessIdentity } from '../bridge/platform';
+import { assessRunLaunchEvidence, hasAuthoritativeProcessScopeExit, registerRunChildV2, stopVerifiedChildTree } from '../bridge/process-binding';
 import { reserveWindowsProcessScope, spawnWindowsJob, startWindowsJob, inspectWindowsProcessScope,
   stopWindowsJob, requestWindowsJobStop, recordWindowsScopeNotStarted, type WindowsJobBinding } from '../bridge/windows-job';
 import { setupFixture, createThread } from './unified-execution-fixture';
@@ -15,6 +15,325 @@ import { TaskControlService } from '../bridge/task-control';
 import { windowsJobProcessScope } from '../bridge/process-scope';
 
 const enabled = process.platform === 'win32';
+
+test('repository snapshot holds a short-lived descendant identity until guardian registration', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-repo-snapshot-handle-'));
+  const prefix = join(directory, 'guardian'); const gate = join(directory, 'spawn'); const childFile = join(directory, 'child.pid');
+  const job = `Local\\MeshSnapshotHandle-${process.pid}-${Date.now()}`;
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const script = `const fs=require('fs'),{spawn}=require('child_process');const t=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(gate)}))return;clearInterval(t);const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(childFile)},String(c.pid));},10);`;
+  const root = spawn(process.execPath, ['-e', script], { stdio: 'ignore', windowsHide: true });
+  assert.ok(root.pid); const rootBirth = getProcessBirthId(root.pid), ownerBirth = getProcessBirthId(process.pid); assert.ok(rootBirth && ownerBirth);
+  const binding = Buffer.from(JSON.stringify({ rootPid: String(root.pid), rootBirthId: rootBirth, jobName: job, prefix,
+    ownerPid: String(process.pid), ownerBirthId: ownerBirth })).toString('base64');
+  const guardian = spawn(executable, ['--protect-tree-v2', job, String(root.pid), rootBirth, prefix, binding], { stdio: 'ignore', windowsHide: true });
+  let childPid = 0; let childBirth: string | undefined; let snapshot: Awaited<ReturnType<typeof sampleWindowsRepositoryDescendantIdentities>> | undefined;
+  try {
+    await waitForFile(prefix + '.bound'); writeFileSync(gate, 'spawn'); await waitForFile(childFile);
+    childPid = Number(readFileSync(childFile, 'utf8')); childBirth = getProcessBirthId(childPid); assert.ok(childBirth);
+    snapshot = await sampleWindowsRepositoryDescendantIdentities(root.pid, rootBirth);
+    assert.ok(snapshot.some(item => item.pid === childPid && item.birthId === childBirth));
+    assert.equal(stopWindowsProcessIdentity(childPid, childBirth), true);
+    const name = `${childPid}.${childBirth}`;
+    writeFileSync(prefix + '.register.' + name, 'register'); await waitForFile(prefix + '.accepted.' + name);
+    writeFileSync(prefix + '.committed.' + name, 'committed');
+    releaseWindowsRepositorySnapshot(snapshot); snapshot = undefined;
+    root.kill(); await waitForProcessExit(root.pid, rootBirth); await waitForFile(prefix + '.drained');
+    const guardianBirth = getProcessBirthId(guardian.pid!); assert.ok(guardianBirth);
+    const seal = JSON.stringify({ binding, guardianPid: String(guardian.pid), guardianBirthId: guardianBirth, children: [name], finalScan: 'complete' });
+    writeFileSync(prefix + '.seal', seal); await waitForFile(prefix + '.proof');
+    assert.equal(JSON.parse(readFileSync(prefix + '.proof', 'utf8')).seal, seal);
+  } finally {
+    if (snapshot) releaseWindowsRepositorySnapshot(snapshot);
+    if (childPid && childBirth) stopWindowsProcessIdentity(childPid, childBirth);
+    if (root.exitCode === null) root.kill();
+    if (guardian.exitCode === null) guardian.kill();
+    rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test('repository guardian can seal an exact handle already observed exited', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-guardian-signalled-'));
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const roots = [0, 1].map(() => spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true }));
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  assert.ok(child.pid && roots[0].pid && roots[1].pid);
+  const childBirth = getProcessBirthId(child.pid), ownerBirth = getProcessBirthId(process.pid);
+  const rootBirths = roots.map(item => getProcessBirthId(item.pid!));
+  assert.ok(childBirth && ownerBirth && rootBirths[0] && rootBirths[1]);
+  const entries = roots.map((item, index) => {
+    const prefix = join(directory, 'guardian' + index), job = `Local\\MeshSignalled-${process.pid}-${Date.now()}-${index}`;
+    const binding = Buffer.from(JSON.stringify({ rootPid: String(item.pid), rootBirthId: rootBirths[index], jobName: job, prefix,
+      ownerPid: String(process.pid), ownerBirthId: ownerBirth })).toString('base64');
+    const guardian = spawn(executable, ['--protect-tree-v2', job, String(item.pid), rootBirths[index]!, prefix, binding], { stdio: 'ignore', windowsHide: true });
+    return { prefix, job, binding, guardian };
+  });
+  try {
+    await Promise.all(entries.map(item => waitForFile(item.prefix + '.bound')));
+    const name = `${child.pid}.${childBirth}`;
+    writeFileSync(entries[0].prefix + '.register.' + name, 'register');
+    await waitForFile(entries[0].prefix + '.accepted.' + name);
+    writeFileSync(entries[0].prefix + '.committed.' + name, 'committed');
+    assert.equal(stopWindowsProcessIdentity(child.pid, childBirth), true);
+    writeFileSync(entries[1].prefix + '.register.' + name, 'register');
+    await waitForFile(entries[1].prefix + '.accepted.' + name);
+    writeFileSync(entries[1].prefix + '.committed.' + name, 'committed');
+    roots[1].kill(); await waitForProcessExit(roots[1].pid!, rootBirths[1]!);
+    await waitForFile(entries[1].prefix + '.drained');
+    const guardianBirth = getProcessBirthId(entries[1].guardian.pid!); assert.ok(guardianBirth);
+    const seal = JSON.stringify({ binding: entries[1].binding, guardianPid: String(entries[1].guardian.pid), guardianBirthId: guardianBirth, children: [name], finalScan: 'complete' });
+    writeFileSync(entries[1].prefix + '.seal', seal);
+    await waitForFile(entries[1].prefix + '.proof');
+    assert.equal(JSON.parse(readFileSync(entries[1].prefix + '.proof', 'utf8')).seal, seal);
+  } finally {
+    for (const item of entries) if (item.guardian.exitCode === null) item.guardian.kill();
+    for (const item of roots) if (item.exitCode === null) item.kill();
+    if (child.exitCode === null) child.kill();
+    rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test('repository guardian preserves held handles when another candidate cannot be opened', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-guardian-unconfirmed-'));
+  const prefix = join(directory, 'guardian');
+  const job = `Local\\AgentMeshUnconfirmedTest-${process.pid}-${Date.now()}`;
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const root = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  const witnessed = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  assert.ok(root.pid && witnessed.pid);
+  const rootBirth = getProcessBirthId(root.pid), witnessBirth = getProcessBirthId(witnessed.pid), ownerBirth = getProcessBirthId(process.pid);
+  assert.ok(rootBirth && witnessBirth && ownerBirth);
+  const binding = Buffer.from(JSON.stringify({ rootPid: String(root.pid), rootBirthId: rootBirth, jobName: job, prefix,
+    ownerPid: String(process.pid), ownerBirthId: ownerBirth })).toString('base64');
+  const guardian = spawn(executable, ['--protect-tree-v2', job, String(root.pid), rootBirth, prefix, binding], { stdio: 'ignore', windowsHide: true });
+  try {
+    await waitForFile(prefix + '.bound');
+    const known = `${witnessed.pid}.${witnessBirth}`;
+    writeFileSync(prefix + '.register.' + known, 'register'); await waitForFile(prefix + '.accepted.' + known);
+    writeFileSync(prefix + '.committed.' + known, 'committed');
+    const missing = '2147483000.134400000000000001';
+    writeFileSync(prefix + '.register.' + missing, 'register'); await waitForFile(prefix + '.unconfirmed.' + missing);
+    assert.equal(guardian.exitCode, null, 'the original guardian retains its root and previously acknowledged handle');
+    assert.equal(existsSync(prefix + '.accepted.' + missing), false);
+    assert.match(readFileSync(prefix + '.unconfirmed.' + missing, 'utf8'), /unavailable|identity-mismatch/);
+    root.kill(); await waitForProcessExit(root.pid, rootBirth);
+    assert.equal(stopWindowsProcessIdentity(witnessed.pid, witnessBirth), true);
+    await delay(150);
+    assert.equal(guardian.exitCode, null);
+    assert.equal(existsSync(prefix + '.drained'), false, 'an unresolved registration prevents closure');
+    assert.equal(existsSync(prefix + '.proof'), false);
+  } finally {
+    if (root.exitCode === null) root.kill();
+    if (witnessed.exitCode === null) witnessed.kill();
+    if (guardian.exitCode === null) guardian.kill();
+    rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test('sealed repository guardian does not publish while its registered out-of-Job process is alive', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-sealed-guardian-outside-'));
+  const prefix = join(directory, 'guardian');
+  const job = `Local\\AgentMeshSealedTest-${process.pid}-${Date.now()}`;
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const root = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  const outside = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  assert.ok(root.pid && outside.pid);
+  const rootBirth = getProcessBirthId(root.pid); const outsideBirth = getProcessBirthId(outside.pid); const ownerBirth = getProcessBirthId(process.pid);
+  assert.ok(rootBirth && outsideBirth && ownerBirth);
+  const binding = Buffer.from(JSON.stringify({ rootPid: String(root.pid), rootBirthId: rootBirth, jobName: job, prefix,
+    ownerPid: String(process.pid), ownerBirthId: ownerBirth })).toString('base64');
+  const guardian = spawn(executable, ['--protect-tree-v2', job, String(root.pid), rootBirth!, prefix, binding], { stdio: 'ignore', windowsHide: true });
+  const exited = new Promise<number | null>(resolveExit => guardian.once('exit', resolveExit));
+  try {
+    await waitForFile(prefix + '.bound');
+    assert.equal(spawnSync(executable, ['--query-tree-member', job, String(outside.pid), outsideBirth!], { windowsHide: true }).status, 3);
+    const name = `${outside.pid}.${outsideBirth}`;
+    writeFileSync(prefix + '.register.' + name, 'register'); await waitForFile(prefix + '.accepted.' + name);
+    writeFileSync(prefix + '.committed.' + name, 'committed');
+    const guardianBirth = getProcessBirthId(guardian.pid!); assert.ok(guardianBirth);
+    const seal = JSON.stringify({ binding, guardianPid: String(guardian.pid), guardianBirthId: guardianBirth, children: [name], finalScan: 'complete' });
+    root.kill(); await waitForProcessExit(root.pid!, rootBirth!);
+    assert.equal(spawnSync(executable, ['--query-tree', job], { windowsHide: true }).status, 0);
+    await delay(150);
+    assert.equal(existsSync(prefix + '.proof'), false, 'an active out-of-Job handle blocks proof publication');
+    assert.equal(stopWindowsProcessIdentity(outside.pid!, outsideBirth!), true);
+    await waitForFile(prefix + '.drained');
+    writeFileSync(prefix + '.seal', seal); await waitForFile(prefix + '.sealed');
+    assert.equal(await exited, 0);
+    const proof = JSON.parse(readFileSync(prefix + '.proof', 'utf8'));
+    assert.equal(proof.seal, seal); assert.equal(proof.binding, binding); assert.equal(proof.result, 'exited'); assert.equal(proof.activeProcesses, 0);
+  } finally {
+    if (root.exitCode === null) root.kill();
+    if (outside.exitCode === null) outside.kill();
+    if (guardian.exitCode === null) guardian.kill();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('repository guardian holds an acknowledged out-of-Job process until its exit', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-repository-guardian-register-'));
+  const prefix = join(directory, 'guardian');
+  const job = `Local\\AgentMeshRepoGuardianTest-${process.pid}-${Date.now()}`;
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const root = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  const outside = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  assert.ok(root.pid && outside.pid);
+  const rootBirth = getProcessBirthId(root.pid); const outsideBirth = getProcessBirthId(outside.pid);
+  assert.ok(rootBirth && outsideBirth);
+  const guardian = spawn(executable, ['--protect-tree', job, String(root.pid), rootBirth!, prefix], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  let error = ''; guardian.stderr!.on('data', data => { error += String(data); });
+  const exited = new Promise<number | null>(resolveExit => guardian.once('exit', resolveExit));
+  try {
+    await waitForFile(prefix + '.bound');
+    assert.equal(spawnSync(executable, ['--query-tree-member', job, String(outside.pid), outsideBirth!], { windowsHide: true }).status, 3);
+    const requestName = `${outside.pid}.${outsideBirth}`;
+    writeFileSync(prefix + '.register.' + requestName, 'register');
+    await waitForFile(prefix + '.accepted.' + requestName);
+    const guardianBirth = getProcessBirthId(guardian.pid!); assert.ok(guardianBirth);
+    assert.equal(readFileSync(prefix + '.accepted.' + requestName, 'utf8'), `${outside.pid}:${outsideBirth}:${guardian.pid}:${guardianBirth}:${job}`);
+    writeFileSync(prefix + '.committed.' + requestName, 'committed');
+    root.kill(); await waitForProcessExit(root.pid!, rootBirth!);
+    assert.equal(spawnSync(executable, ['--query-tree', job], { windowsHide: true }).status, 0);
+    await delay(150); assert.equal(guardian.exitCode, null, 'the out-of-Job handle remains active');
+    assert.equal(stopWindowsProcessIdentity(outside.pid!, outsideBirth!), true);
+    assert.equal(await exited, 0, error);
+  } finally {
+    if (root.exitCode === null) root.kill();
+    if (outside.exitCode === null) outside.kill();
+    if (guardian.exitCode === null) guardian.kill();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('experimental guardian retains a registered process outside its Job until its exact handle exits', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-guardian-witness-'));
+  const prefix = join(directory, 'guardian');
+  const job = `Local\\AgentMeshWitnessTest-${process.pid}-${Date.now()}`;
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const root = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+  const outside = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(root.pid && outside.pid);
+  const rootBirth = getProcessBirthId(root.pid!); const outsideBirth = getProcessBirthId(outside.pid!);
+  assert.ok(rootBirth && outsideBirth);
+  const guardian = spawn(executable, ['--protect-tree-witness', job, String(root.pid), rootBirth!, prefix], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  let guardianError = ''; guardian.stderr!.on('data', data => { guardianError += String(data); });
+  const finished = new Promise<number | null>(resolveExit => guardian.once('exit', resolveExit));
+  try {
+    try { await waitForFile(prefix + '.bound'); } catch (error) { throw new Error(`${String(error)}; guardian: ${guardianError}`); }
+    assert.equal(spawnSync(executable, ['--query-tree-member', job, String(root.pid), rootBirth!], { windowsHide: true }).status, 0);
+    assert.equal(spawnSync(executable, ['--query-tree-member', job, String(outside.pid), outsideBirth!], { windowsHide: true }).status, 3);
+    const name = `${outside.pid}.${outsideBirth}`;
+    writeFileSync(prefix + '.register.' + name, '');
+    await waitForFile(prefix + '.accepted.' + name);
+    writeFileSync(prefix + '.close-registration', '');
+    await waitForFile(prefix + '.registration-closed');
+    root.kill(); await waitForProcessExit(root.pid!, rootBirth!);
+    assert.equal(spawnSync(executable, ['--query-tree', job], { windowsHide: true }).status, 0);
+    await delay(150);
+    assert.equal(existsSync(prefix + '.all-handles-exited'), false, 'an active out-of-Job process prevents completion');
+    assert.equal(stopWindowsProcessIdentity(outside.pid!, outsideBirth!), true);
+    assert.equal(await finished, 0);
+    assert.equal(existsSync(prefix + '.all-handles-exited'), true);
+  } finally {
+    if (root.exitCode === null) root.kill();
+    if (outside.exitCode === null) outside.kill();
+    if (guardian.exitCode === null) guardian.kill();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('native exit witness retains the exact process handle until exit', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-exit-witness-'));
+  const prefix = join(directory, 'witness');
+  const target = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(target.pid);
+  const birth = getProcessBirthId(target.pid!);
+  assert.ok(birth);
+  const witness = spawn(resolve(__dirname, '../../bin/agent-bridge-windows-job.exe'),
+    ['--witness-process', String(target.pid), birth!, prefix], { windowsHide: true, stdio: 'ignore' });
+  const finished = new Promise<number | null>(resolveExit => witness.once('exit', resolveExit));
+  try {
+    await waitForFile(prefix + '.bound');
+    assert.equal(readFileSync(prefix + '.bound', 'utf8'), `${target.pid}:${birth}`);
+    assert.equal(existsSync(prefix + '.exited'), false);
+    target.kill();
+    assert.equal(await finished, 0);
+    assert.equal(readFileSync(prefix + '.exited', 'utf8'), `${target.pid}:${birth}`);
+  } finally {
+    if (target.exitCode === null) target.kill();
+    if (witness.exitCode === null) witness.kill();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('native witness publishes no exit marker for mismatched identity or witness crash', { skip: !enabled }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mesh-exit-witness-fail-'));
+  const target = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(target.pid);
+  const birth = getProcessBirthId(target.pid!);
+  assert.ok(birth);
+  const executable = resolve(__dirname, '../../bin/agent-bridge-windows-job.exe');
+  const wrongPrefix = join(directory, 'wrong');
+  const wrong = spawn(executable, ['--witness-process', String(target.pid), '1', wrongPrefix], { windowsHide: true, stdio: 'ignore' });
+  const wrongExit = new Promise<number | null>(resolveExit => wrong.once('exit', resolveExit));
+  const crashPrefix = join(directory, 'crash');
+  const witness = spawn(executable, ['--witness-process', String(target.pid), birth!, crashPrefix], { windowsHide: true, stdio: 'ignore' });
+  const witnessExit = new Promise<number | null>(resolveExit => witness.once('exit', resolveExit));
+  try {
+    assert.notEqual(await wrongExit, 0);
+    assert.equal(existsSync(wrongPrefix + '.bound'), false);
+    await waitForFile(crashPrefix + '.bound');
+    witness.kill();
+    await witnessExit;
+    target.kill();
+    assert.equal(existsSync(crashPrefix + '.exited'), false);
+  } finally {
+    if (target.exitCode === null) target.kill();
+    if (witness.exitCode === null) witness.kill();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('native Windows snapshot binds exact live parent and child identities for tree stop', { skip: !enabled }, async () => {
+  const parent = spawn(process.execPath, ['-e', `const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});console.log(c.pid);setInterval(()=>{},1000)`],
+    { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  assert.ok(parent.pid);
+  const childPid = await new Promise<number>((resolve, reject) => {
+    let output = '';
+    parent.stdout!.on('data', chunk => { output += String(chunk); if (output.includes('\n')) resolve(Number(output.trim())); });
+    parent.once('error', reject);
+  });
+  const parentBirth = getProcessBirthId(parent.pid!);
+  const childBirth = getProcessBirthId(childPid);
+  assert.ok(parentBirth && childBirth);
+  try {
+    const descendants = await sampleWindowsDescendantIdentities(parent.pid!, parentBirth);
+    assert.ok(descendants.some(item => item.pid === childPid && item.birthId === childBirth));
+    await assert.rejects(sampleWindowsDescendantIdentities(parent.pid!, '1'));
+    assert.equal(await stopVerifiedChildTree(parent.pid!, true, parent, parentBirth, 10_000), true);
+    await waitForProcessExit(childPid, childBirth);
+  } finally {
+    if (parent.exitCode === null) parent.kill();
+    if (probeProcessIdentity(childPid, childBirth) === 'alive') stopWindowsProcessIdentity(childPid, childBirth);
+  }
+});
+
+test('Windows single-process stop checks birth on the termination handle', { skip: !enabled }, async () => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid);
+  const birth = getProcessBirthId(child.pid);
+  assert.ok(birth);
+  try {
+    killPidTree(child.pid);
+    assert.equal(probeProcessIdentity(child.pid, birth), 'alive', 'a bare historical PID cannot stop a process');
+    assert.equal(stopWindowsProcessIdentity(child.pid, '1'), true, 'a different birth is treated as the original already gone');
+    assert.equal(probeProcessIdentity(child.pid, birth), 'alive', 'a replacement is not terminated');
+    assert.equal(stopWindowsProcessIdentity(child.pid, birth), true);
+    await waitForProcessExit(child.pid, birth);
+  } finally {
+    if (child.exitCode === null) child.kill();
+  }
+});
 
 async function waitForFile(file: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;

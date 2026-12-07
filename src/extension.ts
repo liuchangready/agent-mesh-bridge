@@ -1,3 +1,13 @@
+import { wakePlanPm as runManualPlanPmWake } from './bridge/planning/pm-manual-wake';
+import { createPlanPanelActions } from './ui/plan-panel-actions';
+import { registerPlanImport } from './ui/plan-import';
+import { registerPlanPanel } from './ui/plan-panel';
+import { PlanPanelQuery } from './ui/plan-panel-query';
+import { createRetargetCommand } from './ui/retarget-command';
+import { TaskOperations, TaskOperationContext } from './bridge/application/task-operations';
+import { TaskQueryService } from './bridge/application/task-query';
+import { PlanPmEventPump, PlanPmService, PlanScheduler, PlanStore, verifyPlanDelivery } from './bridge/planning';
+import { AsyncDispatcher } from './bridge/async-dispatcher';
 import { getTaskExecutionPath } from './bridge/types';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -14,6 +24,7 @@ import { CallbackManager } from './bridge/callback-manager';
 import { createMergeRecoveryCheck, inspectV2RuntimeActivation, prepareRuntimePreflightSnapshot } from './bridge/shutdown-preflight';
 import { ReworkController } from './bridge/rework-controller';
 import { ExecutionController } from './bridge/execution-controller';
+import { isConfirmedBootstrapHandoffFailure } from './bridge/review-handoff-recovery';
 import { ConfigSyncService } from './config/config-sync';
 import { MERGE_LOCK_PROTOCOL } from './bridge/merge-lock-protocol';
 import { StatusBarController } from './ui/status-bar';
@@ -22,14 +33,14 @@ import { TaskTreeProvider, TaskTreeItem } from './ui/task-tree-provider';
 import { AgentNodesProvider, AgentNodeItem } from './ui/agent-nodes-provider';
 import { TaskDetailPanel } from './ui/detail-panel';
 import { ModelApprovalService } from './ui/model-approval-service';
-import { TaskRetargetService } from './bridge/task-retarget';
 import { AgentId, isValidSessionId, isMergePending, isMergeReview } from './bridge/types';
-import { isTaskLogRunning, readRecentTaskLogs } from './bridge/round-log';
+import { isTaskLogRunning } from './bridge/round-log';
 import { taskDisplayStatus } from './ui/task-status-formatter';
 import { TaskControlService } from './bridge/task-control';
 import { TaskArchiveService } from './bridge/task-archive';
 import { TaskExecutionRegistry } from './bridge/task-execution-registry';
 import { saveBridgePolicy } from './bridge/bridge-policy';
+import { createPlanNodeRouteValidator } from './bridge/planning/node-route';
 import { probeCodexResumeSupport } from './bridge/codex-session';
 import { NativeSessionCompactor } from './bridge/native-session-compactor';
 import {
@@ -288,6 +299,7 @@ export function activate(context: vscode.ExtensionContext) {
   const applyBridgePolicy = (): void => {
     const bridgeCfg = vscode.workspace.getConfiguration('agentMeshBridge');
     saveBridgePolicy({
+      planMaxActiveTasksCap: bridgeCfg.get<number>('plan.maxActiveTasksCap', 6),
       gitPath: vscode.workspace.getConfiguration('git').get<string | string[] | null>('path') ?? [],
       nativeSessionCompaction: {
         mode: bridgeCfg.get<'off' | 'auto'>('nativeSessionCompaction.mode', 'off'),
@@ -439,6 +451,61 @@ export function activate(context: vscode.ExtensionContext) {
   );
   context.subscriptions.push({ dispose: () => executionController.dispose() });
   const taskControl = new TaskControlService(taskStore, runner);
+  const queries = new TaskQueryService(taskStore);
+  // WP17 must certify native PM clients before any host UI or event turn launches.
+  const admitNativePlanPm = () => false;
+  let hostPlanScheduler: PlanScheduler | undefined;
+  let hostPlanPm: PlanPmService | undefined;
+  let wakePlanPm: ((id: string) => Promise<void>) | undefined;
+  let planSchedulingView: ((plan: import('./bridge/planning').PlanRecord) => { slots: number }) | undefined;
+  registerPlanPanel(context, () => new PlanPanelQuery(new PlanStore(path.join(storageDir, 'plans')), queries, plan => planSchedulingView?.(plan)), createPlanPanelActions(() => hostPlanScheduler, id => { if (!wakePlanPm) throw new Error('PM wake service unavailable'); return wakePlanPm(id); }, () => hostPlanPm, admitNativePlanPm));
+  registerPlanImport(context, workspaceRegistry, detector, storageDir);
+  const operations = new TaskOperations({ store: taskStore,
+    dispatcher: new AsyncDispatcher(taskStore, resolver, { admitted: runtimeAdmission.ready }),
+    rework: reworkController, control: taskControl, execution: executionController });
+  const operationContext: TaskOperationContext = { actor: { kind: 'user', by: 'user' },
+    admission: runtimeAdmission.ready ? 'ready' : 'blocked' };
+  if (runtimeAdmission.ready) {
+    const planRoot = path.join(storageDir, 'plans');
+    const planStore = new PlanStore(planRoot);
+    const planPm = new PlanPmService({ store: planStore, planDirectory: id => path.join(planRoot, id), executeAuxiliary: options => runner.executePlanPm(options) });
+    hostPlanPm = planPm;
+    let planScheduler: PlanScheduler;
+    // No CLI has yet proved that every standalone MCP connection, including a
+    // replacement worker, is bound to the PM before its first tool request.
+    // Keep recovery enabled but fail closed for new PM turns until admission exists.
+    const pmEvents = new PlanPmEventPump(planStore, planPm, plan => planScheduler.readyWakeKey(plan), plan => planScheduler.schedulingView(plan), admitNativePlanPm);
+    planScheduler = new PlanScheduler({ store: planStore,
+      dispatch: (params, ref, source) => operations.dispatchPlan(operationContext, params, ref, source),
+      settleReplacement: (source, expected, proof) => operations.settlePlanReplacement(source, expected, proof),
+      hasDispatchReservation: ref => operations.hasPlanDispatchReservation(ref),
+      reconcile: ref => operations.reconcilePlanDispatch(ref),
+      getTask: id => queries.getFreshTask(id),
+      isTaskDeleted: id => taskStore.isTaskTombstoned(id),
+      getDeletedTaskEvidence: id => taskStore.getDeletedPlanEvidence(id),
+      pauseTask: (id, guard) => operations.pause(operationContext, id, 'Paused with plan', guard),
+      retryTask: (id, guard) => guard.stage === 'merge' ? operations.retryMerge(operationContext, id, guard) : operations.retry(operationContext, id, {}, guard),
+      retargetTask: (id, guard, reason) => operations.retarget(operationContext, id, { targetAgent: guard.targetAgent }, reason, undefined, guard),
+      delivered: verifyPlanDelivery,
+      maxActiveTasksCap: () => vscode.workspace.getConfiguration('agentMeshBridge').get<number>('plan.maxActiveTasksCap', 6),
+      validateNodeRoute: createPlanNodeRouteValidator(storageDir, detector),
+      onEvents: plan => pmEvents.trigger(plan.planId),
+    });
+    hostPlanScheduler = planScheduler;
+    wakePlanPm = id => runManualPlanPmWake(planStore, planPm, planScheduler, id);
+    planSchedulingView = plan => planScheduler.schedulingView(plan);
+    const scan = () => { void planScheduler.scan().catch(error => console.error('[PlanScheduler] scan failed', error)); try { pmEvents.scan(); } catch (error) { console.error('[PlanPmEventPump] scan failed', error); } };
+    const unlisten = queries.onChanged(scan);
+    const timer = setInterval(scan, 60_000);
+    let watcher: fs.FSWatcher | undefined;
+    let fallbackTimer: NodeJS.Timeout | undefined;
+    try { watcher = fs.watch(planRoot, { recursive: true }, (_event, filename) => {
+      if (filename) { const value = filename.toString(); if (path.basename(value) === 'plan.json' || path.basename(value) === 'events.jsonl' || (value.split(/[\\/]/).includes('intents') && value.endsWith('.json'))) scan(); }
+    }); }
+    catch (error) { console.warn('[PlanScheduler] recursive plan watcher unavailable; using change polling', error); fallbackTimer = setInterval(scan, 1000); }
+    context.subscriptions.push({ dispose: () => { planScheduler.dispose(); pmEvents.dispose(); unlisten(); clearInterval(timer); if (fallbackTimer) clearInterval(fallbackTimer); watcher?.close(); } });
+    scan();
+  }
   const configSync = new ConfigSyncService(undefined, dshProvider);
   configSync.setAgentMcpEnv(agentMcpEnvFor(dshProvider));
   if (runtimeAdmission.ready) {
@@ -765,7 +832,7 @@ export function activate(context: vscode.ExtensionContext) {
         const thread = taskStore.getTask(threadId);
         const title = thread ? thread.title : threadId;
 
-        const logInfo = readRecentTaskLogs(taskStore, threadId);
+        const logInfo = queries.recentLogs(threadId);
 
         const channel = vscode.window.createOutputChannel(
           `Agent Bridge: ${title.slice(0, 20)} Logs`,
@@ -817,7 +884,7 @@ export function activate(context: vscode.ExtensionContext) {
         let threadId = typeof itemOrThreadId === 'string' ? itemOrThreadId : itemOrThreadId?.thread?.threadId;
         if (!threadId) {
           taskStore.loadFromDisk();
-          const tasks = taskStore.listTasks().filter((task) => task.status === 'paused' && !task.archivedAt);
+          const tasks = queries.listTasks().filter((task) => task.status === 'paused' && !task.archivedAt);
           const picked = await vscode.window.showQuickPick(tasks.map((task) => ({
             label: task.title,
             description: task.threadId,
@@ -879,7 +946,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (reason === undefined) return;
 
         try {
-          const result = await taskControl.pauseTask(threadId, reason, 'user');
+          const result = await operations.pause(operationContext, threadId, reason);
           vscode.window.showInformationMessage(result.message);
           taskStore.loadFromDisk();
           activeTreeProvider.refresh();
@@ -910,7 +977,7 @@ export function activate(context: vscode.ExtensionContext) {
           const input = await vscode.window.showInputBox({ prompt: 'Enter Thread ID to approve:' });
           if (!input) return;
           try {
-            await reworkController.approveTask({ threadId: input });
+            await operations.approve(operationContext, { threadId: input });
             vscode.window.showInformationMessage(`Task ${input} approved.`);
           } catch (e: any) {
             vscode.window.showErrorMessage(e.message);
@@ -919,7 +986,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         try {
-          await reworkController.approveTask({ threadId });
+          await operations.approve(operationContext, { threadId });
           vscode.window.showInformationMessage(`Task ${threadId} approved.`);
         } catch (e: any) {
           vscode.window.showErrorMessage(e.message);
@@ -944,7 +1011,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (!feedback) return;
 
         try {
-          await reworkController.requestRework({ threadId, feedback });
+          await operations.rework(operationContext, { threadId, feedback });
           vscode.window.showInformationMessage(`Rework requested for ${threadId} in same session.`);
         } catch (e: any) {
           vscode.window.showErrorMessage(e.message);
@@ -952,145 +1019,11 @@ export function activate(context: vscode.ExtensionContext) {
       },
     ),
 
-    vscode.commands.registerCommand(
-      'agent-mesh-bridge.retargetTask',
-      async (itemOrThreadId?: TaskTreeItem | string) => {
-        let threadId =
-          typeof itemOrThreadId === 'string' ? itemOrThreadId : itemOrThreadId?.thread?.threadId;
-
-        if (!threadId) {
-          const input = await vscode.window.showInputBox({
-            prompt: '输入要切换执行者的 Thread ID:',
-          });
-          if (!input) return;
-          threadId = input.trim();
-        }
-
-        taskStore.loadFromDisk();
-        const thread = taskStore.getTask(threadId);
-        if (!thread) {
-          vscode.window.showErrorMessage(`未找到任务: ${threadId}`);
-          return;
-        }
-
-        // 1) Which agent should run it from now on.
-        const agentItems = (['antigravity', 'codex', 'claude_code', 'deepseek_harness'] as AgentId[]).map(
-          (agent) => ({
-            label: `${AGENT_LABELS[agent]}${agent === thread.targetAgent ? '（当前）' : ''}`,
-            description: agent,
-            agent,
-          }),
-        );
-        const agentPick = await vscode.window.showQuickPick(agentItems, {
-          placeHolder: `当前执行者：${AGENT_LABELS[thread.targetAgent]} · 选择新的接收 Agent`,
-          matchOnDescription: true,
-        });
-        if (!agentPick) return;
-        const targetAgent = agentPick.agent;
-        const agentChanged = targetAgent !== thread.targetAgent;
-
-        // 2) Which model of that agent (its configured default shown first).
-        let catalog;
-        try {
-          catalog = await vscode.window.withProgress(
-            {
-              location: vscode.ProgressLocation.Notification,
-              title: `Agent Bridge: 正在探测 ${AGENT_LABELS[targetAgent]} 可用模型...`,
-            },
-            () => modelCatalog.get(targetAgent, true),
-          );
-        } catch {
-          catalog = { models: [] as { id: string; hint?: string }[] };
-        }
-        const defaultModel = resolveConfiguredModel(targetAgent);
-
-        const modelItems: Array<{
-          label: string;
-          description?: string;
-          action: 'keep' | 'default' | 'model' | 'manual';
-          model?: string;
-        }> = [];
-        if (!agentChanged && thread.targetModel) {
-          modelItems.push({
-            label: `保持当前模型 ${thread.targetModel}`,
-            description: 'keep',
-            action: 'keep',
-          });
-        }
-        if (defaultModel) {
-          modelItems.push({
-            label: `${defaultModel}`,
-            description: '该 Agent 的配置默认',
-            action: 'default',
-            model: defaultModel,
-          });
-        }
-        for (const option of catalog.models) {
-          if (option.id === defaultModel) continue;
-          modelItems.push({ label: option.id, description: option.hint, action: 'model', model: option.id });
-        }
-        modelItems.push({ label: '$(edit) 手动输入模型 ID...', action: 'manual' });
-
-        const modelPick = await vscode.window.showQuickPick(modelItems, {
-          placeHolder: `为 ${AGENT_LABELS[targetAgent]} 选择模型（当前任务：${
-            thread.targetModel || 'Agent 默认'
-          }）`,
-          matchOnDescription: true,
-        });
-        if (!modelPick) return;
-
-        let model: string | undefined;
-        if (modelPick.action === 'keep') {
-          model = undefined;
-        } else if (modelPick.action === 'manual') {
-          const input = await vscode.window.showInputBox({
-            prompt: `输入 ${AGENT_LABELS[targetAgent]} 要使用的模型 ID`,
-            value: thread.targetModel || '',
-            placeHolder: '例如 gpt-6.1-sol / sonnet / deepseek/deepseek-v4.1-flash',
-          });
-          if (input === undefined) return;
-          model = normalizeModelId(input);
-          if (!model) {
-            vscode.window.showWarningMessage('模型 ID 不能为空。');
-            return;
-          }
-        } else if (modelPick.action === 'default') {
-          // Explicitly asking for the configured default: no model pin.
-          model = undefined;
-        } else {
-          model = modelPick.model;
-        }
-
-        // The user is picking here, so this click IS the model-switch consent:
-        // answer the approval gate inline instead of asking again.
-        const retargetService = new TaskRetargetService(taskStore, true, runtimeAdmission.ready);
-        retargetService.setModelApprovalHandler(async (request) => ({
-          id: request.id,
-          status: 'approved',
-          at: new Date().toISOString(),
-          by: 'user',
-          note: 'Confirmed from the VS Code task action',
-        }));
-
-        try {
-          const result = await retargetService.retargetTask({
-            threadId,
-            targetAgent,
-            model,
-            modelRequestedByUser: true,
-            reason: 'Switched from the VS Code executor picker',
-            by: 'user',
-          });
-          vscode.window.showInformationMessage(result.message);
-          activeTreeProvider.refresh();
-          recentTreeProvider.refresh();
-          statusBar.update();
-          TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`切换执行者失败: ${e.message}`);
-        }
-      },
-    ),
+    vscode.commands.registerCommand('agent-mesh-bridge.retargetTask', createRetargetCommand({
+      vscode, taskStore, operations, operationContext, modelCatalog, labels: AGENT_LABELS,
+      refresh: threadId => { activeTreeProvider.refresh(); recentTreeProvider.refresh(); statusBar.update();
+        TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId); },
+    })),
 
     vscode.commands.registerCommand(
       'agent-mesh-bridge.resumeTask',
@@ -1113,6 +1046,11 @@ export function activate(context: vscode.ExtensionContext) {
           return;
         }
 
+        if (isConfirmedBootstrapHandoffFailure(thread)) {
+          await vscode.commands.executeCommand('agent-mesh-bridge.retryFailedRound', threadId);
+          return;
+        }
+
         if (
           thread.status === 'paused' ||
           (thread.rounds || []).some((r) => r.status === 'paused')
@@ -1121,12 +1059,18 @@ export function activate(context: vscode.ExtensionContext) {
             const needsMergeReview = thread.execution?.version === 2 &&
               isMergeReview({ ...thread, status: 'reviewing' }) &&
               [...thread.rounds].reverse().find(round => round.type !== 'approval')?.status !== 'paused';
-            const round = needsMergeReview
-              ? (await reworkController.resumePausedTask(threadId)).round
-              : (await executionController.resumeOperation(threadId)).execution?.round ?? thread.currentRound;
-            vscode.window.showInformationMessage(
-              `已请求恢复任务 ${threadId} 第 ${round} 轮。`,
-            );
+            const resumed = await operations.resume(operationContext, threadId);
+            const roundNumber = resumed.execution?.round;
+            const resumedRound = resumed.rounds.find(entry => entry.round === roundNumber && entry.type !== 'approval');
+            if (needsMergeReview && !resumedRound) throw new Error(`Resume was accepted but round ${roundNumber ?? 'unknown'} is missing.`);
+            const round = needsMergeReview ? resumedRound!.round : roundNumber ?? thread.currentRound;
+            if (resumed.status === 'reviewing' && resumed.reviewBlocked) {
+              const block = resumed.reviewBlocked;
+              const reason = block.reason || (block.waitingForThreadId ? `等待任务 ${block.waitingForThreadId}` : '等待人工解除挂起');
+              vscode.window.showInformationMessage(`任务 ${threadId} 已恢复到审阅状态，审阅仍挂起。${reason}`);
+            } else {
+              vscode.window.showInformationMessage(`已请求恢复任务 ${threadId} 第 ${round} 轮。`);
+            }
             TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
           } catch (e: any) {
             vscode.window.showErrorMessage(`恢复暂停任务失败: ${e.message}`);
@@ -1175,7 +1119,7 @@ export function activate(context: vscode.ExtensionContext) {
 
           if (choice.action === 'retry') {
             try {
-              await reworkController.retryTask(threadId);
+              await operations.retry(operationContext, threadId);
             } catch (e: any) {
               vscode.window.showErrorMessage(`重试失败轮次失败: ${e.message}`);
               return;
@@ -1201,7 +1145,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (!feedback) return;
 
         try {
-          await reworkController.requestRework({ threadId, feedback: feedback.trim() });
+          await operations.rework(operationContext, { threadId, feedback: feedback.trim() });
           vscode.window.showInformationMessage(
             `已成功恢复任务 ${threadId}，并在原生会话中继续执行。`,
           );
@@ -1231,7 +1175,7 @@ export function activate(context: vscode.ExtensionContext) {
           if (task?.status !== 'failed') {
             throw new Error(task ? `任务 ${threadId} 当前状态为 ${task.status}。` : `未找到任务 ${threadId}。`);
           }
-          await reworkController.retryTask(threadId);
+          await operations.retry(operationContext, threadId);
           vscode.window.showInformationMessage(`已提交任务 ${threadId} 的重试请求。`);
           TaskDetailPanel.render(context.extensionUri, taskStore, reworkController, threadId);
         } catch (e: any) {
@@ -1562,6 +1506,7 @@ export function activate(context: vscode.ExtensionContext) {
         !e.affectsConfiguration('agentMeshBridge.taskDataRoot') &&
         !e.affectsConfiguration('agentMeshBridge.requireModelApproval') &&
         !e.affectsConfiguration('agentMeshBridge.nativeSessionCompaction') &&
+        !e.affectsConfiguration('agentMeshBridge.plan.maxActiveTasksCap') &&
         !e.affectsConfiguration('agentMeshBridge.concurrency')
       ) {
         return;

@@ -16,6 +16,10 @@ export interface WindowsJobBinding {
   generation?: number;
   launchId?: string;
   sharedJobName?: string;
+  purpose?: 'plan_pm';
+  ownerPid?: number;
+  ownerBirthId?: string;
+  launchFence?: 'pm-create-v1';
 }
 
 export type ProcessScopeState = 'pending' | 'active' | 'exited' | 'unknown';
@@ -227,7 +231,7 @@ export async function spawnWindowsMergeJob(
     { pid: lease.hostPid, birthId: lease.hostBirthId });
   if (reserved.status !== 'reserved') throw new Error(`Native merge host refused process-creation reservation: ${reserved.error || reserved.status}`);
   const mode = `shared-job:${lease.jobName}${options.shell ? ':cmd' : ''}`;
-  const child = spawn(executable, [prefix, String(process.pid), ownerBirthId, mode, command, ...args], {
+  const child = spawn(executable, [prefix, String(process.pid), ownerBirthId, mode, `host:${lease.hostPid}:${lease.hostBirthId}`, command, ...args], {
     ...options, detached: true, shell: false, windowsVerbatimArguments: false,
   });
   jobs.set(child, { id, prefix, sharedJobName: lease.jobName });
@@ -252,7 +256,7 @@ export function spawnWindowsJob(
   const { id, prefix } = reserved;
   mkdirSync(receiptDirectory, { recursive: true });
   const mode = sharedJobName ? `shared-job:${sharedJobName}${options.shell ? ':cmd' : ''}`
-    : reserved.backend === 'windows-job' ? `scope:${options.shell ? 'cmd' : 'direct'}`
+    : reserved.backend === 'windows-job' ? `scope:${reserved.purpose === 'plan_pm' ? 'pm:' : ''}${options.shell ? 'cmd' : 'direct'}`
       : (options.shell ? 'cmd' : 'direct');
   const scopeArgument = reserved.backend === 'windows-job' ? Buffer.from(JSON.stringify(reserved), 'utf8').toString('base64') : '';
   const child = spawn(executable, [prefix, String(process.pid), ownerBirthId,

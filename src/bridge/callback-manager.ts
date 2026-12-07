@@ -179,6 +179,7 @@ export class CallbackManager extends EventEmitter {
     if (fresh?.reviewBootstrap?.phase === 'confirmed') {
       const sessionId =
         result.actualSessionId ||
+        (fresh.reviewerSessionCaptured ? fresh.reviewerSessionId : undefined) ||
         (thread.initiatorAgent === 'claude_code' ? preassigned : undefined) ||
         (resumeReviewerSession ? preassigned : undefined);
       if (sessionId && store) {
@@ -204,14 +205,20 @@ export class CallbackManager extends EventEmitter {
           ? ownershipStore.verify(ownershipInput)
           : ownershipStore.claim(ownershipInput);
         if (!ownership.ok) return { confirmed: false, error: `${ownership.code}: ${ownership.reason}` };
-        await store.transitionExecution(fresh.threadId, fresh.execution.revision, (current) => {
-          if (current.execution?.run?.id !== fresh.execution?.run?.id || current.cleanup) {
-            throw new Error('Reviewer bootstrap run changed before session binding was persisted.');
+        if (fresh.reviewerSessionCaptured) {
+          if (fresh.reviewerSessionId !== sessionId || fresh.callerSessionId !== sessionId) {
+            return { confirmed: false, error: 'The captured reviewer session changed before the bootstrap handoff.' };
           }
-          current.reviewerSessionId = sessionId;
-          current.reviewerSessionCaptured = true;
-          current.callerSessionId = sessionId;
-        });
+        } else {
+          await store.transitionExecution(fresh.threadId, fresh.execution.revision, (current) => {
+            if (current.execution?.run?.id !== fresh.execution?.run?.id || current.cleanup) {
+              throw new Error('Reviewer bootstrap run changed before session binding was persisted.');
+            }
+            current.reviewerSessionId = sessionId;
+            current.reviewerSessionCaptured = true;
+            current.callerSessionId = sessionId;
+          });
+        }
         if (root) clearReviewerBootstrapToken(fresh.threadId, root, fresh.artifactDir);
       }
       return { confirmed: true };

@@ -2,7 +2,7 @@
   "name": "agent-mesh-bridge",
   "displayName": "Agent Mesh Bridge",
   "description": "Agent Mesh Bridge for Antigravity, Codex, Claude Code and DeepSeek Harness",
-  "version": "1.2.38",
+  "version": "1.2.39",
   "publisher": "agent-mesh",
   "author": "Antigravity Team",
   "license": "MIT",
@@ -64,6 +64,8 @@
       ]
     },
     "commands": [
+      { "command": "agent-mesh-bridge.importPlan", "title": "Agent Bridge: Import Plan" },
+      { "command": "agent-mesh-bridge.openPlan", "title": "Agent Bridge: Open Plan" },
       { "command": "agent-mesh-bridge.readTaskTemplates", "title": "Read Task Templates" },
       { "command": "agent-mesh-bridge.createTaskTemplate", "title": "Create Task Template" },
       { "command": "agent-mesh-bridge.editTaskTemplate", "title": "Edit Task Template" },
@@ -213,27 +215,27 @@
         },
         {
           "command": "agent-mesh-bridge.openTaskDetail",
-          "when": "viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
+          "when": "viewItem != workspace_group && viewItem != plan_group && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
           "group": "inline"
         },
         {
           "command": "agent-mesh-bridge.printRecentLogs",
-          "when": "viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge)",
+          "when": "viewItem != workspace_group && viewItem != plan_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge)",
           "group": "inline"
         },
         {
           "command": "agent-mesh-bridge.approveTask",
-          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && viewItem != plan_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.requestRework",
-          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && viewItem != plan_group && (view == agent-mesh-bridge.active-tasks && viewItem != failed_merge && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.resumeTask",
-          "when": "viewItem != historical_task && (viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != failed_bootstrap && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && (viewItem != workspace_group && viewItem != plan_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != failed_bootstrap && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {
@@ -243,27 +245,27 @@
         },
         {
           "command": "agent-mesh-bridge.pauseTask",
-          "when": "viewItem != historical_task && viewItem != workspace_group && viewItem != paused_task && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
+          "when": "viewItem != historical_task && viewItem != workspace_group && viewItem != plan_group && viewItem != paused_task && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.retargetTask",
-          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != wait_decision))",
+          "when": "viewItem != historical_task && viewItem != paused_task && (viewItem != workspace_group && viewItem != plan_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge && viewItem != wait_decision))",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.deleteTask",
-          "when": "viewItem != workspace_group && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
+          "when": "viewItem != workspace_group && viewItem != plan_group && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.deleteTaskForce",
-          "when": "viewItem != workspace_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge)",
+          "when": "viewItem != workspace_group && viewItem != plan_group && ((view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks) && viewItem != failed_merge)",
           "group": "1_actions"
         },
         {
           "command": "agent-mesh-bridge.wakeUpCaller",
-          "when": "viewItem != historical_task && (viewItem != workspace_group && ((viewItem == reviewing_stalled || viewItem == reviewing_blocked || viewItem == failed_review) && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)))",
+          "when": "viewItem != historical_task && (viewItem != workspace_group && viewItem != plan_group && ((viewItem == reviewing_stalled || viewItem == reviewing_blocked || viewItem == failed_review) && (view == agent-mesh-bridge.active-tasks || view == agent-mesh-bridge.recent-tasks)))",
           "group": "1_actions"
         }
       ]
@@ -271,6 +273,18 @@
     "configuration": {
       "title": "Agent Mesh Bridge",
       "properties": {
+        "agentMeshBridge.plan.defaultMaxActiveTasks": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "description": "Default concurrency for imported plans that omit policy.maxActiveTasks; must not exceed the plan concurrency cap."
+        },
+        "agentMeshBridge.plan.maxActiveTasksCap": {
+          "type": "integer",
+          "default": 6,
+          "minimum": 1,
+          "description": "Maximum allowed plan concurrency."
+        },
         "agentMeshBridge.workspace.taskViewScope": {
           "type": "string",
           "enum": ["all", "current"],
@@ -441,6 +455,7 @@
     "compile": "node scripts/build-windows-job.cjs && tsc -p ./",
     "watch": "tsc -watch -p ./",
     "test": "node scripts/test.cjs",
+    "test:plan-panel": "node scripts/plan-panel-fixture.cjs && node scripts/plan-import-fixture.cjs && node scripts/plan-panel-live-fixture.cjs",
     "test:policy": "node scripts/test.cjs --layer=policy",
     "test:boundary": "node scripts/test.cjs --layer=boundary",
     "test:integration": "node scripts/test.cjs --layer=integration",

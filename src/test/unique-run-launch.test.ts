@@ -35,6 +35,7 @@ import {
   probeProcessIdentity,
   setConfirmProcessTreeExitProvider,
   setProcessProbeProvider,
+  setWindowsDescendantSnapshotProvider,
 } from '../bridge/platform';
 import {
   assessRunLaunchEvidence,
@@ -167,26 +168,12 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
   });
 
   test('Windows process enumeration failure blocks stop until the live root can be sampled', { skip: !IS_WINDOWS }, async (t) => {
-    const helper = require('../bridge/windows-process-helper') as typeof import('../bridge/windows-process-helper');
-    const request = helper.requestWindowsProcessHelper;
-    let enumerationFails = true;
-    let rootPid: number;
-    t.mock.method(helper, 'requestWindowsProcessHelper', async (operation: Parameters<typeof request>[0]) => {
-      if (operation.operation === 'processTable') {
-        if (enumerationFails) throw new Error('CIM unavailable');
-        return [
-          { ProcessId: rootPid, ParentProcessId: process.pid, Created: '0000000000000000100' },
-          { ProcessId: 2147483000, ParentProcessId: rootPid, Created: '0000000000000000099' },
-        ];
-      }
-      return request(operation);
-    });
+    setWindowsDescendantSnapshotProvider(async () => { throw new Error('native snapshot unavailable'); });
     const child = child_process.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
     const exited = once(child, 'exit');
     try {
       await once(child, 'spawn');
       const pid = child.pid!;
-      rootPid = pid;
       const birthId = (await getProcessBirthIds([pid])).get(pid);
       assert.ok(birthId);
       const failed = await sampleChildDescendants(pid, birthId);
@@ -194,8 +181,10 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
       assert.strictEqual(await stopVerifiedChildTree(pid, true, child, birthId), false);
       assert.strictEqual(probeProcessIdentity(pid, birthId), 'alive');
 
-      enumerationFails = false;
-      assert.deepStrictEqual(await sampleChildDescendants(pid, birthId), { descendants: [], enumerationUnconfirmed: false });
+      setWindowsDescendantSnapshotProvider(undefined);
+      const sampled = await sampleChildDescendants(pid, birthId);
+      assert.strictEqual(sampled.enumerationUnconfirmed, false);
+      assert.ok(sampled.descendants.every(item => item.pid > 0 && !!item.birthId));
       assert.strictEqual(await stopVerifiedChildTree(pid, true, child, birthId, 10000, [], true, undefined, true), true);
       await exited;
       assert.strictEqual(await stopVerifiedChildTree(pid, true, child, birthId, 10000, [], true, undefined, true), false);
@@ -205,6 +194,7 @@ describe('Task 02: Unique Run Acquisition & Launch Registration', () => {
         step: 'executing', state: 'stopping', startedAt: new Date().toISOString(),
       }, () => 'exited').safeToClean, false);
     } finally {
+      setWindowsDescendantSnapshotProvider(undefined);
       if (child.exitCode === null && child.signalCode === null) child.kill();
       await exited;
     }

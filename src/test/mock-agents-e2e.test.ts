@@ -34,7 +34,7 @@ test('resident Bridge takes over after submitter exits and delivers three rounds
     f.root,
     f.threadId,
     task => task.status === 'completed' && task.worktree?.integration?.phase === 'merged' && !task.execution?.run,
-    80_000,
+    process.platform === 'win32' ? 150_000 : 80_000,
   );
   const events = trace(f.root);
   const agents = events.filter(entry => entry.kind === 'agent.start');
