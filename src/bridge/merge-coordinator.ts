@@ -27,7 +27,7 @@ function childHasExited(child: ReturnType<typeof spawn>): boolean {
 }
 
 export { buildPosixLockHelperCommand, MeshFileLock } from './mesh-file-lock';
-import { MeshFileLock, meshMergeLockPath, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef } from './mesh-file-lock';
+import { MeshFileLock, MeshLockHelperEvidence, meshMergeLockPath, meshRepositoryMergeLockPath, meshTargetMergeLockPath, resolveGitMergeLockIdentity, verifyGitMergeTargetRef } from './mesh-file-lock';
 import { mergeLockProtocolStatus } from './merge-lock-protocol';
 
 type MergeWorktree = NonNullable<DelegationThread['worktree']>;
@@ -41,11 +41,18 @@ export interface MergeFailureReview {
   history: NonNullable<DelegationThread['mergeHistory']>[number];
 }
 
+export interface RepositoryReleaseUnconfirmed {
+  identity: { runId: string; operationId: string; generation: number; round: number };
+  helper: MeshLockHelperEvidence;
+  reason: string;
+}
+
 export interface MergeResult {
   status: 'merged' | 'no_changes' | MergeFailurePhase | 'stale' | 'blocked';
   message: string;
   commit?: string;
   review?: MergeFailureReview;
+  repositoryReleaseUnconfirmed?: RepositoryReleaseUnconfirmed;
 }
 
 export function recordMergeFailureReview(thread: DelegationThread, worktree: MergeWorktree,
@@ -447,8 +454,14 @@ export class MergeCoordinator {
       const response = JSON.parse(line) as { result?: MergeResult; error?: { message?: string } };
       if (response.error) throw new Error(response.error.message || 'Native merge worker failed without a message.');
       if (!response.result || typeof response.result.status !== 'string') throw new Error('Native merge worker returned an invalid result.');
-      if (!await finishWindowsMergeJob(child, lease)) throw new Error('Native merge worker exited without a matching launcher completion receipt.');
-      this.store.ensureUpToDate();
+      let workerReceiptConfirmed = false;
+      try { workerReceiptConfirmed = await finishWindowsMergeJob(child, lease); }
+      catch (error) { if (!response.result.repositoryReleaseUnconfirmed) throw error; }
+      if (!workerReceiptConfirmed && !response.result.repositoryReleaseUnconfirmed) {
+        throw new Error('Native merge worker exited without a matching launcher completion receipt.');
+      }
+      try { this.store.ensureUpToDate(); }
+      catch (error) { if (!response.result.repositoryReleaseUnconfirmed) throw error; }
       return response.result;
     } catch (error) {
       if (bound) await this.lock.stopNativeJobSubtree().catch(() => false);
@@ -478,6 +491,7 @@ export class MergeCoordinator {
     const repositoryLock = new MeshFileLock(meshRepositoryMergeLockPath(this.storageDir, gitIdentity.commonDir), repositoryDomain);
     let releaseRepositoryLock: (() => void) | undefined;
     let repositoryReleased = true;
+    let repositoryReleaseUnconfirmed: RepositoryReleaseUnconfirmed | undefined;
     const acquireRepositoryLock = async (): Promise<boolean> => {
       if (releaseRepositoryLock) return true;
       const latest = this.store.getTask(threadId);
@@ -493,6 +507,10 @@ export class MergeCoordinator {
       return !!releaseRepositoryLock;
     };
     const sourceCommit = worktree.approvedCommit!;
+    const mergeExecution = thread.execution?.version === 2 && thread.execution.run ? {
+      runId: thread.execution.run.id, operationId: thread.execution.operationId,
+      generation: thread.execution.generation, round: thread.execution.round,
+    } : undefined;
     const interruptionCount = thread.interruptions?.length || 0;
     const stillCurrent = () => this.isMergeStillAllowed(threadId, sourceCommit) &&
       (this.store.getTask(threadId)?.interruptions?.length || 0) === interruptionCount;
@@ -583,7 +601,7 @@ export class MergeCoordinator {
       if (recovered) {
         if (!await acquireRepositoryLock()) return { status: 'stale', message: 'Task was paused or deleted while waiting for repository recovery lock.' };
         return await this.recoverLandedTransaction(threadId, repoPath, targetRef, sourceCommit, prior, {
-          alreadySyncedCommit: targetOldCommit, syncThreadId: threadId,
+          alreadySyncedCommit: targetOldCommit, syncThreadId: threadId, executionIdentity: mergeExecution,
           message: 'Recovered completed merge transaction.',
         });
       }
@@ -709,7 +727,7 @@ export class MergeCoordinator {
         !(worktree.supersededMergeResolutionPaths || []).includes(prior.validationPath) ? prior.validationPath : undefined;
       const execution = thread.execution?.version === 2 ? thread.execution : undefined;
       const tx = {
-        threadId, sourceCommit, targetOldCommit, phase: 'preparing', at: new Date().toISOString(),
+        threadId, sourceCommit, targetOldCommit, targetRef, repositoryPath: repoPath, phase: 'preparing', at: new Date().toISOString(),
         executionIdentity: execution?.run ? {
           runId: execution.run.id, operationId: execution.operationId,
           generation: execution.generation, round: execution.round,
@@ -850,7 +868,7 @@ export class MergeCoordinator {
           await this.restoreLandingStash(threadId, tx, txPath);
           if (tx.stashCleanupPending) return await this.finishStashRecoveryPending(threadId, tx);
           const validationStatus = await this.removeValidationWorktree(repoPath, scratch, threadId) ? 'cleaned' : 'present'; added = validationStatus === 'present';
-          await this.finishMerged(threadId, synced.commit || candidateCommit, targetOldCommit, synced.path, this.validationRecord(scratch, validationCommit, validationResult, validationStatus), candidateCommit);
+          await this.finishMerged(threadId, synced.commit || candidateCommit, targetOldCommit, synced.path, this.validationRecord(scratch, validationCommit, validationResult, validationStatus), candidateCommit, mergeExecution);
           tx.phase = 'ledger_written'; this.writeTransaction(txPath, tx);
         return { status: 'merged', message: 'Merged and validated.', commit: synced.commit || candidateCommit };
         };
@@ -885,7 +903,7 @@ export class MergeCoordinator {
           return await this.recoverLandedTransaction(threadId, repoPath, targetRef, sourceCommit, tx, {
             alreadySyncedCommit: tx.candidateCommit,
             syncThreadId: this.isMergeStillAllowed(threadId, sourceCommit) ? threadId : undefined,
-            recoveryThreadId: threadId,
+            recoveryThreadId: threadId, executionIdentity: mergeExecution,
             message: 'Recovered target update after a durable ledger write failure.',
           });
         }
@@ -906,41 +924,76 @@ export class MergeCoordinator {
       throw error;
     } finally {
       if (releaseRepositoryLock) {
-        const repositoryHelper = repositoryLock.getActiveHelperEvidence();
-        const released = await repositoryLock.releaseAndConfirm(releaseRepositoryLock);
-        repositoryReleased = released;
+        let repositoryHelper: MeshLockHelperEvidence | undefined;
+        try { repositoryHelper = repositoryLock.getActiveHelperEvidence(); } catch {}
+        let releaseError: unknown;
+        try { repositoryReleased = await repositoryLock.releaseAndConfirm(releaseRepositoryLock); }
+        catch (error) { repositoryReleased = false; releaseError = error; }
         this.repositoryMutationLock = undefined;
-        if (!released) {
-          const current = this.store.getTask(threadId);
-          if (current?.execution?.version === 2 && current.execution.run && repositoryHelper) {
-            const execution = current.execution;
+        if (!repositoryReleased) {
+          const reason = 'Repository landing helper release was not confirmed; the exact repository domain remains quarantined.' +
+            (releaseError ? ' ' + String(releaseError) : '');
+          const helper: MeshLockHelperEvidence = {
+            ...repositoryHelper,
+            channelPath: repositoryHelper?.channelPath || repositoryLock.lockPath + '.owner.json',
+            lockPath: repositoryLock.lockPath,
+            lockDomain: repositoryDomain,
+            reason,
+          };
+          if (mergeExecution) {
+            repositoryReleaseUnconfirmed = { identity: mergeExecution, helper, reason };
+            // A revision race is not evidence of exit. The result stays unconfirmed
+            // even if the write succeeds, so the controller must enforce it too.
+            let evidencePersisted = false;
             try {
-              await this.store.transitionExecution(threadId, execution.revision, (task) => {
-                const control = task.execution;
-                const run = control?.run;
-                if (control?.version !== 2 || !run || run.id !== execution.run?.id ||
-                    control.operationId !== execution.operationId || control.generation !== execution.generation) return;
-                run.state = 'stopping';
-                run.unconfirmed = true;
-                run.step = 'repository_lock_release_unconfirmed';
-                run.mergeLockHelper = {
-                  ...repositoryHelper,
-                  lockDomain: { kind: 'repository', commonDir: gitIdentity.commonDir },
-                  reason: 'Repository landing helper release acknowledgement was not confirmed; the exact repository domain remains quarantined.',
-                  observedAt: new Date().toISOString(),
-                };
-                const interruption = { kind: 'error' as const, reason: 'REPOSITORY_LOCK_RELEASE_UNCONFIRMED',
-                  at: new Date().toISOString(), by: 'merge_coordinator' };
-                task.interruption = interruption;
-                task.interruptions = [...(task.interruptions || []), interruption];
-              });
+              for (let attempt = 0; attempt < 3; attempt++) {
+                const current = this.store.reloadTask(threadId);
+                const execution = current?.execution;
+                if (execution?.version !== 2 || execution.run?.id !== mergeExecution.runId ||
+                    execution.operationId !== mergeExecution.operationId || execution.generation !== mergeExecution.generation ||
+                    execution.round !== mergeExecution.round || current?.cleanup) break;
+                try {
+                  await this.store.transitionExecution(threadId, execution.revision, (task) => {
+                    const control = task.execution;
+                    const run = control?.run;
+                    if (control?.version !== 2 || run?.id !== mergeExecution.runId ||
+                        control.operationId !== mergeExecution.operationId || control.generation !== mergeExecution.generation ||
+                        control.round !== mergeExecution.round || task.cleanup) throw new Error('Repository release run changed.');
+                    run.state = 'stopping'; run.unconfirmed = true; run.step = 'repository_lock_release_unconfirmed';
+                    // Preserve the target helper until the controller confirms its exit.
+                    run.repositoryLockHelper = { ...helper, reason, observedAt: new Date().toISOString() };
+                    run.settlementPending = true;
+                    if (task.status !== 'paused') {
+                      const interruption = { kind: 'error' as const, reason: 'REPOSITORY_LOCK_RELEASE_UNCONFIRMED',
+                        at: new Date().toISOString(), by: 'merge_coordinator' };
+                      task.interruption = interruption; task.interruptions = [...(task.interruptions || []), interruption];
+                    }
+                  });
+                  evidencePersisted = true;
+                  break;
+                } catch (error: any) {
+                  if (!String(error?.message || error).toLowerCase().includes('revision mismatch') || attempt === 2) break;
+                }
+              }
             } catch (error) {
-              console.error(`[MergeCoordinator] Could not persist unconfirmed repository helper evidence for ${threadId}:`, error);
+              console.error('[MergeCoordinator] Could not reload repository release evidence for ' + threadId + ':', error);
             }
-          } else if (current?.status === 'merging') {
-            this.finishBlocked(threadId,
-              'Repository landing lock release could not be confirmed; recovery is required before another landing transaction.',
-              startedTargetCommit, sourceCommit);
+            if (!evidencePersisted) {
+              try {
+                const file = this.transactionPath(threadId);
+                const transaction = this.readTransaction(file);
+                const transactionRun = transaction?.recoveryExecutionIdentity || transaction?.executionIdentity;
+                const sameTransaction = transaction?.threadId === threadId && transactionRun?.runId === mergeExecution.runId &&
+                  transactionRun.operationId === mergeExecution.operationId && transactionRun.generation === mergeExecution.generation &&
+                  transactionRun.round === mergeExecution.round;
+                if (sameTransaction) this.writeTransaction(file, { ...transaction, repositoryReleaseUnconfirmed });
+              } catch (error) {
+                console.error('[MergeCoordinator] Could not journal repository release evidence for ' + threadId + ':', error);
+              }
+            }
+          } else {
+            const current = this.store.getTask(threadId);
+            if (current?.status === 'merging') this.finishBlocked(threadId, reason, startedTargetCommit, sourceCommit);
           }
         }
       }
@@ -960,18 +1013,35 @@ export class MergeCoordinator {
       if (!externalLease) targetReleased = await this.lock.releaseAndConfirm(release);
       if (!targetReleased || !repositoryReleased) {
         const current = this.store.getTask(threadId);
-        if (current?.status === 'merging') this.finishBlocked(threadId,
+        if (current?.status === 'merging' && current.execution?.version !== 2) this.finishBlocked(threadId,
           `${targetReleased ? 'Repository' : 'Target'} lock helper exit could not be confirmed; the lock domain remains protected for recovery.`,
           startedTargetCommit, sourceCommit);
+      }
+      if (repositoryReleaseUnconfirmed) {
+        return { status: 'blocked', message: repositoryReleaseUnconfirmed.reason, repositoryReleaseUnconfirmed };
       }
     }
   }
 
   /** Finish one already-landed transaction under the target and repository locks. */
   private async recoverLandedTransaction(threadId: string, repoPath: string, targetRef: string, sourceCommit: string,
-    tx: any, options: { alreadySyncedCommit: string; syncThreadId?: string; recoveryThreadId?: string; message: string }): Promise<MergeResult> {
+    tx: any, options: { alreadySyncedCommit: string; syncThreadId?: string; recoveryThreadId?: string; message: string; executionIdentity?: { runId: string; operationId: string; generation: number; round: number } }): Promise<MergeResult> {
     if (!this.repositoryMutationLock) throw new Error('Landed transaction recovery requires the repository lock.');
     const file = this.transactionPath(threadId);
+    if (options.executionIdentity) {
+      const current = this.store.reloadTask(threadId);
+      const execution = current?.execution;
+      if (execution?.version !== 2 || execution.run?.id !== options.executionIdentity.runId ||
+          execution.operationId !== options.executionIdentity.operationId || execution.generation !== options.executionIdentity.generation ||
+          execution.round !== options.executionIdentity.round || execution.phase !== 'merge' || current?.status !== 'merging' ||
+          execution.run.state === 'stopping' || execution.run.unconfirmed || current.cleanup ||
+          current.worktree?.approvedCommit !== sourceCommit || current.worktree.deliveryTarget?.ref !== targetRef ||
+          current.worktree.deliveryTarget.repositoryPath !== repoPath) {
+        throw new Error('Landed transaction recovery run or target changed before admission.');
+      }
+      tx.recoveryExecutionIdentity = options.executionIdentity;
+      this.writeTransaction(file, tx);
+    }
     const stashPhases = ['stash_restoring', 'stash_applied', 'stash_cleanup_started', 'stash_cleanup_prepared',
       'stash_reflog_published', 'stash_ref_published', 'stash_cleanup_rolled_back', 'stash_cleanup_needs_recovery',
       'stash_restored', 'stash_restore_conflict', 'ledger_written'];
@@ -989,7 +1059,7 @@ export class MergeCoordinator {
     const validationStatus = tx.validationPath ? await this.cleanupValidationWorktree(repoPath, threadId, tx.validationPath) : undefined;
     await this.finishMerged(threadId, sync.commit || tx.candidateCommit, tx.targetOldCommit, sync.path,
       tx.validationPath ? this.validationRecord(tx.validationPath, tx.validationCommit, tx.validationResult, validationStatus) : undefined,
-      tx.candidateCommit);
+      tx.candidateCommit, options.executionIdentity);
     tx.phase = 'ledger_written'; this.writeTransaction(file, tx);
     return { status: 'merged', message: options.message, commit: sync.commit || tx.candidateCommit };
   }
@@ -1744,7 +1814,7 @@ export class MergeCoordinator {
     return { status: phase, message: error };
   }
 
-  private async finishMerged(threadId: string, commit: string, targetOldCommit?: string, targetPath?: string, validation?: NonNullable<DelegationThread['worktree']>['validation'], mergedCommit = commit): Promise<void> {
+  private async finishMerged(threadId: string, commit: string, targetOldCommit?: string, targetPath?: string, validation?: NonNullable<DelegationThread['worktree']>['validation'], mergedCommit = commit, executionIdentity?: { runId: string; operationId: string; generation: number; round: number }): Promise<void> {
     const current = this.store.getTask(threadId); if (!current?.worktree) return;
     const thread = structuredClone(current);
     const worktree = thread.worktree!;
@@ -1765,18 +1835,25 @@ export class MergeCoordinator {
       thread.mergeHistory = [...(thread.mergeHistory || []), { id: crypto.randomUUID(), number: (thread.mergeHistory?.length || 0) + 1,
         at: new Date().toISOString(), phase: 'stash_restore', result: stashRestore.status, error: stashRestore.error, attemptId: this.attemptLogs.get(threadId)?.id }];
     }
-    thread.status = 'completed'; worktree.integration = { ...worktree.integration, phase: 'merged', targetOldCommit, targetCommit: commit, targetPath, mergedCommit, stashRecoveryPending: false, landingRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, error: undefined, updatedAt: new Date().toISOString() };
+    if (thread.execution?.version !== 2) thread.status = 'completed'; worktree.integration = { ...worktree.integration, phase: 'merged', targetOldCommit, targetCommit: commit, targetPath, mergedCommit, stashRecoveryPending: false, landingRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, error: undefined, updatedAt: new Date().toISOString() };
     if (worktree.deliveryTarget) worktree.deliveryTarget.checkoutPath = targetPath;
     if (validation) worktree.validation = validation;
-    worktree.mergePending = false; thread.updatedAt = new Date().toISOString();
+    if (thread.execution?.version !== 2) worktree.mergePending = false; thread.updatedAt = new Date().toISOString();
     if (thread.execution?.version === 2) {
       const expected = thread.execution;
       const expectedRunId = expected.run?.id;
-      if (!expectedRunId || expected.phase !== 'merge') throw new Error(`Cannot finalize merged task ${threadId} without its v2 merge run.`);
+      if (!expectedRunId || expected.phase !== 'merge' || !executionIdentity ||
+          executionIdentity.runId !== expectedRunId || executionIdentity.operationId !== expected.operationId ||
+          executionIdentity.generation !== expected.generation || executionIdentity.round !== expected.round ||
+          tx?.sourceCommit !== worktree.approvedCommit || (tx.targetRef && tx.targetRef !== worktree.deliveryTarget?.ref) ||
+          (tx.repositoryPath && tx.repositoryPath !== worktree.deliveryTarget?.repositoryPath)) {
+        throw new Error(`Cannot record merged task ${threadId}: transaction identity changed.`);
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
         const fresh = this.store.reloadTask(threadId);
         if (fresh?.execution?.version !== 2 || fresh.execution.run?.id !== expectedRunId ||
             fresh.execution.operationId !== expected.operationId || fresh.execution.generation !== expected.generation ||
+            fresh.execution.round !== expected.round || fresh.execution.run.state === 'stopping' || fresh.execution.run.unconfirmed ||
             fresh.execution.phase !== 'merge' || fresh.status !== 'merging' || fresh.cleanup) {
           throw new Error(`Cannot finalize merged task ${threadId}: v2 merge identity changed.`);
         }
@@ -1784,18 +1861,20 @@ export class MergeCoordinator {
           await this.store.transitionExecution(threadId, fresh.execution.revision, (current) => {
             if (current.execution?.version !== 2 || current.execution.run?.id !== expectedRunId ||
                 current.execution.operationId !== expected.operationId || current.execution.generation !== expected.generation ||
-                current.execution.phase !== 'merge' || current.status !== 'merging' || current.cleanup) {
+                current.execution.round !== expected.round || current.execution.run.state === 'stopping' || current.execution.run.unconfirmed ||
+                current.execution.phase !== 'merge' || current.status !== 'merging' || current.cleanup ||
+                current.worktree?.approvedCommit !== worktree.approvedCommit ||
+                current.worktree?.deliveryTarget?.ref !== worktree.deliveryTarget?.ref ||
+                current.worktree?.deliveryTarget?.repositoryPath !== worktree.deliveryTarget?.repositoryPath) {
               throw new Error(`Cannot finalize merged task ${threadId}: v2 merge identity changed.`);
             }
-            current.status = 'completed';
             current.mergeControl = thread.mergeControl;
             current.mergeHistory = thread.mergeHistory;
             const latestWorktree = current.worktree!;
-            latestWorktree.integration = { ...latestWorktree.integration!, phase: 'merged', targetOldCommit, targetCommit: commit, targetPath, mergedCommit,
+            latestWorktree.integration = { ...latestWorktree.integration!, phase: 'merging', targetOldCommit, targetCommit: commit, targetPath, mergedCommit,
               stashRecoveryPending: false, landingRecoveryPending: false, stashRecoveryLockHeld: false, stashRestore, error: undefined, updatedAt: thread.updatedAt };
             if (latestWorktree.deliveryTarget) latestWorktree.deliveryTarget.checkoutPath = targetPath;
             if (validation) latestWorktree.validation = validation;
-            latestWorktree.mergePending = false;
           });
           break;
         } catch (error: any) {
@@ -1803,6 +1882,38 @@ export class MergeCoordinator {
         }
       }
     } else this.store.upsertTask(thread);
+  }
+
+  /** Read a quarantine journal left when the run ledger could not be updated. */
+  public pendingRepositoryRelease(threadId: string): RepositoryReleaseUnconfirmed | undefined {
+    const tx = this.readTransaction(this.transactionPath(threadId));
+    return tx?.threadId === threadId ? tx.repositoryReleaseUnconfirmed : undefined;
+  }
+
+  /** Verified landed transaction for the originating run; settlement remains with the controller. */
+  public async getLandedRunEvidence(threadId: string, identity: { runId: string; operationId?: string; generation?: number; round?: number }): Promise<{
+    sourceCommit: string; mergedCommit: string; targetOldCommit: string; targetCommit: string;
+    targetRef: string; repositoryPath: string; targetPath?: string;
+  } | undefined> {
+    const tx = this.readTransaction(this.transactionPath(threadId));
+    const pending = tx?.repositoryReleaseUnconfirmed;
+    if (pending?.identity?.runId === identity.runId && pending.identity.operationId === identity.operationId &&
+        pending.identity.generation === identity.generation && pending.identity.round === identity.round) return undefined;
+    const thread = this.store.reloadTask(threadId);
+    const target = thread?.worktree?.deliveryTarget;
+    const original = tx?.recoveryExecutionIdentity || tx?.executionIdentity;
+    if (!tx || tx.threadId !== threadId || !['stash_restored', 'ledger_written'].includes(tx.phase) ||
+        !target || !tx.sourceCommit || tx.sourceCommit !== thread?.worktree?.approvedCommit ||
+        !tx.candidateCommit || !tx.targetOldCommit ||
+        (tx.targetRef && tx.targetRef !== target.ref) || (tx.repositoryPath && tx.repositoryPath !== target.repositoryPath) ||
+        !original || original.runId !== identity.runId || original.operationId !== identity.operationId ||
+        original.generation !== identity.generation || original.round !== identity.round) return undefined;
+    try {
+      const targetCommit = gitOutput(target.repositoryPath, ['rev-parse', '--verify', target.ref + '^{commit}']);
+      if (targetCommit !== tx.candidateCommit) gitOutput(target.repositoryPath, ['merge-base', '--is-ancestor', tx.candidateCommit, targetCommit]);
+      return { sourceCommit: tx.sourceCommit, mergedCommit: tx.candidateCommit, targetOldCommit: tx.targetOldCommit,
+        targetCommit, targetRef: target.ref, repositoryPath: target.repositoryPath, targetPath: tx.checkoutPath };
+    } catch { return undefined; }
   }
 
   /** True when the target ref contains a candidate whose ledger write is pending. */

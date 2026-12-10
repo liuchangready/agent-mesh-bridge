@@ -80,6 +80,8 @@ export interface ExecutionRun {
   spawnIntentAt?: string;
   registeredAt?: string;
   unconfirmed?: boolean;
+  /** Additional repository-domain evidence when target and repository releases are both unconfirmed. */
+  repositoryLockHelper?: ExecutionRun['mergeLockHelper'];
   mergeLockHelper?: {
     pid?: number;
     birthId?: string;

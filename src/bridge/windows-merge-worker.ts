@@ -69,6 +69,13 @@ async function main(): Promise<void> {
       const originalTransition = store.transitionExecution.bind(store);
       (store as any).transitionExecution = (threadId: string, ...args: any[]) => {
         const hooks = readHooks(hooksFile);
+        if (threadId === request.threadId && hooks?.failRepositoryEvidenceCasRemaining > 0 &&
+            String(args[1]).includes('repository_lock_release_unconfirmed')) {
+          hooks.failRepositoryEvidenceCasRemaining--;
+          hooks.failedRepositoryEvidenceCas = (hooks.failedRepositoryEvidenceCas || 0) + 1;
+          writeHooks(hooksFile, hooks);
+          return Promise.reject(new Error('Execution revision mismatch: injected repository evidence CAS failure'));
+        }
         if (threadId === request.threadId && /finishStashRecoveryPending/.test(new Error().stack || '') && hooks?.failPendingEvidenceCasRemaining > 0) {
           hooks.failPendingEvidenceCasRemaining--;
           hooks.failedPendingEvidenceCas = (hooks.failedPendingEvidenceCas || 0) + 1;
