@@ -20,6 +20,85 @@ import { TaskStore } from '../bridge/task-store';
 import { DelegationThread } from '../bridge/types';
 import { windowsJobProcessScope } from '../bridge/process-scope';
 
+test('plan auxiliary scrubs inherited and overridden task and reviewer identities', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-aux-env-'));
+  const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }));
+  const parentKeys = ['MESH_REVIEW_SESSION_ID', 'MESH_REVIEW_RUN_ID'];
+  const previous = parentKeys.map(key => process.env[key]);
+  try {
+    for (const key of parentKeys) process.env[key] = 'parent-fixture';
+    const result = await runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'env-1', agent: 'codex',
+      prompt: '', cwd: dir, logPath: path.join(dir, 'env.log'), receiverSessionId: '',
+      isRework: false, onChildPid: () => {},
+      extraEnv: { mesh_review_run_id: 'extra', MeSh_TaSk_RoUnD: '3', MESH_PLAN_TOKEN: 'plan-value' },
+      customCommand: {
+        command: process.execPath,
+        env: { mesh_review_session_id: 'command', MeSh_ReViEw_BoOtStRaP: '1', mesh_caller_agent: 'codex' },
+        args: ['-e', `
+          const names = Object.keys(process.env).filter(k => /^(MESH_TASK_|MESH_REVIEW_|MESH_CALLER_AGENT$)/i.test(k));
+          console.log(JSON.stringify({names, plan: process.env.MESH_PLAN_TOKEN}));
+        `],
+      },
+    });
+    assert.strictEqual(result.result.exitCode, 0);
+    assert.deepStrictEqual(JSON.parse(result.result.stdout.trim()), { names: [], plan: 'plan-value' });
+  } finally {
+    parentKeys.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan auxiliary execution keeps its own identity, log and captured session', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-auxiliary-'));
+  const store = new TaskStore(path.join(dir, 'ledger'));
+  const runner = new AutonomousRunner(new AgentDetector({ codex: process.execPath }), undefined,
+    new CancellationRegistry(path.join(dir, 'cancellations')), store);
+  const pids: Array<number | undefined> = [];
+  const sessions: string[] = [];
+  const logPath = path.join(dir, 'turn.log');
+  try {
+    const execution = await runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'turn-1', agent: 'codex', prompt: 'test',
+      cwd: dir, logPath, receiverSessionId: '', isRework: false,
+      extraEnv: { MESH_TASK_RECEIVER: '1', MESH_TASK_THREAD_ID: 'wrong', MESH_REVIEW_BOOTSTRAP: '1' },
+      onChildPid: pid => { pids.push(pid); },
+      onNativeSessionId: id => { sessions.push(id); },
+      customCommand: { command: process.execPath, args: ['-e', `
+        if (process.env.MESH_TASK_RECEIVER || process.env.MESH_TASK_THREAD_ID || process.env.MESH_REVIEW_BOOTSTRAP) process.exit(9);
+        process.stdout.write(JSON.stringify({type:'thread.started',thread_id:'session-123'})+'\\n');
+        process.stdout.write(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'done'}})+'\\n');
+      `] },
+    });
+    assert.strictEqual(execution.ownerId, 'plan-1');
+    assert.strictEqual(execution.executionId, 'turn-1');
+    assert.strictEqual(execution.result.assessment?.success, true);
+    assert.strictEqual(execution.result.actualSessionId, 'session-123');
+    assert.strictEqual(execution.result.extractedOutput, 'done');
+    assert.ok(sessions.includes('session-123'));
+    assert.ok(pids.some(pid => typeof pid === 'number'));
+    assert.ok(fs.readFileSync(logPath, 'utf8').includes('session-123'));
+    assert.deepStrictEqual(store.getAllTasks(), []);
+    await assert.rejects(() => runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'turn-2', agent: 'codex', prompt: '', cwd: dir,
+      logPath, receiverSessionId: '', isRework: false, onChildPid: () => {},
+    }), /EEXIST/);
+    const failed = await runner.executeAuxiliary({
+      ownerKind: 'plan_pm', ownerId: 'plan-1', executionId: 'turn-3', agent: 'codex',
+      prompt: '', cwd: dir, logPath: path.join(dir, 'failed.log'), receiverSessionId: '',
+      isRework: false, onChildPid: () => {},
+      customCommand: { command: process.execPath, args: ['-e', 'process.exit(7)'] },
+    });
+    assert.strictEqual(failed.result.assessment?.errorCode, 'NONZERO_EXIT');
+  } finally {
+    store.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function createManagedRunner(threadId: string, detector: AgentDetector, cancellationRegistry?: CancellationRegistry) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-managed-runner-'));
   const store = new TaskStore(dir);
